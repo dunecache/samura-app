@@ -22,6 +22,8 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+      - name: Setup Gradle (dependency cache)
+        uses: gradle/actions/setup-gradle@v4
       - name: Unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
       - name: Build debug APKs
