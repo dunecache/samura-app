@@ -51,6 +51,14 @@ android {
 
         buildConfigField "String", "TERMUX_PACKAGE_VARIANT", "\"" + project.ext.packageVariant + "\"" // Used by TermuxApplication class
 
+        // Pinned bionic OpenCode binary, downloaded into app storage at
+        // startup by BinaryProvisioner (ticket #4). SHA256 is a placeholder
+        // until ticket #3 (samura-packages CI repack) publishes the real
+        // repacked zip hash; replace before shipping provisioning.
+        buildConfigField "String", "SAMURA_OPENCODE_VERSION", "\"2.3.2\""
+        buildConfigField "String", "SAMURA_OPENCODE_URL", "\"https://github.com/dunecache/samura-packages/releases/download/opencode-bionic-2.3.2/opencode-2.3.2-aarch64.zip\""
+        buildConfigField "String", "SAMURA_OPENCODE_SHA256", "\"REPLACE_AFTER_CI_REPACK\""
+
         manifestPlaceholders.TERMUX_PACKAGE_NAME = "com.termux"
         manifestPlaceholders.TERMUX_APP_NAME = "Termux"
         manifestPlaceholders.TERMUX_API_APP_NAME = "Termux:API"
