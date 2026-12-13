@@ -25,9 +25,21 @@ jobs:
       - name: Setup Gradle (dependency cache)
         uses: gradle/actions/setup-gradle@v4
       - name: Unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          status=1
+          for attempt in 1 2 3 4; do
+            if ./gradlew :app:testDebugUnitTest --stacktrace; then status=0; break; fi
+            echo "gradle attempt $attempt failed (likely Maven 429); retrying in 30s"; sleep 30
+          done
+          exit $status
       - name: Build debug APKs
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          status=1
+          for attempt in 1 2 3 4; do
+            if ./gradlew assembleDebug --stacktrace; then status=0; break; fi
+            echo "gradle attempt $attempt failed (likely Maven 429); retrying in 30s"; sleep 30
+          done
+          exit $status
       - name: Upload APKs
         uses: actions/upload-artifact@v7
         with:
