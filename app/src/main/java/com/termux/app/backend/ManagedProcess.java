@@ -41,8 +41,27 @@ public final class ManagedProcess {
         return new ManagedProcess(pb.start(), outListener, errListener);
     }
 
+    /**
+     * Starts a process whose stdout is left attached for the caller to read
+     * (e.g. ACP transport). Only stderr gets a line listener thread.
+     */
+    public static ManagedProcess startAttached(List<String> argv, Map<String, String> env, File cwd,
+                                               LineListener errListener) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(argv);
+        if (cwd != null) pb.directory(cwd);
+        if (env != null) {
+            pb.environment().clear();
+            pb.environment().putAll(env);
+        }
+        return new ManagedProcess(pb.start(), null, errListener);
+    }
+
     public OutputStream stdin() {
         return process.getOutputStream();
+    }
+
+    public java.io.InputStream stdout() {
+        return process.getInputStream();
     }
 
     public void writeLine(String line) throws IOException {

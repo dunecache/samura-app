@@ -48,9 +48,19 @@ import com.termux.shared.shell.command.ExecutionCommand.ShellCreateMode;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
+import com.termux.app.backend.BackendListener;
+import com.termux.app.backend.EnvBuilder;
+import com.termux.app.backend.SamuraBackend;
+import com.termux.app.backend.SessionRegistry;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.TimeZone;
 
 /**
  * A service holding a list of {@link TermuxSession} in {@link TermuxShellManager#mTermuxSessions} and background {@link AppShell}
@@ -98,6 +108,99 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
      */
     private TermuxShellManager mShellManager;
 
+    /** Samura backend: owns proxy.py + the single `opencode acp` process. */
+    private SamuraBackend mSamuraBackend;
+
+    /** UI-layer listener registered by whichever activity drives the backend. */
+    private volatile BackendListener mBackendDriverListener;
+
+    private final BackendListener mBackendListener = new BackendListener() {
+        @Override public void onStatus(String status) {
+            Logger.logInfo(LOG_TAG, "[samura] " + status);
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onStatus(status);
+        }
+
+        @Override public void onUpdate(JSONObject params) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onUpdate(params);
+        }
+
+        @Override public void onPermissionRequest(String requestId, String sessionId,
+                                                  JSONArray options, JSONObject raw) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onPermissionRequest(requestId, sessionId, options, raw);
+        }
+    };
+
+    public SamuraBackend getSamuraBackend() {
+        return mSamuraBackend;
+    }
+
+    public void setSamuraBackendListener(BackendListener listener) {
+        mBackendDriverListener = listener;
+    }
+
+    public List<SessionRegistry.SessionInfo> getSamuraSessions() {
+        return mSamuraBackend == null
+            ? Collections.<SessionRegistry.SessionInfo>emptyList() : mSamuraBackend.getSessions();
+    }
+
+    public String getActiveSamuraSessionId() {
+        return mSamuraBackend == null ? null : mSamuraBackend.getActiveSessionId();
+    }
+
+    public void samuraNewSession(String cwd) {
+        if (mSamuraBackend != null) mSamuraBackend.newSession(cwd);
+    }
+
+    public void samuraLoadSession(String sessionId) {
+        if (mSamuraBackend != null) mSamuraBackend.loadSession(sessionId);
+    }
+
+    public void samuraSendPrompt(String sessionId, String text) {
+        if (mSamuraBackend != null) mSamuraBackend.sendPrompt(sessionId, text);
+    }
+
+    public void samuraCancelPrompt(String sessionId) {
+        if (mSamuraBackend != null) mSamuraBackend.cancelPrompt(sessionId);
+    }
+
+    public void samuraAnswerPermission(String requestId, String optionId) {
+        if (mSamuraBackend != null) mSamuraBackend.answerPermission(requestId, optionId);
+    }
+
+    private void startSamuraBackend() {
+        if (mSamuraBackend != null) return;
+        File prefix = TermuxConstants.TERMUX_PREFIX_DIR;
+        File home = TermuxConstants.TERMUX_HOME_DIR;
+        String existingPath = System.getenv("PATH");
+        String path = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":"
+            + (existingPath != null && !existingPath.isEmpty() ? existingPath : "/system/bin");
+        EnvBuilder envBuilder = new EnvBuilder(
+            TermuxConstants.TERMUX_PREFIX_DIR_PATH,
+            TermuxConstants.TERMUX_HOME_DIR_PATH,
+            TermuxConstants.TERMUX_HOME_DIR_PATH + "/tmp",
+            TimeZone.getDefault().getID(),
+            System.getenv("LANG"), System.getenv("TERM"),
+            BuildConfig.VERSION_NAME, System.getenv("ANDROID_ROOT"), path);
+        SessionRegistry registry = new SessionRegistry(new SessionRegistry.StringStore() {
+            @Override public String get(String key) {
+                return getSharedPreferences("samura-sessions", MODE_PRIVATE).getString(key, null);
+            }
+
+            @Override public void put(String key, String value) {
+                android.content.SharedPreferences.Editor e =
+                    getSharedPreferences("samura-sessions", MODE_PRIVATE).edit();
+                if (value == null) e.remove(key); else e.putString(key, value);
+                e.apply();
+            }
+        });
+        registry.load();
+        mSamuraBackend = SamuraBackend.create(envBuilder, prefix, home, mBackendListener, registry);
+        mSamuraBackend.start();
+    }
+
     /** The wake lock and wifi lock are always acquired and released together. */
     private PowerManager.WakeLock mWakeLock;
     private WifiManager.WifiLock mWifiLock;
@@ -120,6 +223,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         runStartForeground();
 
         SystemEventReceiver.registerPackageUpdateEvents(this);
+
+        try {
+            startSamuraBackend();
+        } catch (Exception e) {
+            Logger.logError(LOG_TAG, "Failed to start Samura backend", e);
+        }
     }
 
     @SuppressLint("Wakelock")
@@ -168,6 +277,15 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     @Override
     public void onDestroy() {
         Logger.logVerbose(LOG_TAG, "onDestroy");
+
+        if (mSamuraBackend != null) {
+            try {
+                mSamuraBackend.stop();
+            } catch (Exception e) {
+                Logger.logError(LOG_TAG, "Failed to stop Samura backend", e);
+            }
+            mSamuraBackend = null;
+        }
 
         TermuxShellUtils.clearTermuxTMPDIR(true);
 

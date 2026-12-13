@@ -17,7 +17,7 @@ import java.util.Map;
  * bounded proxy.log rotation. Samura's proxy listens on 18080 so it can
  * coexist with stock Termux's own proxy on 8080.
  */
-public final class ProxyManager {
+public final class ProxyManager implements SamuraBackend.ProxyPort {
 
     public interface ProcessFactory {
         ManagedProcess start(List<String> argv, Map<String, String> env, File cwd) throws IOException;
