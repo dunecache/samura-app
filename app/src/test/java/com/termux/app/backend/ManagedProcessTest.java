@@ -50,6 +50,30 @@ public class ManagedProcessTest {
     }
 
     @Test
+    public void startAttachedExposesStdoutStream() throws Exception {
+        ManagedProcess p = ManagedProcess.startAttached(
+            Arrays.asList(sh(), "-c", "cat"),
+            Collections.<String, String>emptyMap(), new File("."),
+            new ArrayList<String>()::add);
+        try {
+            p.writeLine("attached-hello");
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(p.stdout(), java.nio.charset.StandardCharsets.UTF_8));
+            p.stdout(); // stream must be readable line-wise
+            String line = null;
+            long deadline = System.currentTimeMillis() + 10000;
+            java.io.Reader polling = reader;
+            while (System.currentTimeMillis() < deadline && line == null) {
+                if (polling.ready()) line = polling.readLine();
+                else Thread.sleep(50);
+            }
+            assertEquals("attached-hello", line);
+        } finally {
+            p.destroyGracefully(3000);
+        }
+    }
+
+    @Test
     public void destroyGracefullyKillsStubbornChild() throws Exception {
         ManagedProcess p = ManagedProcess.start(
             Arrays.asList(sh(), "-c", "trap '' TERM; while true; do sleep 1; done"),
