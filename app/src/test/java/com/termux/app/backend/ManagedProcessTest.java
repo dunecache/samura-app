@@ -1,0 +1,57 @@
+package com.termux.app.backend;
+
+import org.junit.Test;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+public class ManagedProcessTest {
+
+    @Test
+    public void streamsOutputAndAcceptsInput() throws Exception {
+        List<String> out = new CopyOnWriteArrayList<>();
+        List<String> err = new CopyOnWriteArrayList<>();
+        ManagedProcess p = ManagedProcess.start(
+            Arrays.asList("sh", "-c", "echo from-out; echo from-err >&2; cat"),
+            Collections.<String, String>emptyMap(), new File("."),
+            out::add, err::add);
+        try {
+            p.writeLine("hello-stdin");
+            long deadline = System.currentTimeMillis() + 10000;
+            while (System.currentTimeMillis() < deadline
+                && !(out.contains("from-out") && out.contains("hello-stdin") && err.contains("from-err"))) {
+                Thread.sleep(50);
+            }
+            assertTrue(out.toString(), out.contains("from-out"));
+            assertTrue(out.toString(), out.contains("hello-stdin"));
+            assertTrue(err.toString(), err.contains("from-err"));
+            assertTrue(p.isAlive());
+        } finally {
+            p.destroyGracefully(3000);
+        }
+        assertFalse(p.isAlive());
+    }
+
+    @Test
+    public void destroyGracefullyKillsStubbornChild() throws Exception {
+        ManagedProcess p = ManagedProcess.start(
+            Arrays.asList("sh", "-c", "trap '' TERM; while true; do sleep 1; done"),
+            Collections.<String, String>emptyMap(), new File("."),
+            new ArrayList<String>()::add, new ArrayList<String>()::add);
+        long start = System.currentTimeMillis();
+        p.destroyGracefully(1000);
+        long elapsed = System.currentTimeMillis() - start;
+        assertFalse(p.isAlive());
+        assertTrue("took " + elapsed + "ms", elapsed < 15000);
+    }
+}
