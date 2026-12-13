@@ -17,12 +17,19 @@ import static org.junit.Assert.fail;
 
 public class ManagedProcessTest {
 
+    private static String sh() {
+        for (String cand : new String[]{"/bin/sh", "/system/bin/sh", "/usr/bin/sh"}) {
+            if (new File(cand).canExecute()) return cand;
+        }
+        return "sh";
+    }
+
     @Test
     public void streamsOutputAndAcceptsInput() throws Exception {
         List<String> out = new CopyOnWriteArrayList<>();
         List<String> err = new CopyOnWriteArrayList<>();
         ManagedProcess p = ManagedProcess.start(
-            Arrays.asList("sh", "-c", "echo from-out; echo from-err >&2; cat"),
+            Arrays.asList(sh(), "-c", "echo from-out; echo from-err >&2; cat"),
             Collections.<String, String>emptyMap(), new File("."),
             out::add, err::add);
         try {
@@ -45,7 +52,7 @@ public class ManagedProcessTest {
     @Test
     public void destroyGracefullyKillsStubbornChild() throws Exception {
         ManagedProcess p = ManagedProcess.start(
-            Arrays.asList("sh", "-c", "trap '' TERM; while true; do sleep 1; done"),
+            Arrays.asList(sh(), "-c", "trap '' TERM; while true; do sleep 1; done"),
             Collections.<String, String>emptyMap(), new File("."),
             new ArrayList<String>()::add, new ArrayList<String>()::add);
         long start = System.currentTimeMillis();
