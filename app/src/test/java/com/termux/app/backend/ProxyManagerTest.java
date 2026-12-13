@@ -33,14 +33,16 @@ public class ProxyManagerTest {
         final List<List<String>> argvList = new CopyOnWriteArrayList<>();
         final List<Map<String, String>> envList = new CopyOnWriteArrayList<>();
         final List<ManagedProcess> spawned = new CopyOnWriteArrayList<>();
+        volatile boolean wedgedFirst;
         private ServerSocket listener;
 
         @Override
         public ManagedProcess start(List<String> argv, Map<String, String> env, File cwd) throws IOException {
+            boolean wedged = wedgedFirst && argvList.isEmpty();
             argvList.add(argv);
             envList.add(env);
             int port = Integer.parseInt(env.get("PROXY_PORT"));
-            listener = new ServerSocket(port);
+            if (!wedged) listener = new ServerSocket(port);
             ManagedProcess p = ManagedProcess.start(
                 java.util.Arrays.asList(sleepBin(), "30"), env, cwd, null, null);
             spawned.add(p);
@@ -69,7 +71,7 @@ public class ProxyManagerTest {
         FakeFactory factory = new FakeFactory();
         File prefix = tempHome.newFolder("usr");
         File home = tempHome.newFolder("home");
-        ProxyManager pm = new ProxyManager(builder(), prefix, home, factory, port);
+        ProxyManager pm = new ProxyManager(builder(), prefix, home, factory, port, () -> -1);
         try {
             assertFalse(pm.isPortOpen());
             assertTrue(pm.ensureRunning());
@@ -85,6 +87,42 @@ public class ProxyManagerTest {
             // second call is a no-op while listening
             assertTrue(pm.ensureRunning());
             assertEquals(1, factory.argvList.size());
+        } finally {
+            pm.stop();
+            factory.close();
+        }
+    }
+
+    @Test
+    public void alienListenerOnPortIsNotAdoptedOrSpawnedOver() throws Exception {
+        try (ServerSocket alien = new ServerSocket(0)) {
+            int port = alien.getLocalPort();
+            FakeFactory factory = new FakeFactory();
+            File prefix = tempHome.newFolder("usr2");
+            File home = tempHome.newFolder("home2");
+            ProxyManager pm = new ProxyManager(builder(), prefix, home, factory, port, () -> -1);
+            try {
+                assertFalse(pm.ensureRunning());
+                assertEquals(0, factory.argvList.size());
+            } finally {
+                pm.stop();
+                factory.close();
+            }
+        }
+    }
+
+    @Test
+    public void wedgedFirstChildIsDestroyedAndRespawned() throws Exception {
+        int port = freePort();
+        FakeFactory factory = new FakeFactory();
+        factory.wedgedFirst = true;
+        File prefix = tempHome.newFolder("usr3");
+        File home = tempHome.newFolder("home3");
+        ProxyManager pm = new ProxyManager(builder(), prefix, home, factory, port, () -> -1);
+        try {
+            assertTrue(pm.ensureRunning());
+            assertEquals(2, factory.argvList.size());
+            assertFalse("first wedged child must be destroyed", factory.spawned.get(0).isAlive());
         } finally {
             pm.stop();
             factory.close();

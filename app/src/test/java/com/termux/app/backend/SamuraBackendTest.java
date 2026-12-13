@@ -41,7 +41,8 @@ public class SamuraBackendTest {
         final List<String> events;
         volatile boolean stopped;
         RecordingProxy(List<String> events) { this.events = events; }
-        @Override public boolean ensureRunning() { events.add("proxy-ensure"); return true; }
+        volatile boolean ensureResult = true;
+        @Override public boolean ensureRunning() { events.add("proxy-ensure"); return ensureResult; }
         @Override public void startMonitor() { events.add("proxy-monitor"); }
         @Override public void stop() { stopped = true; }
         @Override public boolean isPortOpen() { return true; }
@@ -62,6 +63,7 @@ public class SamuraBackendTest {
         final List<String> methods = new CopyOnWriteArrayList<>();
         final boolean promptError;
         final String sessionId;
+        volatile boolean initError;
 
         FakeServer(PipedInputStream in, PipedOutputStream out, boolean promptError, String sessionId) {
             this.in = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
@@ -92,7 +94,12 @@ public class SamuraBackendTest {
                     methods.add(method);
                     Object id = msg.get("id");
                     if ("initialize".equals(method)) {
-                        send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"protocolVersion\":1}}");
+                        if (initError) {
+                            send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                                + ",\"error\":{\"code\":-32000,\"message\":\"init boom\"}}");
+                        } else {
+                            send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"protocolVersion\":1}}");
+                        }
                     } else if ("session/new".equals(method)) {
                         send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\"" + sessionId + "\"}}");
                     } else if ("session/load".equals(method)) {
@@ -134,6 +141,7 @@ public class SamuraBackendTest {
         final List<FakeHandle> handles = new CopyOnWriteArrayList<>();
         final AtomicInteger counter = new AtomicInteger();
         volatile boolean promptError;
+        volatile boolean initError;
 
         FakeFactory(List<String> events) { this.events = events; }
 
@@ -146,6 +154,7 @@ public class SamuraBackendTest {
             PipedInputStream serverIn = new PipedInputStream(clientOut);
             String sid = "ses_" + counter.incrementAndGet();
             FakeServer server = new FakeServer(serverIn, serverOut, promptError, sid);
+            server.initError = initError;
             server.start();
             AcpTransport transport = new AcpTransport(clientIn, clientOut);
             AcpClient client = new AcpClient(transport, listener);
@@ -158,10 +167,13 @@ public class SamuraBackendTest {
         FakeServer server(int i) { return handles.get(i).server; }
     }
 
+    volatile RecordingProxy lastProxy;
+
     private SamuraBackend backend(List<String> events, FakeFactory factory,
                                   SessionRegistry registry, RecordingListener listener) {
+        lastProxy = new RecordingProxy(events);
         return new SamuraBackend(
-            new RecordingProxy(events), factory, registry,
+            lastProxy, factory, registry,
             () -> events.add("sweep"),
             () -> events.add("second-stage"),
             new File("/tmp/sam-bt-home"), listener, 50);
@@ -257,5 +269,71 @@ public class SamuraBackendTest {
             backend.stop();
         }
         assertTrue(factory.handles.get(1).destroyed);
+    }
+
+    @Test
+    public void initializeFailureIsRetriedWithAnotherSpawn() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.initError = true;
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("second spawn after init failure", () -> factory.handles.size() >= 2);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void proxyFailureSurfacesStatus() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        lastProxy.ensureResult = false;
+        try {
+            backend.start();
+            await("proxy status", () -> listener.statuses.stream()
+                .anyMatch(s -> s.contains("proxy")));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void startFailureResetsRunningSoRetryIsPossible() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        AtomicInteger attempts = new AtomicInteger();
+        SamuraBackend backend = new SamuraBackend(
+            new RecordingProxy(events), factory, new SessionRegistry(new MemStore()),
+            () -> { attempts.incrementAndGet(); throw new RuntimeException("sweep boom"); },
+            () -> { }, new File("/tmp/sam-bt-home"), listener, 50);
+        for (int i = 0; i < 2; i++) {
+            try {
+                backend.start();
+                fail("start should have thrown");
+            } catch (RuntimeException expected) {
+                assertEquals("sweep boom", expected.getMessage());
+            }
+        }
+        assertEquals(2, attempts.get());
+    }
+
+    @Test
+    public void appendLineRotatesAtOneMb() throws Exception {
+        File home = java.nio.file.Files.createTempDirectory("samura-log").toFile();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 10000; i++) sb.append('x');
+        String filler = sb.toString();
+        for (int i = 0; i < 150; i++) SamuraBackend.appendLine(home, "acp.log", filler);
+        File log = new File(new File(home, "tmp"), "acp.log");
+        assertTrue(log.length() > 0);
+        assertTrue("log grew unbounded: " + log.length(), log.length() < 1_200_000);
     }
 }

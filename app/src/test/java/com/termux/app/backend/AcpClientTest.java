@@ -48,6 +48,8 @@ public class AcpClientTest {
         final Writer out;
         final ConcurrentLinkedQueue<JSONObject> received = new ConcurrentLinkedQueue<>();
         volatile Thread thread;
+        volatile boolean unknownReverse;
+        volatile JSONObject lastErrorReply;
 
         FakeServer(PipedInputStream serverIn, PipedOutputStream serverOut) {
             this.in = new BufferedReader(new InputStreamReader(serverIn, StandardCharsets.UTF_8));
@@ -91,6 +93,14 @@ public class AcpClientTest {
 
                 JSONObject pr = read();
                 assertEquals("session/prompt", pr.getString("method"));
+                if (unknownReverse) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"foo/bar\",\"params\":{}}");
+                    JSONObject errReply = read();
+                    lastErrorReply = errReply;
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + pr.get("id")
+                        + ",\"result\":{\"stopReason\":\"end_turn\"}}");
+                    return;
+                }
                 send("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":"
                     + "{\"sessionId\":\"ses_test\",\"update\":{\"sessionUpdate\":\"tool_call\"}}}");
                 send("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/request_permission\",\"params\":"
@@ -153,6 +163,62 @@ public class AcpClientTest {
         assertEquals(1, listener.updates.size());
         client.cancelSession("ses_test");
         transport.close();
+        serverOut.close();
+    }
+
+    @Test
+    public void unknownReverseMethodGetsMethodNotFoundReply() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        FakeServer server = new FakeServer(serverIn, serverOut);
+        server.unknownReverse = true;
+        server.start();
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        AcpClient client = new AcpClient(transport, new RecordingListener());
+        transport.start();
+        CountDownLatch initLatch = new CountDownLatch(1);
+        client.initialize(r -> initLatch.countDown(), e -> fail(e.toString()));
+        assertTrue(initLatch.await(10, TimeUnit.SECONDS));
+        CountDownLatch newLatch = new CountDownLatch(1);
+        client.newSession("/tmp", sid -> newLatch.countDown(), e -> fail(e.toString()));
+        assertTrue(newLatch.await(10, TimeUnit.SECONDS));
+        CountDownLatch promptLatch = new CountDownLatch(1);
+        client.prompt("ses_test", "hi", r -> promptLatch.countDown(), e -> fail(e.toString()));
+        assertTrue(promptLatch.await(10, TimeUnit.SECONDS));
+        assertNotNull(server.lastErrorReply);
+        assertEquals(-32601, server.lastErrorReply.getJSONObject("error").getInt("code"));
+        transport.close();
+        serverOut.close();
+    }
+
+    @Test
+    public void pendingPermissionsSnapshotAndClearOnClose() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        serverOut.write(("{"
+            + "\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/request_permission\",\"params\":"
+            + "{\"sessionId\":\"ses_x\",\"options\":[{\"optionId\":\"once\",\"kind\":\"allow_once\"}]}}"
+            + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        serverOut.flush();
+        assertTrue(listener.permissionLatch.await(10, TimeUnit.SECONDS));
+        assertEquals(1, client.pendingPermissionSnapshots().size());
+        assertEquals("0", client.pendingPermissionSnapshots().get(0).optString("requestId"));
+        transport.close();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline && client.pendingPermissionCount() != 0) {
+            Thread.sleep(25);
+        }
+        assertEquals(0, client.pendingPermissionCount());
+        // answering after close is a silent no-op (must not throw or send)
+        client.answerPermission("0", "once");
         serverOut.close();
     }
 }

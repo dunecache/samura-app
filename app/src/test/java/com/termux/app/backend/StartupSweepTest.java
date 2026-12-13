@@ -33,6 +33,29 @@ public class StartupSweepTest {
     }
 
     @Test
+    public void mentionOfPathInArgsIsNotACmdlineMatch() {
+        // grep mentioning the libexec dir must NOT be a kill candidate
+        assertFalse(StartupSweep.isSamuraCmdline(
+            "grep -r " + LIBEXEC + " /data/data/dev.samura/files/home", LIBEXEC));
+        assertFalse(StartupSweep.isSamuraCmdline(
+            "bash -c grep " + LIBEXEC + "/opencode-v2-musl.bin logcat", LIBEXEC));
+        assertTrue(StartupSweep.isSamuraCmdline(
+            "python3 " + LIBEXEC + "/proxy.py", LIBEXEC));
+    }
+
+    @Test
+    public void sweepTermsThenKillsRemaining() throws Exception {
+        File stale = new File(tmp.getRoot(), "4242");
+        stale.mkdir();
+        writeCmdline(stale, LIBEXEC + "/opencode-v2-musl.bin\0acp\0");
+        java.util.List<String> signals = new java.util.ArrayList<>();
+        StartupSweep.Killer killer = (pid, force) -> signals.add(pid + (force ? ":KILL" : ":TERM"));
+        int killed = StartupSweep.sweep(tmp.getRoot(), LIBEXEC, -1, killer);
+        assertEquals(1, killed);
+        assertEquals(java.util.Arrays.asList("4242:TERM", "4242:KILL"), signals);
+    }
+
+    @Test
     public void findStaleExcludesSelfAndNonNumeric() throws Exception {
         File stale = new File(tmp.getRoot(), "1111");
         stale.mkdir();

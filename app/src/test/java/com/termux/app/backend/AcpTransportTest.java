@@ -81,6 +81,37 @@ public class AcpTransportTest {
     }
 
     @Test
+    public void throwingHandlerDoesNotKillReader() throws Exception {
+        Pipe pipe = new Pipe();
+        AcpTransport t = pipe.transport;
+        CountDownLatch secondLatch = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        t.setNotificationHandler(p -> {
+            if (calls.incrementAndGet() == 1) throw new RuntimeException("driver bug");
+            secondLatch.countDown();
+        });
+        pipe.serverWrites(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"n\":1}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"n\":2}}");
+        assertTrue(secondLatch.await(5, TimeUnit.SECONDS));
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    public void sendErrorWritesMethodNotFoundLine() throws Exception {
+        ByteArrayOutputStream sent = new ByteArrayOutputStream();
+        AcpTransport t = new AcpTransport(new java.io.ByteArrayInputStream(new byte[0]), sent);
+        org.json.JSONObject err = new org.json.JSONObject();
+        err.put("code", -32601);
+        err.put("message", "method not found: foo/x");
+        t.sendError(99, err);
+        String line = sent.toString("UTF-8").trim();
+        org.json.JSONObject msg = new org.json.JSONObject(line);
+        assertEquals(99, msg.getInt("id"));
+        assertEquals(-32601, msg.getJSONObject("error").getInt("code"));
+    }
+
+    @Test
     public void closeFailsPendingRequests() throws Exception {
         // InputStream with no data and no EOF: use a pipe kept open.
         java.io.PipedOutputStream pos = new java.io.PipedOutputStream();
