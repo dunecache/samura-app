@@ -45,8 +45,8 @@ public final class StartupSweep {
         for (int i = 0; i < tokens.length; i++) {
             String token = tokens[i];
             if (i == 0 && token.startsWith(base + "/")) return true;
-            if (token.equals(base + "/proxy.py") || token.equals(base + "/proxy-watchdog.sh")
-                || token.equals(base + "/opencode-v2-musl.bin")) return true;
+            if (i == 1 && (token.equals(base + "/proxy.py") || token.equals(base + "/proxy-watchdog.sh")
+                || token.equals(base + "/opencode-v2-musl.bin"))) return true;
         }
         return false;
     }
