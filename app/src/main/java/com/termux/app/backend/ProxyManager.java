@@ -36,7 +36,7 @@ public final class ProxyManager {
     private ManagedProcess child;
     private Thread monitor;
     private volatile boolean monitorRunning;
-    private Writer logWriter;
+    private static Writer staticLogWriter;
 
     public ProxyManager(final EnvBuilder envBuilder, File prefix, final File homeDir) {
         this(envBuilder, prefix, homeDir, new ProcessFactory() {
@@ -44,10 +44,10 @@ public final class ProxyManager {
             public ManagedProcess start(List<String> argv, Map<String, String> env, File cwd) throws IOException {
                 return ManagedProcess.start(argv, env, cwd,
                     new ManagedProcess.LineListener() {
-                        @Override public void onLine(String line) { appendLog(homeDir, line); }
+                        @Override public void onLine(String line) { appendLogLine(homeDir, line); }
                     },
                     new ManagedProcess.LineListener() {
-                        @Override public void onLine(String line) { appendLog(homeDir, line); }
+                        @Override public void onLine(String line) { appendLogLine(homeDir, line); }
                     });
             }
         }, PORT);
@@ -137,10 +137,10 @@ public final class ProxyManager {
                 child = null;
             }
         }
-        synchronized (this) {
-            if (logWriter != null) {
-                try { logWriter.close(); } catch (IOException ignored) { }
-                logWriter = null;
+        synchronized (ProxyManager.class) {
+            if (staticLogWriter != null) {
+                try { staticLogWriter.close(); } catch (IOException ignored) { }
+                staticLogWriter = null;
             }
         }
     }
@@ -149,15 +149,15 @@ public final class ProxyManager {
         return new File(new File(homeDir, "tmp"), "proxy.log");
     }
 
-    private synchronized void appendLog(File homeDirIgnored, String line) {
+    private static synchronized void appendLogLine(File homeDir, String line) {
         try {
-            if (logWriter == null) {
-                File log = logFile();
+            if (staticLogWriter == null) {
+                File log = new File(new File(homeDir, "tmp"), "proxy.log");
                 log.getParentFile().mkdirs();
-                logWriter = new FileWriter(log, true);
+                staticLogWriter = new FileWriter(log, true);
             }
-            logWriter.write(line + "\n");
-            logWriter.flush();
+            staticLogWriter.write(line + "\n");
+            staticLogWriter.flush();
         } catch (IOException ignored) {
         }
     }
