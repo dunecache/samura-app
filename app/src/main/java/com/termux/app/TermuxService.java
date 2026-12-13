@@ -183,7 +183,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             TermuxConstants.TERMUX_HOME_DIR_PATH + "/tmp",
             TimeZone.getDefault().getID(),
             System.getenv("LANG"), System.getenv("TERM"),
-            BuildConfig.VERSION_NAME, System.getenv("ANDROID_ROOT"), path);
+            com.termux.BuildConfig.VERSION_NAME, System.getenv("ANDROID_ROOT"), path);
         SessionRegistry registry = new SessionRegistry(new SessionRegistry.StringStore() {
             @Override public String get(String key) {
                 return getSharedPreferences("samura-sessions", MODE_PRIVATE).getString(key, null);
@@ -227,7 +227,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         try {
             startSamuraBackend();
         } catch (Exception e) {
-            Logger.logError(LOG_TAG, "Failed to start Samura backend", e);
+            Logger.logStackTraceWithMessage(LOG_TAG, "Failed to start Samura backend", e);
         }
     }
 
@@ -282,7 +282,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             try {
                 mSamuraBackend.stop();
             } catch (Exception e) {
-                Logger.logError(LOG_TAG, "Failed to stop Samura backend", e);
+                Logger.logStackTraceWithMessage(LOG_TAG, "Failed to stop Samura backend", e);
             }
             mSamuraBackend = null;
         }
