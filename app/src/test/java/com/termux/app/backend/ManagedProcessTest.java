@@ -62,7 +62,7 @@ public class ManagedProcessTest {
             p.stdout(); // stream must be readable line-wise
             String line = null;
             long deadline = System.currentTimeMillis() + 10000;
-            java.io.Reader polling = reader;
+            java.io.BufferedReader polling = reader;
             while (System.currentTimeMillis() < deadline && line == null) {
                 if (polling.ready()) line = polling.readLine();
                 else Thread.sleep(50);
