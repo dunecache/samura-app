@@ -74,6 +74,10 @@ public final class AcpTransport {
 
     public void sendRequest(String method, JSONObject params,
                             Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        if (closed) {
+            if (onErr != null) onErr.accept(errorObject(-32000, "transport closed"));
+            return;
+        }
         long id = nextId.incrementAndGet();
         pending.put(id, new Pending(onOk, onErr));
         JSONObject msg = base();

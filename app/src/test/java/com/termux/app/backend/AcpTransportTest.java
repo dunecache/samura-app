@@ -20,21 +20,28 @@ import static org.junit.Assert.fail;
 @RunWith(RobolectricTestRunner.class)
 public class AcpTransportTest {
 
-    private static AcpTransport transport(String serverLines, ByteArrayOutputStream sent) {
-        AcpTransport t = new AcpTransport(
-            new ByteArrayInputStream(serverLines.getBytes(StandardCharsets.UTF_8)), sent);
-        t.start();
-        return t;
+    private static final class Pipe {
+        final java.io.PipedOutputStream serverSide = new java.io.PipedOutputStream();
+        final java.io.PipedInputStream clientSide = new java.io.PipedInputStream(serverSide);
+        final ByteArrayOutputStream sent = new ByteArrayOutputStream();
+        final AcpTransport transport = new AcpTransport(clientSide, sent);
+
+        Pipe() throws Exception {
+            transport.start();
+        }
+
+        void serverWrites(String... lines) throws Exception {
+            for (String line : lines) {
+                serverSide.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                serverSide.flush();
+            }
+        }
     }
 
     @Test
     public void correlatesResponsesAndIgnoresGarbage() throws Exception {
-        String lines =
-            "this is not json\n"
-            + "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":1}}\n"
-            + "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1,\"message\":\"boom\"}}\n";
-        ByteArrayOutputStream sent = new ByteArrayOutputStream();
-        AcpTransport t = transport(lines, sent);
+        Pipe pipe = new Pipe();
+        AcpTransport t = pipe.transport;
         CountDownLatch okLatch = new CountDownLatch(1);
         CountDownLatch errLatch = new CountDownLatch(1);
         AtomicReference<JSONObject> okRef = new AtomicReference<>();
@@ -43,6 +50,10 @@ public class AcpTransportTest {
             e -> fail("unexpected error callback"));
         t.sendRequest("session/new", new JSONObject(), r -> fail("unexpected ok callback"),
             e -> { errRef.set(e); errLatch.countDown(); });
+        pipe.serverWrites(
+            "this is not json",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":1}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1,\"message\":\"boom\"}}");
         assertTrue(okLatch.await(5, TimeUnit.SECONDS));
         assertTrue(errLatch.await(5, TimeUnit.SECONDS));
         assertEquals(1, okRef.get().getInt("ok"));
@@ -51,16 +62,17 @@ public class AcpTransportTest {
 
     @Test
     public void routesNotificationsAndReverseRequests() throws Exception {
-        String lines =
-            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n"
-            + "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/request_permission\",\"params\":{}}\n";
-        AcpTransport t = transport(lines, new ByteArrayOutputStream());
+        Pipe pipe = new Pipe();
+        AcpTransport t = pipe.transport;
         CountDownLatch noteLatch = new CountDownLatch(1);
         CountDownLatch revLatch = new CountDownLatch(1);
         AtomicReference<JSONObject> noteRef = new AtomicReference<>();
         AtomicReference<JSONObject> revRef = new AtomicReference<>();
         t.setNotificationHandler(p -> { noteRef.set(p); noteLatch.countDown(); });
         t.setReverseRequestHandler(m -> { revRef.set(m); revLatch.countDown(); });
+        pipe.serverWrites(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/request_permission\",\"params\":{}}");
         assertTrue(noteLatch.await(5, TimeUnit.SECONDS));
         assertTrue(revLatch.await(5, TimeUnit.SECONDS));
         assertEquals("s1", noteRef.get().getString("sessionId"));
