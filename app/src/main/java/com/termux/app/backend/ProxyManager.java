@@ -80,6 +80,7 @@ public final class ProxyManager {
                 List<String> argv = Arrays.asList("python3",
                     new File(prefix, "libexec/opencode/proxy.py").getPath());
                 try {
+                    homeDir.mkdirs();
                     child = factory.start(argv, env, homeDir);
                 } catch (IOException e) {
                     return false;

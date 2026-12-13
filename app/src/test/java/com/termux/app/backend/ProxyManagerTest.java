@@ -59,13 +59,16 @@ public class ProxyManagerTest {
             System.getenv("PATH") == null ? "/usr/bin:/bin" : System.getenv("PATH"));
     }
 
+    @org.junit.Rule
+    public TemporaryFolder tempHome = new TemporaryFolder();
+
     @Test
     public void spawnsProxyOnceWithCorrectEnvAndArgv() throws Exception {
         int port = freePort();
         FakeFactory factory = new FakeFactory();
-        ProxyManager pm = new ProxyManager(builder(),
-            new File("/data/data/dev.samura/files/usr"),
-            new File("/data/data/dev.samura/files/home"), factory, port);
+        File prefix = tempHome.newFolder("usr");
+        File home = tempHome.newFolder("home");
+        ProxyManager pm = new ProxyManager(builder(), prefix, home, factory, port);
         try {
             assertFalse(pm.isPortOpen());
             assertTrue(pm.ensureRunning());
