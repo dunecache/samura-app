@@ -195,6 +195,7 @@ public final class AcpTransport {
         }
     }
 
+    /** Error callbacks always receive the JSON-RPC error object itself ({code,message}). */
     static JSONObject errorObject(int code, String message) {
         JSONObject error = new JSONObject();
         try {
@@ -202,12 +203,7 @@ public final class AcpTransport {
             error.put("message", message == null ? "" : message);
         } catch (Exception ignored) {
         }
-        JSONObject wrapper = new JSONObject();
-        try {
-            wrapper.put("error", error);
-        } catch (Exception ignored) {
-        }
-        return wrapper;
+        return error;
     }
 
     private static long parseId(Object raw) {

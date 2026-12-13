@@ -57,7 +57,7 @@ public class AcpTransportTest {
         assertTrue(okLatch.await(5, TimeUnit.SECONDS));
         assertTrue(errLatch.await(5, TimeUnit.SECONDS));
         assertEquals(1, okRef.get().getInt("ok"));
-        assertEquals("boom", errRef.get().getJSONObject("error").getString("message"));
+        assertEquals("boom", errRef.get().getString("message"));
     }
 
     @Test
