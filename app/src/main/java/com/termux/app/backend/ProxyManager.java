@@ -10,12 +10,15 @@ import java.net.Socket;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntSupplier;
+import java.util.function.Predicate;
 
 /**
- * Owns the proxy.py child process: spawn (only when its port is closed),
- * health-check by loopback connect, restart from a monitor thread, and
- * bounded proxy.log rotation. Samura's proxy listens on 18080 so it can
- * coexist with stock Termux's own proxy on 8080.
+ * Owns the proxy.py child process on port 18080: spawn only when the port
+ * is closed, never adopt a foreign listener (a stale samura proxy is
+ * swept by exact cmdline first; anything else still listening is alien
+ * and reported as failure), destroy-and-respawn a wedged child that is
+ * alive but not listening, and restart from a monitor thread.
  */
 public final class ProxyManager implements SamuraBackend.ProxyPort {
 
@@ -26,17 +29,18 @@ public final class ProxyManager implements SamuraBackend.ProxyPort {
     public static final int PORT = EnvBuilder.SAMURA_PROXY_PORT;
     private static final long DEFAULT_MONITOR_INTERVAL_MS = 60_000L;
     private static final long LOG_ROTATE_BYTES = 1_048_576L;
+    private static final long SPAWN_WAIT_MS = 5000L;
 
     private final EnvBuilder envBuilder;
     private final File prefix;
     private final File homeDir;
     private final ProcessFactory factory;
     private final int port;
+    private final IntSupplier pidSupplier;
     private final Object lock = new Object();
     private ManagedProcess child;
     private Thread monitor;
     private volatile boolean monitorRunning;
-    private static Writer staticLogWriter;
 
     public ProxyManager(final EnvBuilder envBuilder, File prefix, final File homeDir) {
         this(envBuilder, prefix, homeDir, new ProcessFactory() {
@@ -50,18 +54,22 @@ public final class ProxyManager implements SamuraBackend.ProxyPort {
                         @Override public void onLine(String line) { appendLogLine(homeDir, line); }
                     });
             }
-        }, PORT);
+        }, PORT, new IntSupplier() {
+            @Override public int getAsInt() { return android.os.Process.myPid(); }
+        });
     }
 
     public ProxyManager(EnvBuilder envBuilder, File prefix, File homeDir,
-                        ProcessFactory factory, int port) {
+                        ProcessFactory factory, int port, IntSupplier pidSupplier) {
         this.envBuilder = envBuilder;
         this.prefix = prefix;
         this.homeDir = homeDir;
         this.factory = factory;
         this.port = port;
+        this.pidSupplier = pidSupplier;
     }
 
+    @Override
     public boolean isPortOpen() {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
@@ -71,39 +79,78 @@ public final class ProxyManager implements SamuraBackend.ProxyPort {
         }
     }
 
+    @Override
     public boolean ensureRunning() {
         synchronized (lock) {
-            if (isPortOpen()) return true;
-            if (child == null || !child.isAlive()) {
-                Map<String, String> env = envBuilder.proxyEnv(envBuilder.baseEnv());
-                env.put("PROXY_PORT", String.valueOf(port));
-                List<String> argv = Arrays.asList("python3",
-                    new File(prefix, "libexec/opencode/proxy.py").getPath());
-                try {
-                    homeDir.mkdirs();
-                    child = factory.start(argv, env, homeDir);
-                } catch (IOException e) {
-                    return false;
-                }
+            if (isPortOpen()) {
+                if (child != null && child.isAlive()) return true;
+                // Listener we do not own: kill stale samura proxies by exact
+                // cmdline, then re-check. Still open afterwards = alien.
+                sweepStaleProxy();
+                if (isPortOpen()) return false;
             }
-            long deadline = System.currentTimeMillis() + 5000;
-            while (System.currentTimeMillis() < deadline) {
-                if (isPortOpen()) return true;
-                if (!child.isAlive()) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (child != null && child.isAlive()) {
+                    if (waitForPort(SPAWN_WAIT_MS)) return true;
+                    child.destroyGracefully(1000); // wedged: alive but not listening
                     child = null;
-                    return false;
+                    continue;
                 }
-                try {
-                    Thread.sleep(100);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return isPortOpen();
+                child = null;
+                if (!spawnOnce()) return false;
+                if (waitForPort(SPAWN_WAIT_MS)) return true;
+                if (child != null && child.isAlive()) {
+                    child.destroyGracefully(1000); // wedged first spawn: respawn
+                    child = null;
                 }
+                // died during wait: loop respawns
             }
-            return isPortOpen();
+            return isPortOpen() && child != null && child.isAlive();
         }
     }
 
+    private boolean spawnOnce() {
+        Map<String, String> env = envBuilder.proxyEnv(envBuilder.baseEnv());
+        env.put("PROXY_PORT", String.valueOf(port));
+        List<String> argv = Arrays.asList("python3",
+            new File(prefix, "libexec/opencode/proxy.py").getPath());
+        try {
+            homeDir.mkdirs();
+            child = factory.start(argv, env, homeDir);
+            return true;
+        } catch (IOException e) {
+            child = null;
+            return false;
+        }
+    }
+
+    private boolean waitForPort(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (isPortOpen()) return true;
+            if (child != null && !child.isAlive()) return false;
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return isPortOpen();
+            }
+        }
+        return isPortOpen();
+    }
+
+    private void sweepStaleProxy() {
+        final String libexec = new File(prefix, "libexec/opencode").getPath();
+        StartupSweep.sweepMatching(new File("/proc"), pidSupplier.getAsInt(),
+            new Predicate<String>() {
+                @Override public boolean test(String cmdline) {
+                    return StartupSweep.isSamuraCmdline(cmdline, libexec)
+                        && cmdline.contains("/proxy.py");
+                }
+            });
+    }
+
+    @Override
     public synchronized void startMonitor() {
         startMonitor(DEFAULT_MONITOR_INTERVAL_MS);
     }
@@ -129,6 +176,7 @@ public final class ProxyManager implements SamuraBackend.ProxyPort {
         monitor.start();
     }
 
+    @Override
     public void stop() {
         monitorRunning = false;
         if (monitor != null) monitor.interrupt();
@@ -136,12 +184,6 @@ public final class ProxyManager implements SamuraBackend.ProxyPort {
             if (child != null) {
                 child.destroyGracefully(2000);
                 child = null;
-            }
-        }
-        synchronized (ProxyManager.class) {
-            if (staticLogWriter != null) {
-                try { staticLogWriter.close(); } catch (IOException ignored) { }
-                staticLogWriter = null;
             }
         }
     }
@@ -152,13 +194,15 @@ public final class ProxyManager implements SamuraBackend.ProxyPort {
 
     private static synchronized void appendLogLine(File homeDir, String line) {
         try {
-            if (staticLogWriter == null) {
-                File log = new File(new File(homeDir, "tmp"), "proxy.log");
-                log.getParentFile().mkdirs();
-                staticLogWriter = new FileWriter(log, true);
+            File dir = new File(homeDir, "tmp");
+            dir.mkdirs();
+            File log = new File(dir, "proxy.log");
+            if (log.isFile() && log.length() > LOG_ROTATE_BYTES) {
+                new FileOutputStream(log, false).close();
             }
-            staticLogWriter.write(line + "\n");
-            staticLogWriter.flush();
+            Writer w = new FileWriter(log, true);
+            w.write(line + "\n");
+            w.close();
         } catch (IOException ignored) {
         }
     }

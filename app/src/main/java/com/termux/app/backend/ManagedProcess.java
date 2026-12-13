@@ -103,7 +103,13 @@ public final class ManagedProcess {
             public void run() {
                 try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
                     String line;
-                    while ((line = r.readLine()) != null) listener.onLine(line);
+                    while ((line = r.readLine()) != null) {
+                        try {
+                            listener.onLine(line);
+                        } catch (RuntimeException ignored) {
+                            // A throwing listener must never kill the reader.
+                        }
+                    }
                 } catch (IOException ignored) {
                 }
             }

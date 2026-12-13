@@ -44,6 +44,7 @@ public final class AcpTransport {
     private final Object writeLock = new Object();
     private volatile NotificationHandler notificationHandler;
     private volatile ReverseRequestHandler reverseRequestHandler;
+    private volatile Runnable closeListener;
     private volatile boolean closed;
     private Thread reader;
 
@@ -102,19 +103,38 @@ public final class AcpTransport {
         }
     }
 
-    public void sendResult(Object rawId, JSONObject result) {
+    public boolean sendResult(Object rawId, JSONObject result) {
         JSONObject msg = base();
         try {
             msg.put("id", rawId);
             msg.put("result", result);
             sendRaw(msg);
-        } catch (Exception ignored) {
+            return true;
+        } catch (Exception e) {
+            return false;
         }
+    }
+
+    public boolean sendError(Object rawId, JSONObject error) {
+        JSONObject msg = base();
+        try {
+            msg.put("id", rawId);
+            msg.put("error", error);
+            sendRaw(msg);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public void setCloseListener(Runnable listener) {
+        this.closeListener = listener;
     }
 
     public void close() {
         if (closed) return;
         closed = true;
+        notifyClosed();
         failAllPending("transport closed");
         try { in.close(); } catch (IOException ignored) { }
         try { out.close(); } catch (IOException ignored) { }
@@ -154,7 +174,18 @@ public final class AcpTransport {
         } finally {
             if (!closed) {
                 closed = true;
+                notifyClosed();
                 failAllPending("transport closed");
+            }
+        }
+    }
+
+    private void notifyClosed() {
+        Runnable l = closeListener;
+        if (l != null) {
+            try {
+                l.run();
+            } catch (RuntimeException ignored) {
             }
         }
     }
@@ -164,12 +195,23 @@ public final class AcpTransport {
         boolean hasId = msg.has("id");
         if (hasMethod && hasId) {
             ReverseRequestHandler h = reverseRequestHandler;
-            if (h != null) h.onReverseRequest(msg);
+            if (h != null) {
+                try {
+                    h.onReverseRequest(msg);
+                } catch (RuntimeException ignored) {
+                    // A throwing driver callback must never kill the reader.
+                }
+            }
             return;
         }
         if (hasMethod) {
             NotificationHandler h = notificationHandler;
-            if (h != null) h.onNotification(msg.optJSONObject("params"));
+            if (h != null) {
+                try {
+                    h.onNotification(msg.optJSONObject("params"));
+                } catch (RuntimeException ignored) {
+                }
+            }
             return;
         }
         if (hasId) {
@@ -177,11 +219,14 @@ public final class AcpTransport {
             Pending p = pending.remove(id);
             if (p == null) return;
             JSONObject error = msg.optJSONObject("error");
-            if (error != null) {
-                if (p.onErr != null) p.onErr.accept(error);
-            } else {
-                JSONObject result = msg.optJSONObject("result");
-                if (p.onOk != null) p.onOk.accept(result == null ? new JSONObject() : result);
+            try {
+                if (error != null) {
+                    if (p.onErr != null) p.onErr.accept(error);
+                } else {
+                    JSONObject result = msg.optJSONObject("result");
+                    if (p.onOk != null) p.onOk.accept(result == null ? new JSONObject() : result);
+                }
+            } catch (RuntimeException ignored) {
             }
         }
     }

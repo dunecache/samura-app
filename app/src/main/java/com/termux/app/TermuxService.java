@@ -224,11 +224,17 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
         SystemEventReceiver.registerPackageUpdateEvents(this);
 
-        try {
-            startSamuraBackend();
-        } catch (Exception e) {
-            Logger.logStackTraceWithMessage(LOG_TAG, "Failed to start Samura backend", e);
-        }
+        // Backend start can block (second stage, proxy wait): never run it
+        // on the service main thread from onCreate.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    startSamuraBackend();
+                } catch (Exception e) {
+                    Logger.logStackTraceWithMessage(LOG_TAG, "Failed to start Samura backend", e);
+                }
+            }
+        }, "samura-backend-start").start();
     }
 
     @SuppressLint("Wakelock")
@@ -279,12 +285,17 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         Logger.logVerbose(LOG_TAG, "onDestroy");
 
         if (mSamuraBackend != null) {
-            try {
-                mSamuraBackend.stop();
-            } catch (Exception e) {
-                Logger.logStackTraceWithMessage(LOG_TAG, "Failed to stop Samura backend", e);
-            }
+            final SamuraBackend backend = mSamuraBackend;
             mSamuraBackend = null;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        backend.stop();
+                    } catch (Exception e) {
+                        Logger.logStackTraceWithMessage(LOG_TAG, "Failed to stop Samura backend", e);
+                    }
+                }
+            }, "samura-backend-stop").start();
         }
 
         TermuxShellUtils.clearTermuxTMPDIR(true);

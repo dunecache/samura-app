@@ -1,5 +1,6 @@
 package com.termux.app.backend;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -38,7 +39,15 @@ public final class SamuraBackend {
     private final ProxyPort proxy;
     private final AcpHandleFactory acpFactory;
     private final SessionRegistry registry;
+    private static final BackendListener NOOP_LISTENER = new BackendListener() {
+        @Override public void onStatus(String status) { }
+        @Override public void onUpdate(JSONObject params) { }
+        @Override public void onPermissionRequest(String requestId, String sessionId,
+                                                  JSONArray options, JSONObject raw) { }
+    };
+
     private final Runnable startupSweep;
+    private final Runnable respawnSweep;
     private final Runnable secondStageRunner;
     private final File homeDir;
     private final BackendListener listener;
@@ -47,19 +56,23 @@ public final class SamuraBackend {
 
     private volatile boolean running;
     private volatile AcpHandle handle;
+    private volatile long nextRetryAtMs;
+    private long restartDelayMs;
     private Thread watcher;
 
     public SamuraBackend(ProxyPort proxy, AcpHandleFactory acpFactory, SessionRegistry registry,
-                         Runnable startupSweep, Runnable secondStageRunner,
+                         Runnable startupSweep, Runnable respawnSweep, Runnable secondStageRunner,
                          File homeDir, BackendListener listener, long pollIntervalMs) {
         this.proxy = proxy;
         this.acpFactory = acpFactory;
         this.registry = registry;
         this.startupSweep = startupSweep;
+        this.respawnSweep = respawnSweep;
         this.secondStageRunner = secondStageRunner;
         this.homeDir = homeDir;
-        this.listener = listener;
+        this.listener = listener == null ? NOOP_LISTENER : listener;
         this.pollIntervalMs = pollIntervalMs;
+        this.restartDelayMs = pollIntervalMs;
     }
 
     /** Production wiring (Android paths/processes). */
@@ -84,7 +97,19 @@ public final class SamuraBackend {
                 return new RealAcpHandle(envBuilder, prefix, homeDir, l);
             }
         };
-        return new SamuraBackend(proxy, factory, registry, sweep, secondStage,
+        Runnable respawnSweep = new Runnable() {
+            @Override public void run() {
+                final String libexec = new File(prefix, "libexec/opencode").getPath();
+                StartupSweep.sweepMatching(new File("/proc"), android.os.Process.myPid(),
+                    new java.util.function.Predicate<String>() {
+                        @Override public boolean test(String cmdline) {
+                            return cmdline.contains("opencode-v2-musl.bin")
+                                && StartupSweep.isSamuraCmdline(cmdline, libexec);
+                        }
+                    });
+            }
+        };
+        return new SamuraBackend(proxy, factory, registry, sweep, respawnSweep, secondStage,
             homeDir, listener, 1000);
     }
 
@@ -93,12 +118,21 @@ public final class SamuraBackend {
             if (running) return;
             running = true;
         }
-        startupSweep.run();
-        secondStageRunner.run();
-        proxy.ensureRunning();
-        proxy.startMonitor();
-        spawnAndInitialize();
-        startWatcher();
+        try {
+            startupSweep.run();
+            secondStageRunner.run();
+            if (!proxy.ensureRunning()) {
+                listener.onStatus("proxy not running: port 18080 unavailable");
+            }
+            proxy.startMonitor();
+            spawnAndInitialize();
+            startWatcher();
+        } catch (RuntimeException e) {
+            synchronized (lock) {
+                running = false;
+            }
+            throw e;
+        }
     }
 
     public void stop() {
@@ -183,6 +217,7 @@ public final class SamuraBackend {
             h = acpFactory.spawn(listener);
         } catch (Exception e) {
             listener.onStatus("acp spawn failed: " + e.getMessage());
+            scheduleRetry();
             return;
         }
         synchronized (lock) {
@@ -194,10 +229,31 @@ public final class SamuraBackend {
         }
         h.client().initialize(new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
+                synchronized (lock) {
+                    restartDelayMs = pollIntervalMs;
+                    nextRetryAtMs = 0;
+                }
                 loadOrNew(h);
                 listener.onStatus("acp ready");
             }
-        }, errorConsumer("acp initialize failed: "));
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                listener.onStatus("acp initialize failed: "
+                    + error.optString("message", error.toString()));
+                synchronized (lock) {
+                    if (handle == h) handle = null;
+                }
+                h.destroy();
+                scheduleRetry();
+            }
+        });
+    }
+
+    private void scheduleRetry() {
+        synchronized (lock) {
+            nextRetryAtMs = System.currentTimeMillis() + restartDelayMs;
+            restartDelayMs = Math.min(restartDelayMs * 2, 30000L);
+        }
     }
 
     private void loadOrNew(final AcpHandle h) {
@@ -241,9 +297,11 @@ public final class SamuraBackend {
                     }
                     AcpHandle h = handle;
                     if (running && (h == null || !h.isAlive())) {
+                        if (System.currentTimeMillis() < nextRetryAtMs) continue;
                         synchronized (lock) {
                             if (handle == h) handle = null;
                         }
+                        respawnSweep.run();
                         spawnAndInitialize();
                     }
                 }
@@ -272,11 +330,15 @@ public final class SamuraBackend {
         }
     }
 
-    private static synchronized void appendLine(File homeDir, String fileName, String line) {
+    static synchronized void appendLine(File homeDir, String fileName, String line) {
         try {
             File dir = new File(homeDir, "tmp");
             dir.mkdirs();
-            Writer w = new FileWriter(new File(dir, fileName), true);
+            File log = new File(dir, fileName);
+            if (log.isFile() && log.length() > 1_048_576L) {
+                new java.io.FileOutputStream(log, false).close();
+            }
+            Writer w = new FileWriter(log, true);
             w.write(line + "\n");
             w.close();
         } catch (IOException ignored) {

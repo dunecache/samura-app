@@ -17,9 +17,19 @@ public final class AcpClient {
 
     public static final int PROTOCOL_VERSION = 1;
 
+    private static final class PendingPermission {
+        final Object rawId;
+        final JSONObject raw;
+
+        PendingPermission(Object rawId, JSONObject raw) {
+            this.rawId = rawId;
+            this.raw = raw;
+        }
+    }
+
     private final AcpTransport transport;
     private final BackendListener listener;
-    private final Map<String, Object> pendingPermissions = new ConcurrentHashMap<>();
+    private final Map<String, PendingPermission> pendingPermissions = new ConcurrentHashMap<>();
 
     public AcpClient(AcpTransport transport, final BackendListener listener) {
         this.transport = transport;
@@ -34,6 +44,17 @@ public final class AcpClient {
             @Override
             public void onReverseRequest(JSONObject message) {
                 handleReverse(message);
+            }
+        });
+        transport.setCloseListener(new Runnable() {
+            @Override
+            public void run() {
+                int discarded = pendingPermissions.size();
+                pendingPermissions.clear();
+                if (discarded > 0 && listener != null) {
+                    listener.onStatus("acp connection closed; discarded "
+                        + discarded + " pending permission request(s)");
+                }
             }
         });
     }
@@ -107,8 +128,12 @@ public final class AcpClient {
 
     /** Resolves a queued permission request exactly once; unknown ids are a no-op. */
     public void answerPermission(String requestId, String optionId) {
-        Object rawId = pendingPermissions.remove(requestId);
-        if (rawId == null) return;
+        if (optionId == null || optionId.isEmpty()) {
+            if (listener != null) listener.onStatus("invalid permission option for request " + requestId);
+            return;
+        }
+        PendingPermission pending = pendingPermissions.remove(requestId);
+        if (pending == null) return;
         JSONObject outcome = new JSONObject();
         JSONObject result = new JSONObject();
         try {
@@ -117,20 +142,43 @@ public final class AcpClient {
             result.put("outcome", outcome);
         } catch (Exception ignored) {
         }
-        transport.sendResult(rawId, result);
+        if (!transport.sendResult(pending.rawId, result) && listener != null) {
+            listener.onStatus("failed to send permission answer for request " + requestId);
+        }
     }
 
     public int pendingPermissionCount() {
         return pendingPermissions.size();
     }
 
+    /** Snapshot for a (re)appearing driver: [{requestId, sessionId, options}]. */
+    public java.util.List<JSONObject> pendingPermissionSnapshots() {
+        java.util.List<JSONObject> out = new java.util.ArrayList<>();
+        for (Map.Entry<String, PendingPermission> e : pendingPermissions.entrySet()) {
+            JSONObject snap = new JSONObject();
+            JSONObject params = e.getValue().raw.optJSONObject("params");
+            try {
+                snap.put("requestId", e.getKey());
+                snap.put("sessionId", params == null ? "" : params.optString("sessionId", ""));
+                snap.put("options", params == null ? new JSONArray() : params.optJSONArray("options"));
+            } catch (Exception ignored) {
+            }
+            out.add(snap);
+        }
+        return out;
+    }
+
     private void handleReverse(JSONObject message) {
-        if (!"session/request_permission".equals(message.optString("method"))) return;
+        Object rawId = message.opt("id");
+        if (!"session/request_permission".equals(message.optString("method"))) {
+            transport.sendError(rawId,
+                AcpTransport.errorObject(-32601, "method not found: " + message.optString("method")));
+            return;
+        }
         JSONObject params = message.optJSONObject("params");
         if (params == null) params = new JSONObject();
-        Object rawId = message.opt("id");
         String requestId = String.valueOf(rawId);
-        pendingPermissions.put(requestId, rawId);
+        pendingPermissions.put(requestId, new PendingPermission(rawId, message));
         JSONArray options = params.optJSONArray("options");
         if (listener != null) {
             listener.onPermissionRequest(requestId, params.optString("sessionId", ""),

@@ -175,6 +175,7 @@ public class SamuraBackendTest {
         return new SamuraBackend(
             lastProxy, factory, registry,
             () -> events.add("sweep"),
+            () -> events.add("respawn-sweep"),
             () -> events.add("second-stage"),
             new File("/tmp/sam-bt-home"), listener, 50);
     }
@@ -313,6 +314,7 @@ public class SamuraBackendTest {
         SamuraBackend backend = new SamuraBackend(
             new RecordingProxy(events), factory, new SessionRegistry(new MemStore()),
             () -> { attempts.incrementAndGet(); throw new RuntimeException("sweep boom"); },
+            () -> { },
             () -> { }, new File("/tmp/sam-bt-home"), listener, 50);
         for (int i = 0; i < 2; i++) {
             try {
