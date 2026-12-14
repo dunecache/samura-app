@@ -61,8 +61,18 @@ final class TermuxInstaller {
 
     private static final String LOG_TAG = "TermuxInstaller";
 
+    public interface BootstrapProgressListener {
+        void onBootstrapProgress(int entriesExtracted);
+        void onBootstrapFailed(String detail);
+        void onBootstrapComplete();
+    }
+
     /** Performs bootstrap setup if necessary. */
     static void setupBootstrapIfNeeded(final Activity activity, final Runnable whenDone) {
+        setupBootstrapIfNeeded(activity, null, whenDone);
+    }
+
+    public static void setupBootstrapIfNeeded(final Activity activity, final BootstrapProgressListener listener, final Runnable whenDone) {
         String bootstrapErrorMessage;
         Error filesDirectoryAccessibleError;
 
@@ -107,6 +117,8 @@ final class TermuxInstaller {
             if (TermuxFileUtils.isTermuxPrefixDirectoryEmpty()) {
                 Logger.logInfo(LOG_TAG, "The termux prefix directory \"" + TERMUX_PREFIX_DIR_PATH + "\" exists but is empty or only contains specific unimportant files.");
             } else {
+                if (listener != null)
+                    listener.onBootstrapComplete();
                 whenDone.run();
                 return;
             }
@@ -114,7 +126,7 @@ final class TermuxInstaller {
             Logger.logInfo(LOG_TAG, "The termux prefix directory \"" + TERMUX_PREFIX_DIR_PATH + "\" does not exist but another file exists at its destination.");
         }
 
-        final ProgressDialog progress = ProgressDialog.show(activity, null, activity.getString(R.string.bootstrap_installer_body), true, false);
+        final ProgressDialog progress = listener == null ? ProgressDialog.show(activity, null, activity.getString(R.string.bootstrap_installer_body), true, false) : null;
         new Thread() {
             @Override
             public void run() {
@@ -126,6 +138,10 @@ final class TermuxInstaller {
                     // Delete prefix staging directory or any file at its destination
                     error = FileUtils.deleteFile("termux prefix staging directory", TERMUX_STAGING_PREFIX_DIR_PATH, true);
                     if (error != null) {
+                        if (listener != null) {
+                            failExtraction(listener, activity, Error.getErrorMarkdownString(error));
+                            return;
+                        }
                         showBootstrapErrorDialog(activity, whenDone, Error.getErrorMarkdownString(error));
                         return;
                     }
@@ -133,6 +149,10 @@ final class TermuxInstaller {
                     // Delete prefix directory or any file at its destination
                     error = FileUtils.deleteFile("termux prefix directory", TERMUX_PREFIX_DIR_PATH, true);
                     if (error != null) {
+                        if (listener != null) {
+                            failExtraction(listener, activity, Error.getErrorMarkdownString(error));
+                            return;
+                        }
                         showBootstrapErrorDialog(activity, whenDone, Error.getErrorMarkdownString(error));
                         return;
                     }
@@ -140,6 +160,10 @@ final class TermuxInstaller {
                     // Create prefix staging directory if it does not already exist and set required permissions
                     error = TermuxFileUtils.isTermuxPrefixStagingDirectoryAccessible(true, true);
                     if (error != null) {
+                        if (listener != null) {
+                            failExtraction(listener, activity, Error.getErrorMarkdownString(error));
+                            return;
+                        }
                         showBootstrapErrorDialog(activity, whenDone, Error.getErrorMarkdownString(error));
                         return;
                     }
@@ -147,6 +171,10 @@ final class TermuxInstaller {
                     // Create prefix directory if it does not already exist and set required permissions
                     error = TermuxFileUtils.isTermuxPrefixDirectoryAccessible(true, true);
                     if (error != null) {
+                        if (listener != null) {
+                            failExtraction(listener, activity, Error.getErrorMarkdownString(error));
+                            return;
+                        }
                         showBootstrapErrorDialog(activity, whenDone, Error.getErrorMarkdownString(error));
                         return;
                     }
@@ -155,11 +183,15 @@ final class TermuxInstaller {
 
                     final byte[] buffer = new byte[8096];
                     final List<Pair<String, String>> symlinks = new ArrayList<>(50);
+                    int entriesExtracted = 0;
 
                     final byte[] zipBytes = loadZipBytes();
                     try (ZipInputStream zipInput = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
                         ZipEntry zipEntry;
                         while ((zipEntry = zipInput.getNextEntry()) != null) {
+                            entriesExtracted++;
+                            if (listener != null)
+                                listener.onBootstrapProgress(entriesExtracted);
                             if (zipEntry.getName().equals("SYMLINKS.txt")) {
                                 BufferedReader symlinksReader = new BufferedReader(new InputStreamReader(zipInput));
                                 String line;
@@ -173,6 +205,10 @@ final class TermuxInstaller {
 
                                     error = ensureDirectoryExists(new File(newPath).getParentFile());
                                     if (error != null) {
+                                        if (listener != null) {
+                                            failExtraction(listener, activity, Error.getErrorMarkdownString(error));
+                                            return;
+                                        }
                                         showBootstrapErrorDialog(activity, whenDone, Error.getErrorMarkdownString(error));
                                         return;
                                     }
@@ -184,6 +220,10 @@ final class TermuxInstaller {
 
                                 error = ensureDirectoryExists(isDirectory ? targetFile : targetFile.getParentFile());
                                 if (error != null) {
+                                    if (listener != null) {
+                                        failExtraction(listener, activity, Error.getErrorMarkdownString(error));
+                                        return;
+                                    }
                                     showBootstrapErrorDialog(activity, whenDone, Error.getErrorMarkdownString(error));
                                     return;
                                 }
@@ -221,22 +261,37 @@ final class TermuxInstaller {
                     // Recreate env file since termux prefix was wiped earlier
                     TermuxShellEnvironment.writeEnvironmentToFile(activity);
 
+                    if (listener != null)
+                        listener.onBootstrapComplete();
+
                     activity.runOnUiThread(whenDone);
 
                 } catch (final Exception e) {
+                    if (listener != null) {
+                        failExtraction(listener, activity, Logger.getStackTracesMarkdownString(null, Logger.getStackTracesStringArray(e)));
+                        return;
+                    }
                     showBootstrapErrorDialog(activity, whenDone, Logger.getStackTracesMarkdownString(null, Logger.getStackTracesStringArray(e)));
 
                 } finally {
-                    activity.runOnUiThread(() -> {
-                        try {
-                            progress.dismiss();
-                        } catch (RuntimeException e) {
-                            // Activity already dismissed - ignore.
-                        }
-                    });
+                    if (listener == null) {
+                        activity.runOnUiThread(() -> {
+                            try {
+                                progress.dismiss();
+                            } catch (RuntimeException e) {
+                                // Activity already dismissed - ignore.
+                            }
+                        });
+                    }
                 }
             }
         }.start();
+    }
+
+    private static void failExtraction(BootstrapProgressListener listener, Activity activity, String detail) {
+        Logger.logErrorExtended(LOG_TAG, "Bootstrap Error:\n" + detail);
+        sendBootstrapCrashReportNotification(activity, detail);
+        listener.onBootstrapFailed(detail);
     }
 
     public static void showBootstrapErrorDialog(Activity activity, Runnable whenDone, String message) {
