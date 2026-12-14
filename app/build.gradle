@@ -231,7 +231,7 @@ task downloadBootstraps() {
             // Samura ships exactly one bootstrap: aarch64, built for the
             // dev.samura prefix by samura-packages CI (ticket #8/#9).
             // SHA256 pin comes from that release's SHA256SUMS.
-            downloadBootstrap("aarch64", "REPLACE_AFTER_BOOTSTRAP_PUBLISH",
+            downloadBootstrap("aarch64", "8d462236a0e275414aa3bb47e543d1f0fa4d129f1f2a633cdb536637f083c773",
                 "https://github.com/dunecache/samura-packages/releases/download/bootstrap-dev.samura-1/bootstrap-aarch64.zip")
         } else {
             throw new GradleException("Unsupported TERMUX_PACKAGE_VARIANT \"" + packageVariant + "\" (samura is apt-android-7 only)")
