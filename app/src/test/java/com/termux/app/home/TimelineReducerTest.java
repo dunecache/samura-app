@@ -235,6 +235,24 @@ public class TimelineReducerTest {
     }
 
     @Test
+    public void toolKindStoredFromFixtureShape() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\""
+                + ",\"name\":\"shell\",\"title\":\"shell\",\"kind\":\"execute\""
+                + ",\"status\":\"pending\"}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("execute", item.toolKind);
+        assertEquals("shell", item.toolName);
+
+        // Updates patch the kind too; empty kinds never overwrite.
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\""
+                + ",\"status\":\"completed\"}"));
+        assertEquals("execute", reducer.getItems().get(0).toolKind);
+    }
+
+    @Test
     public void resetClearsItemsUsageAndCommands() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(chunk("agent_message_chunk", "msg_1", "hi"));

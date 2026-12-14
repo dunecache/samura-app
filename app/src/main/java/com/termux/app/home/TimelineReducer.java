@@ -41,6 +41,7 @@ public final class TimelineReducer {
         public String detail;
         public Status status;
         public String toolName;
+        public String toolKind;
         boolean localEcho;
 
         Item(Kind kind, String id) {
@@ -51,6 +52,7 @@ public final class TimelineReducer {
             this.detail = "";
             this.status = Status.NONE;
             this.toolName = "";
+            this.toolKind = "";
         }
     }
 
@@ -280,6 +282,8 @@ public final class TimelineReducer {
         }
         String name = update.optString("name", "");
         if (!name.isEmpty()) item.toolName = name;
+        String toolKind = update.optString("kind", "");
+        if (!toolKind.isEmpty()) item.toolKind = toolKind;
         String title = update.optString("title", "");
         if (!title.isEmpty()) {
             item.title = title;

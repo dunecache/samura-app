@@ -257,7 +257,7 @@
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center_vertical"
-                    android:minHeight="36dp"
+                    android:minHeight="44dp"
                     android:paddingStart="9dp"
                     android:paddingEnd="9dp"
                     android:text="@string/home_mode_build"

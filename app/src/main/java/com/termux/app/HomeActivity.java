@@ -94,6 +94,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private boolean mStopped;
     private String mPollSuccessToast;
     private final Set<String> mHiddenActionRows = new HashSet<>();
+    private final Set<String> mExpandedShells = new HashSet<>();
     private View mKeysExtra;
 
     private TextView mSessionsButton;
@@ -555,7 +556,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         button.setTypeface(Typeface.MONOSPACE);
         button.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
         button.setPadding(dp(12), dp(8), dp(12), dp(8));
-        button.setMinimumHeight(dp(36));
+        button.setMinimumHeight(dp(44));
         button.setGravity(Gravity.CENTER);
         button.setClickable(true);
         button.setFocusable(true);
@@ -585,9 +586,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (!earlier.isEmpty()) {
             mTimelineContainer.addView(buildEarlierFold(earlier, !items.isEmpty()));
         }
-        for (int i = 0; i < items.size(); i++) {
-            mTimelineContainer.addView(buildItemView(items.get(i), i == items.size() - 1));
-        }
+        buildTimelineItems(items, mTimelineContainer, true);
         updateHeadingBlock();
         if (wasAtBottom && !empty) {
             mScrollView.post(new Runnable() {
@@ -634,10 +633,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         expandedItems.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
-        for (int i = 0; i < earlier.size(); i++) {
-            boolean last = i == earlier.size() - 1 && !hasLive;
-            expandedItems.addView(buildItemView(earlier.get(i), last));
-        }
+        buildTimelineItems(earlier, expandedItems, !hasLive);
         column.addView(expandedItems);
 
         summary.setOnClickListener(new View.OnClickListener() {
@@ -645,6 +641,105 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 mEarlierExpanded = !mEarlierExpanded;
                 expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
                 chevron.setText(mEarlierExpanded ? "\u2304" : "\u203a");
+            }
+        });
+        return column;
+    }
+
+    /** Renders a timeline list, collapsing consecutive execute-kind
+     *  tool items into one "Shell activity" fold (mockup.html:127). */
+    private void buildTimelineItems(List<TimelineReducer.Item> items,
+                                    LinearLayout parent, boolean markLastOverall) {
+        int i = 0;
+        while (i < items.size()) {
+            TimelineReducer.Item item = items.get(i);
+            if (isShellItem(item)) {
+                List<TimelineReducer.Item> run = new ArrayList<>();
+                while (i < items.size() && isShellItem(items.get(i))) {
+                    run.add(items.get(i));
+                    i++;
+                }
+                parent.addView(buildShellFold(run));
+            } else {
+                parent.addView(buildItemView(item, markLastOverall && i == items.size() - 1));
+                i++;
+            }
+        }
+    }
+
+    private boolean isShellItem(TimelineReducer.Item item) {
+        return item.kind == TimelineReducer.Kind.TOOL
+            && ("execute".equals(item.toolKind) || "shell".equals(item.toolName));
+    }
+
+    private String shellKey(TimelineReducer.Item item) {
+        if (item.id != null && !item.id.isEmpty()) return item.id;
+        return "shell-" + System.identityHashCode(item);
+    }
+
+    /** Shell-activity fold: mute summary row expanding to mono
+     *  command/output lines on the raised block. */
+    private View buildShellFold(List<TimelineReducer.Item> run) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setClipChildren(false);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.HORIZONTAL);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setMinimumHeight(dp(44));
+        summary.setClickable(true);
+        summary.setFocusable(true);
+        summary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView label = makeText("Shell activity", 14f, mMuteColor);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        summary.addView(label);
+
+        final TimelineReducer.Item first = run.get(0);
+        final String key = shellKey(first);
+        final boolean expanded = mExpandedShells.contains(key);
+        final TextView chevron = makeText(expanded ? "\u2304" : "\u203a", 18f, mMuteColor);
+        chevron.setGravity(Gravity.CENTER);
+        chevron.setMinimumWidth(dp(44));
+        chevron.setMinimumHeight(dp(44));
+        summary.addView(chevron);
+        column.addView(summary);
+
+        StringBuilder lines = new StringBuilder();
+        for (TimelineReducer.Item item : run) {
+            String title = !nullToEmpty(item.title).isEmpty() ? item.title
+                : (!nullToEmpty(item.toolName).isEmpty() ? item.toolName : "shell");
+            if (lines.length() > 0) lines.append('\n');
+            lines.append("$ ").append(title);
+            String output = nullToEmpty(item.body).trim();
+            if (!output.isEmpty()) lines.append('\n').append(output);
+        }
+        final TextView body = makeText(lines.toString(), 12f, mInkColor);
+        body.setTypeface(Typeface.MONOSPACE);
+        body.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        body.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bodyParams.setMargins(0, 0, 0, dp(8));
+        body.setLayoutParams(bodyParams);
+        body.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        column.addView(body);
+
+        summary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean nowExpanded = !mExpandedShells.contains(key);
+                if (nowExpanded) {
+                    mExpandedShells.add(key);
+                } else {
+                    mExpandedShells.remove(key);
+                }
+                body.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
+                chevron.setText(nowExpanded ? "\u2304" : "\u203a");
             }
         });
         return column;
@@ -900,7 +995,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private void styleActionPill(TextView pill) {
         pill.setGravity(Gravity.CENTER);
-        pill.setMinimumHeight(dp(40));
+        pill.setMinimumHeight(dp(44));
         pill.setPadding(dp(16), 0, dp(16), 0);
         pill.setBackground(pillDrawable());
         pill.setClickable(true);
@@ -1089,7 +1184,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         final BottomSheetDialog dialog = new BottomSheetDialog(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
 
         TextView heading = makeText(getString(R.string.home_sessions_title), 17f, mInkColor);
@@ -1171,7 +1265,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         });
         content.addView(newButton);
 
-        dialog.setContentView(content);
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
+        scrollView.addView(content);
+        dialog.setContentView(scrollView);
         dialog.show();
     }
 
@@ -1209,6 +1306,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         clearPermissionCards();
         mExpandedThoughts.clear();
         mHiddenActionRows.clear();
+        mExpandedShells.clear();
         mEarlierExpanded = false;
         mStopped = false;
         mMainHandler.removeCallbacks(mEndLoadRunnable);
@@ -1316,7 +1414,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             } else {
                 View spacer = new View(this);
                 LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
-                    0, dp(40), 1f);
+                    0, dp(44), 1f);
                 spacerParams.setMargins(0, 0, i == columns - 1 ? 0 : dp(2), 0);
                 spacer.setLayoutParams(spacerParams);
                 row.addView(spacer);
@@ -1335,7 +1433,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         key.setClickable(true);
         key.setFocusable(true);
         if (latchable) key.setTag(Boolean.FALSE);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(44), 1f);
         params.setMargins(0, 0, marginEnd ? dp(2) : 0, 0);
         key.setLayoutParams(params);
         key.setOnClickListener(new View.OnClickListener() {
