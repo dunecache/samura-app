@@ -34,7 +34,7 @@
             android:targetPackage="dev.samura"
             android:targetClass="com.termux.app.TermuxActivity"
             android:name="android.shortcut.conversation">
-            <extra android:name="com.termux.app.failsafe_session" android:value="true"/>
+            <extra android:name="dev.samura.app.failsafe_session" android:value="true"/>
         </intent>
     </shortcut>
 
