@@ -4,186 +4,199 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/samura_bg"
-    android:fitsSystemWindows="true"
-    android:orientation="vertical"
-    android:paddingLeft="24dp"
-    android:paddingRight="24dp"
-    android:paddingTop="32dp"
-    android:paddingBottom="24dp">
+    android:gravity="center_vertical"
+    android:orientation="vertical">
 
-    <TextView
-        android:id="@+id/setup_wordmark"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="@string/application_name"
-        android:textColor="@color/samura_mute"
-        android:textSize="12sp"
-        android:textStyle="bold" />
-
-    <!-- Title + detail are grouped so TalkBack announces phase/detail
-         changes politely; the byte count below stays outside this
-         live region to avoid chatter. -->
+    <!-- Padding lives on the inner container, not the root: root-level
+         padding combined with fitsSystemWindows insets rendered flush
+         to the screen edges on device (screenshot 2026-12-14). -->
     <LinearLayout
-        android:id="@+id/setup_announcement_layout"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="24dp"
-        android:accessibilityLiveRegion="polite"
-        android:orientation="vertical">
+        android:orientation="vertical"
+        android:paddingLeft="28dp"
+        android:paddingRight="28dp"
+        android:paddingTop="24dp"
+        android:paddingBottom="24dp">
 
         <TextView
-            android:id="@+id/setup_title"
+            android:id="@+id/setup_wordmark"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/setup_title_setting_up"
-            android:textColor="@color/samura_ink"
-            android:textSize="28sp"
-            android:textStyle="bold" />
+            android:text="@string/application_name"
+            android:textColor="@color/samura_mute"
+            android:textSize="12sp" />
+
+        <!-- Title alone carries the live region; the detail line below
+             the progress cluster is announced on its own. Byte count
+             stays outside both to avoid TalkBack chatter. -->
+        <LinearLayout
+            android:id="@+id/setup_announcement_layout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:accessibilityLiveRegion="polite"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/setup_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/setup_title_setting_up"
+                android:textColor="@color/samura_ink"
+                android:textSize="26sp"
+                android:textStyle="bold" />
+
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="36dp"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/setup_step_bootstrap_mark"
+                    android:layout_width="28dp"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:text="@string/setup_mark_active"
+                    android:textColor="@color/samura_leaf"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/setup_step_bootstrap_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:text="@string/setup_step_bootstrap"
+                    android:textColor="@color/samura_ink"
+                    android:textSize="16sp" />
+
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginTop="14dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/setup_step_opencode_mark"
+                    android:layout_width="28dp"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:text="@string/setup_mark_upcoming"
+                    android:textColor="@color/samura_mute"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/setup_step_opencode_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:text="@string/setup_step_opencode"
+                    android:textColor="@color/samura_mute"
+                    android:textSize="16sp" />
+
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginTop="14dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/setup_step_ready_mark"
+                    android:layout_width="28dp"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:text="@string/setup_mark_upcoming"
+                    android:textColor="@color/samura_mute"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/setup_step_ready_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:text="@string/setup_step_ready"
+                    android:textColor="@color/samura_mute"
+                    android:textSize="16sp" />
+
+            </LinearLayout>
+
+        </LinearLayout>
+
+        <ProgressBar
+            android:id="@+id/setup_progress"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="36dp"
+            android:max="100" />
+
+        <TextView
+            android:id="@+id/setup_bytes"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="end"
+            android:layout_marginTop="8dp"
+            android:fontFamily="monospace"
+            android:textColor="@color/samura_mute"
+            android:textSize="12sp"
+            android:visibility="gone"
+            tools:text="73 / 111 MB" />
 
         <TextView
             android:id="@+id/setup_detail"
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="18dp"
+            android:accessibilityLiveRegion="polite"
             android:text="@string/setup_detail_bootstrap"
             android:textColor="@color/samura_mute"
             android:textSize="14sp" />
 
-    </LinearLayout>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="32dp"
-        android:orientation="vertical">
-
         <LinearLayout
-            android:layout_width="wrap_content"
+            android:id="@+id/setup_actions"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal">
+            android:layout_marginTop="28dp"
+            android:gravity="end"
+            android:orientation="horizontal"
+            android:visibility="gone">
 
-            <TextView
-                android:id="@+id/setup_step_bootstrap_mark"
-                android:layout_width="32dp"
-                android:layout_height="wrap_content"
-                android:text="@string/setup_mark_active"
-                android:textColor="@color/samura_leaf"
-                android:textSize="16sp" />
-
-            <TextView
-                android:id="@+id/setup_step_bootstrap_label"
+            <Button
+                android:id="@+id/setup_exit_button"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/setup_step_bootstrap"
+                android:layout_height="48dp"
+                android:background="@drawable/setup_button_background"
+                android:minWidth="88dp"
+                android:text="@string/setup_exit"
+                android:textAllCaps="false"
                 android:textColor="@color/samura_ink"
                 android:textSize="16sp" />
 
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/setup_step_opencode_mark"
-                android:layout_width="32dp"
-                android:layout_height="wrap_content"
-                android:text="@string/setup_mark_upcoming"
-                android:textColor="@color/samura_mute"
-                android:textSize="16sp" />
-
-            <TextView
-                android:id="@+id/setup_step_opencode_label"
+            <Button
+                android:id="@+id/setup_retry_button"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/setup_step_opencode"
-                android:textColor="@color/samura_mute"
+                android:layout_height="48dp"
+                android:layout_marginStart="12dp"
+                android:background="@drawable/setup_button_primary_background"
+                android:minWidth="88dp"
+                android:text="@string/setup_retry"
+                android:textAllCaps="false"
+                android:textColor="@color/samura_bg"
                 android:textSize="16sp" />
 
         </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/setup_step_ready_mark"
-                android:layout_width="32dp"
-                android:layout_height="wrap_content"
-                android:text="@string/setup_mark_upcoming"
-                android:textColor="@color/samura_mute"
-                android:textSize="16sp" />
-
-            <TextView
-                android:id="@+id/setup_step_ready_label"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/setup_step_ready"
-                android:textColor="@color/samura_mute"
-                android:textSize="16sp" />
-
-        </LinearLayout>
-
-    </LinearLayout>
-
-    <ProgressBar
-        android:id="@+id/setup_progress"
-        style="?android:attr/progressBarStyleHorizontal"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="32dp"
-        android:max="100" />
-
-    <TextView
-        android:id="@+id/setup_bytes"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:fontFamily="monospace"
-        android:textColor="@color/samura_mute"
-        android:textSize="12sp"
-        android:visibility="gone"
-        tools:text="73 / 117 MB" />
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1" />
-
-    <LinearLayout
-        android:id="@+id/setup_actions"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="end"
-        android:orientation="horizontal"
-        android:visibility="gone">
-
-        <Button
-            android:id="@+id/setup_exit_button"
-            android:layout_width="wrap_content"
-            android:layout_height="48dp"
-            android:background="@drawable/setup_button_background"
-            android:minWidth="88dp"
-            android:text="@string/setup_exit"
-            android:textAllCaps="false"
-            android:textColor="@color/samura_ink"
-            android:textSize="16sp" />
-
-        <Button
-            android:id="@+id/setup_retry_button"
-            android:layout_width="wrap_content"
-            android:layout_height="48dp"
-            android:layout_marginStart="12dp"
-            android:background="@drawable/setup_button_primary_background"
-            android:minWidth="88dp"
-            android:text="@string/setup_retry"
-            android:textAllCaps="false"
-            android:textColor="@color/samura_bg"
-            android:textSize="16sp" />
 
     </LinearLayout>
 
