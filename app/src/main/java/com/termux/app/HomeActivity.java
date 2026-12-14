@@ -33,6 +33,7 @@ import com.termux.R;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.RingView;
+import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TimelineReducer;
 import com.termux.shared.logger.Logger;
@@ -74,12 +75,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private final TimelineReducer mReducer = new TimelineReducer();
     private final Set<String> mExpandedThoughts = new HashSet<>();
     private final List<PendingPermission> mPendingPermissions = new ArrayList<>();
+    private final PendingPermissions mPermissionIds = new PendingPermissions();
 
     private TermuxService mService;
     private boolean mServiceBindRequested;
     private boolean mResumed;
     private boolean mListenerRegistered;
-    private boolean mColdStart;
     private boolean mSessionInitDone;
 
     private String mActiveSessionId;
@@ -135,6 +136,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     && (mPollPreviousId == null || !current.equals(mPollPreviousId))) {
                 mActiveSessionId = current;
                 mPolling = false;
+                // Anything streamed in while the active id was unknown
+                // may belong to the previous session: start clean.
+                resetTimelineState();
+                mReducer.setSessionId(current);
                 updateHeaderTitle();
                 updateComposerState();
                 updateStatusSubline();
@@ -185,6 +190,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         @Override public void onUpdate(final JSONObject params) {
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
+                    // Session isolation: drop other sessions' streams
+                    // (the reducer re-checks against its bound session).
+                    String updateSessionId = params == null ? ""
+                        : params.optString("sessionId", "");
+                    if (mActiveSessionId != null && !updateSessionId.isEmpty()
+                            && !updateSessionId.equals(mActiveSessionId)) return;
                     mReducer.apply(params);
                     renderTimeline();
                     updateRing();
@@ -196,8 +207,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
         @Override public void onPermissionRequest(final String requestId, String sessionId,
                                                   final JSONArray options, final JSONObject raw) {
+            final String permissionSessionId = sessionId;
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
+                    if (mActiveSessionId != null && permissionSessionId != null
+                            && !permissionSessionId.isEmpty()
+                            && !permissionSessionId.equals(mActiveSessionId)) return;
                     addPermissionCard(requestId, options, raw);
                 }
             });
@@ -224,7 +239,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Logger.logDebug(LOG_TAG, "onCreate");
-        mColdStart = savedInstanceState == null;
 
         setContentView(R.layout.activity_home);
 
@@ -372,6 +386,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (mService == null || !mResumed || mListenerRegistered) return;
         mService.setSamuraBackendListener(mBackendListener);
         mListenerRegistered = true;
+        // Requests that arrived while paused/backgrounded were dropped
+        // for this driver; re-present them from the backend snapshot
+        // (deduped by requestId in addPermissionCard).
+        presentPendingPermissionSnapshots();
     }
 
     private void clearListener() {
@@ -382,24 +400,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     /**
-     * Cold create: always start a fresh session (design §2.1), capturing
-     * the previous active id first so the poll can tell the new session
-     * apart. Recreation adopts the current active session instead of
-     * creating another one.
+     * Always start a fresh session on connect (design §2.1), including
+     * process-death recreation: a recreated activity has an empty
+     * reducer, so adopting the previous session would show an empty
+     * timeline with no replay. Capture the previous active id first so
+     * the poll can tell the new session apart.
      */
     private void handleSessionOnConnect() {
         if (mSessionInitDone || mService == null) return;
         mSessionInitDone = true;
-        if (!mColdStart) {
-            String current = mService.getActiveSamuraSessionId();
-            if (current != null) {
-                mActiveSessionId = current;
-                updateHeaderTitle();
-                updateComposerState();
-                updateStatusSubline();
-            }
-            return;
-        }
         String previous = mService.getActiveSamuraSessionId();
         mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
         startPollForNewSession(previous);
@@ -914,11 +923,39 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         return drawable;
     }
 
+    /** Re-presents backend-held permission snapshots (requests that
+     *  arrived while this screen was paused, or for a just-loaded
+     *  session). Idempotent per requestId via {@link PendingPermissions};
+     *  foreign-session snapshots are dropped when the active id is known. */
+    private void presentPendingPermissionSnapshots() {
+        if (mService == null) return;
+        List<JSONObject> snapshots = mService.getSamuraPendingPermissionSnapshots();
+        if (snapshots == null) return;
+        for (JSONObject snap : snapshots) {
+            if (snap == null) continue;
+            String requestId = snap.optString("requestId", "");
+            if (requestId.isEmpty()) continue;
+            String sessionId = snap.optString("sessionId", "");
+            if (mActiveSessionId != null && !sessionId.isEmpty()
+                    && !sessionId.equals(mActiveSessionId)) continue;
+            try {
+                JSONObject params = new JSONObject();
+                params.put("sessionId", sessionId);
+                JSONArray options = snap.optJSONArray("options");
+                params.put("options", options == null ? new JSONArray() : options);
+                JSONObject toolCall = snap.optJSONObject("toolCall");
+                if (toolCall != null) params.put("toolCall", toolCall);
+                JSONObject raw = new JSONObject();
+                raw.put("params", params);
+                addPermissionCard(requestId, params.optJSONArray("options"), raw);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private void addPermissionCard(String requestId, JSONArray options, JSONObject raw) {
         if (requestId == null) return;
-        for (PendingPermission pending : mPendingPermissions) {
-            if (requestId.equals(pending.requestId)) return;
-        }
+        if (!mPermissionIds.admit(requestId)) return;
         JSONObject params = raw == null ? null : raw.optJSONObject("params");
         JSONObject toolCall = params == null ? null : params.optJSONObject("toolCall");
         String toolTitle = toolCall == null ? "" : toolCall.optString("title", "");
@@ -983,6 +1020,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     @Override public void onClick(View v) {
                         if (pending.answered) return;
                         pending.answered = true;
+                        if (!mPermissionIds.claim(pending.requestId)) return;
                         removePermissionCard(pending);
                         if (mService != null) {
                             mService.samuraAnswerPermission(pending.requestId, optionId);
@@ -1013,6 +1051,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void clearPermissionCards() {
+        mPermissionIds.clear();
         mPendingPermissions.clear();
         mPermissionContainer.removeAllViews();
         mPermissionContainer.setVisibility(View.GONE);
@@ -1139,15 +1178,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void switchToSession(String sessionId) {
         resetTimelineState();
         mActiveSessionId = sessionId;
+        mReducer.setSessionId(sessionId);
         updateHeaderTitle();
         updateComposerState();
         updateStatusSubline();
         showToast("Switched to " + nameForSession(sessionId));
-        // Replay updates fold into "Earlier" until the stream goes
-        // quiet (no load-result callback exists in the binder API).
+        // Replay updates fold into "Earlier". The silence watch only
+        // starts on the first replay update (onUpdate), so a slow
+        // first chunk cannot end load mode before replay begins.
         mReducer.setLoadMode(true);
-        scheduleEndLoadWatch();
         if (mService != null) mService.samuraLoadSession(sessionId);
+        presentPendingPermissionSnapshots();
     }
 
     private void startNewSessionFromSheet() {

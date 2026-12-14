@@ -203,6 +203,38 @@ public class TimelineReducerTest {
     }
 
     @Test
+    public void mismatchedSessionUpdatesDroppedWhenBound() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.setSessionId("ses_1");
+        assertEquals("ses_1", reducer.getSessionId());
+
+        // Foreign session stream (e.g. still arriving after a switch).
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_2\",\"update\":"
+            + "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\""
+            + ",\"content\":{\"type\":\"text\",\"text\":\"stale\"}}}"));
+        assertTrue(reducer.getItems().isEmpty());
+
+        reducer.apply(params("{\"sessionUpdate\":\"agent_message_chunk\""
+            + ",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"live\"}}"));
+        assertEquals(1, reducer.getItems().size());
+        assertEquals("live", reducer.getItems().get(0).body);
+
+        // Payloads without a sessionId still apply (unbound-era shape).
+        reducer.apply(new JSONObject("{\"update\":"
+            + "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\""
+            + ",\"content\":{\"type\":\"text\",\"text\":\"anon\"}}}"));
+        assertEquals(2, reducer.getItems().size());
+
+        // reset() unbinds.
+        reducer.reset();
+        assertEquals(null, reducer.getSessionId());
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_2\",\"update\":"
+            + "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m3\""
+            + ",\"content\":{\"type\":\"text\",\"text\":\"after reset\"}}}"));
+        assertEquals(1, reducer.getItems().size());
+    }
+
+    @Test
     public void resetClearsItemsUsageAndCommands() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(chunk("agent_message_chunk", "msg_1", "hi"));

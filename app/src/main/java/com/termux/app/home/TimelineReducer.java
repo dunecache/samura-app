@@ -57,6 +57,7 @@ public final class TimelineReducer {
     private final List<Item> items = new ArrayList<>();
     private final List<Item> earlierItems = new ArrayList<>();
     private boolean loadMode;
+    private String boundSessionId;
     private final Map<String, Item> chunksByKey = new HashMap<>();
     private final Map<String, Item> toolsById = new HashMap<>();
     private final List<String> availableCommands = new ArrayList<>();
@@ -79,6 +80,16 @@ public final class TimelineReducer {
     public synchronized void apply(JSONObject updateParams) {
         if (updateParams == null) return;
         try {
+            // Session isolation: once bound, drops updates belonging to
+            // any other session (stale streams after a switch/new
+            // session). Unbound, or a params payload without a
+            // sessionId, applies as before.
+            String paramsSessionId = updateParams.optString("sessionId", "");
+            if (boundSessionId != null && !boundSessionId.isEmpty()
+                    && !paramsSessionId.isEmpty()
+                    && !paramsSessionId.equals(boundSessionId)) {
+                return;
+            }
             JSONObject update = updateParams.optJSONObject("update");
             if (update == null) return;
             String kind = update.optString("sessionUpdate", "");
@@ -136,6 +147,7 @@ public final class TimelineReducer {
         items.clear();
         earlierItems.clear();
         loadMode = false;
+        boundSessionId = null;
         chunksByKey.clear();
         toolsById.clear();
         availableCommands.clear();
@@ -167,6 +179,17 @@ public final class TimelineReducer {
 
     public synchronized boolean isLoadMode() {
         return loadMode;
+    }
+
+    /** Binds the reducer to one session: updates whose params carry a
+     *  different sessionId are dropped. Null/empty unbinds. Cleared by
+     *  {@link #reset()}. */
+    public synchronized void setSessionId(String sessionId) {
+        boundSessionId = sessionId;
+    }
+
+    public synchronized String getSessionId() {
+        return boundSessionId;
     }
 
     private List<Item> activeList() {
