@@ -18,6 +18,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.zip.ZipEntry;
@@ -35,11 +36,14 @@ import java.util.zip.ZipInputStream;
  *   &lt;runtimeRoot&gt;/versions/&lt;version&gt;/stamp.txt      (version + "\n" + zip SHA-256)
  *   &lt;runtimeRoot&gt;/current.txt                        (active version name)
  * </pre>
- * A new pin is downloaded to {@code staging-<unique>/} inside the runtime
- * root, SHA-256-verified before extraction, extracted with zip-slip
- * confinement, stamped, then renamed into {@code versions/<version>/}
- * before {@code current.txt} is swapped (temp-file + rename). A failed
- * update never touches a working previous install: it is returned as-is.
+ * A new pin is downloaded to the deterministic
+ * {@code staging-<version>/} dir inside the runtime root, as
+ * {@code opencode.zip.part} (plus a {@code .meta} sidecar), so a failed
+ * download can resume on the next attempt. It is SHA-256-verified before
+ * extraction, extracted with zip-slip confinement, stamped, then renamed
+ * into {@code versions/<version>/} before {@code current.txt} is swapped
+ * (temp-file + rename). A failed update never touches a working previous
+ * install: it is returned as-is.
  *
  * <p>Pure Java (no Android/View dependencies) so it is JVM-testable like
  * the other backend classes; the downloader, SDK level, and free-space
@@ -107,47 +111,358 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         }
     }
 
-    /** Production downloader: HttpURLConnection, timeouts, redirects. */
-    public static final class HttpDownloader implements Downloader {
+    /**
+     * Resumable HttpURLConnection downloader. {@code dest} is the partial
+     * file path: on entry it may hold bytes from a previous attempt, on
+     * success it holds the complete file, and on {@link IOException} it
+     * keeps whatever bytes were safely written. A {@code .meta} sidecar
+     * next to it ({@code url}/{@code etag}/{@code lastModified}/
+     * {@code total}) lets a later call resume with a {@code Range} request
+     * guarded by {@code If-Range}.
+     */
+    public static final class ResumableHttpDownloader implements Downloader {
+
+        /** Minimal connection seam so tests can fake HTTP without sockets. */
+        public interface Connection {
+            int statusCode();
+            long contentLength();
+            String header(String name);
+            InputStream body() throws IOException;
+            void disconnect();
+        }
+
+        /** Opens a GET for {@code url}, optionally ranged from {@code rangeStart}. */
+        public interface ConnectionFactory {
+            Connection open(String url, long rangeStart, String ifRangeValidator)
+                    throws IOException;
+        }
+
+        private final ConnectionFactory factory;
+
+        public ResumableHttpDownloader() {
+            this(new HttpConnectionFactory());
+        }
+
+        public ResumableHttpDownloader(ConnectionFactory factory) {
+            if (factory == null) {
+                throw new IllegalArgumentException("factory == null");
+            }
+            this.factory = factory;
+        }
+
         @Override
         public void download(String url, File dest, ProgressListener progress)
                 throws IOException {
             File parent = dest.getParentFile();
             if (parent != null) parent.mkdirs();
-            HttpURLConnection conn =
-                    (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestMethod("GET");
-            try {
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    throw new IOException("HTTP " + code + " for " + url);
-                }
-                long total = conn.getContentLengthLong();
-                InputStream in = conn.getInputStream();
+            File metaFile = new File(dest.getPath() + ".meta");
+
+            Meta meta = loadMeta(metaFile);
+            long offset;
+            if (meta == null || !url.equals(meta.url)) {
+                // Missing/unreadable sidecar, or one for another URL: any
+                // existing bytes cannot be trusted, so start fresh.
+                truncate(dest);
+                meta = new Meta(url, "", "", -1L);
+                offset = 0L;
+            } else {
+                offset = dest.isFile() ? dest.length() : 0L;
+            }
+
+            boolean retriedAfter416 = false;
+            while (true) {
+                String validator = offset > 0L ? validatorOf(meta) : null;
+                Connection conn = factory.open(url, offset, validator);
                 try {
-                    OutputStream out =
-                            new BufferedOutputStream(new FileOutputStream(dest));
-                    try {
-                        byte[] buf = new byte[8192];
-                        long done = 0;
-                        int n;
-                        while ((n = in.read(buf)) != -1) {
-                            out.write(buf, 0, n);
-                            done += n;
+                    int code = conn.statusCode();
+                    if (code == 416) {
+                        if (meta.total >= 0L && offset == meta.total) {
+                            // We already hold every byte of the resource.
+                            String etag = headerOr(conn, "ETag", meta.etag);
+                            String lastModified = headerOr(conn,
+                                    "Last-Modified", meta.lastModified);
+                            meta = new Meta(url, etag, lastModified, meta.total);
+                            persistMeta(metaFile, meta);
                             if (progress != null) {
-                                progress.onProgress(done, total);
+                                progress.onProgress(offset, meta.total);
                             }
+                            return;
                         }
-                    } finally {
-                        out.close();
+                        if (retriedAfter416) {
+                            throw new IOException("HTTP 416 for " + url);
+                        }
+                        // The partial is not a usable prefix (e.g. longer
+                        // than the resource): drop it and retry once from 0.
+                        truncate(dest);
+                        meta = new Meta(url, "", "", -1L);
+                        offset = 0L;
+                        retriedAfter416 = true;
+                        continue;
                     }
+                    if (code != 200 && code != 206) {
+                        // Partial on disk (if any) stays put for a later resume.
+                        throw new IOException("HTTP " + code + " for " + url);
+                    }
+
+                    boolean append = code == 206 && offset > 0L;
+                    long offsetBefore = append ? offset : 0L;
+                    long contentLength = conn.contentLength();
+                    long total;
+                    String etag;
+                    String lastModified;
+                    if (code == 206) {
+                        total = contentLength >= 0L
+                                ? offset + contentLength : meta.total;
+                        etag = headerOr(conn, "ETag", meta.etag);
+                        lastModified = headerOr(conn, "Last-Modified",
+                                meta.lastModified);
+                    } else {
+                        // 200: the Range was ignored (or the resource
+                        // changed under If-Range); rewrite from scratch.
+                        total = contentLength;
+                        etag = headerOr(conn, "ETag", "");
+                        lastModified = headerOr(conn, "Last-Modified", "");
+                    }
+                    meta = new Meta(url, etag, lastModified, total);
+                    // Persist once the headers are known, so a mid-stream
+                    // failure leaves a resumable sidecar behind.
+                    persistMeta(metaFile, meta);
+
+                    long written = streamToFile(conn, dest, append,
+                            offsetBefore, total, progress, meta, metaFile, url);
+
+                    long finalLength = dest.isFile()
+                            ? dest.length() : offsetBefore + written;
+                    if (total >= 0L && finalLength != total) {
+                        IOException incomplete = new IOException(
+                                "incomplete download: expected " + total
+                                        + " bytes, got " + finalLength
+                                        + " for " + url);
+                        try {
+                            persistMeta(metaFile, meta);
+                        } catch (IOException persistError) {
+                            incomplete.addSuppressed(persistError);
+                        }
+                        throw incomplete;
+                    }
+                    persistMeta(metaFile, meta);
+                    return;
                 } finally {
-                    in.close();
+                    try {
+                        conn.disconnect();
+                    } catch (RuntimeException ignored) {
+                    }
                 }
+            }
+        }
+
+        /**
+         * Copies the body to {@code dest} (appending when resuming),
+         * reporting cumulative progress. On {@link IOException} the sidecar
+         * is (re-)persisted before the failure propagates, so a later call
+         * can resume from the bytes that made it to disk.
+         */
+        private long streamToFile(Connection conn, File dest, boolean append,
+                                  long offsetBefore, long total,
+                                  ProgressListener progress, Meta meta,
+                                  File metaFile, String url)
+                throws IOException {
+            long written = 0L;
+            InputStream in = null;
+            OutputStream out = null;
+            IOException failure = null;
+            try {
+                // Open (and, when not appending, truncate) dest first so a
+                // 200 rewrite is already a fresh file even if body() fails.
+                out = new BufferedOutputStream(new FileOutputStream(dest, append));
+                in = conn.body();
+                if (in == null) {
+                    throw new IOException("no body for " + url);
+                }
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    written += n;
+                    if (progress != null) {
+                        progress.onProgress(offsetBefore + written,
+                                total >= 0L ? total : -1L);
+                    }
+                }
+            } catch (IOException e) {
+                failure = e;
             } finally {
+                if (out != null) {
+                    try {
+                        out.close();
+                    } catch (IOException closeError) {
+                        if (failure == null) {
+                            failure = closeError;
+                        } else {
+                            failure.addSuppressed(closeError);
+                        }
+                    }
+                }
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (IOException closeError) {
+                        if (failure == null) {
+                            failure = closeError;
+                        } else {
+                            failure.addSuppressed(closeError);
+                        }
+                    }
+                }
+            }
+            if (failure != null) {
+                try {
+                    persistMeta(metaFile, meta);
+                } catch (IOException persistError) {
+                    failure.addSuppressed(persistError);
+                }
+                throw failure;
+            }
+            return written;
+        }
+
+        private static String validatorOf(Meta meta) {
+            if (meta.etag != null && !meta.etag.isEmpty()) return meta.etag;
+            if (meta.lastModified != null && !meta.lastModified.isEmpty()) {
+                return meta.lastModified;
+            }
+            return null;
+        }
+
+        private static String headerOr(Connection conn, String name, String fallback) {
+            String value = conn.header(name);
+            return value != null ? value : fallback;
+        }
+
+        private static void truncate(File f) throws IOException {
+            File parent = f.getParentFile();
+            if (parent != null) parent.mkdirs();
+            new FileOutputStream(f, false).close();
+        }
+
+        private static final class Meta {
+            final String url;
+            final String etag;
+            final String lastModified;
+            final long total;
+
+            Meta(String url, String etag, String lastModified, long total) {
+                this.url = url;
+                this.etag = etag == null ? "" : etag;
+                this.lastModified = lastModified == null ? "" : lastModified;
+                this.total = total;
+            }
+        }
+
+        private static Meta loadMeta(File metaFile) {
+            if (metaFile == null || !metaFile.isFile()) return null;
+            Properties props = new Properties();
+            InputStream in = null;
+            try {
+                in = new FileInputStream(metaFile);
+                props.load(in);
+            } catch (IOException e) {
+                return null;
+            } catch (RuntimeException e) {
+                return null;
+            } finally {
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+            String url = props.getProperty("url");
+            if (url == null) return null;
+            long total = -1L;
+            String totalText = props.getProperty("total");
+            if (totalText != null) {
+                try {
+                    total = Long.parseLong(totalText.trim());
+                } catch (NumberFormatException ignored) {
+                    total = -1L;
+                }
+            }
+            return new Meta(url,
+                    props.getProperty("etag", ""),
+                    props.getProperty("lastModified", ""),
+                    total);
+        }
+
+        private static void persistMeta(File metaFile, Meta meta)
+                throws IOException {
+            Properties props = new Properties();
+            props.setProperty("url", meta.url);
+            props.setProperty("etag", meta.etag);
+            props.setProperty("lastModified", meta.lastModified);
+            props.setProperty("total", Long.toString(meta.total));
+            File parent = metaFile.getParentFile();
+            if (parent != null) parent.mkdirs();
+            OutputStream out = new FileOutputStream(metaFile);
+            try {
+                props.store(out, null);
+            } finally {
+                out.close();
+            }
+        }
+
+        /** Production factory: HttpURLConnection with timeouts and redirects. */
+        private static final class HttpConnectionFactory implements ConnectionFactory {
+            @Override
+            public Connection open(String url, long rangeStart,
+                                   String ifRangeValidator) throws IOException {
+                HttpURLConnection conn =
+                        (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestMethod("GET");
+                if (rangeStart > 0L) {
+                    conn.setRequestProperty("Range", "bytes=" + rangeStart + "-");
+                    if (ifRangeValidator != null && !ifRangeValidator.isEmpty()) {
+                        conn.setRequestProperty("If-Range", ifRangeValidator);
+                    }
+                }
+                int code = conn.getResponseCode();
+                long length = conn.getContentLengthLong();
+                return new HttpConnection(conn, code, length);
+            }
+        }
+
+        private static final class HttpConnection implements Connection {
+            private final HttpURLConnection conn;
+            private final int code;
+            private final long length;
+
+            HttpConnection(HttpURLConnection conn, int code, long length) {
+                this.conn = conn;
+                this.code = code;
+                this.length = length;
+            }
+
+            @Override public int statusCode() {
+                return code;
+            }
+
+            @Override public long contentLength() {
+                return length;
+            }
+
+            @Override public String header(String name) {
+                return conn.getHeaderField(name);
+            }
+
+            @Override public InputStream body() throws IOException {
+                return conn.getInputStream();
+            }
+
+            @Override public void disconnect() {
                 conn.disconnect();
             }
         }
@@ -203,16 +518,16 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
     }
 
     /**
-     * Production constructor: HttpURLConnection downloader, statuses
-     * forwarded to the backend listener. The caller supplies the SDK
-     * level and a free-space probe (e.g. StatFs usable bytes) because
+     * Production constructor: resumable HttpURLConnection downloader,
+     * statuses forwarded to the backend listener. The caller supplies the
+     * SDK level and a free-space probe (e.g. StatFs usable bytes) because
      * this class stays free of Android dependencies.
      */
     public BinaryProvisioner(File runtimeRoot, String version, String downloadUrl,
                              String expectedSha256Hex, final BackendListener listener,
                              int sdkInt, LongSupplier freeBytesSupplier) {
         this(runtimeRoot, version, downloadUrl, expectedSha256Hex,
-                new HttpDownloader(),
+                new ResumableHttpDownloader(),
                 new StatusSink() {
                     @Override public void onStatus(String status) {
                         if (listener != null) listener.onStatus(status);
@@ -318,27 +633,27 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         if (!versionsDir().isDirectory()) {
             versionsDir().mkdirs();
         }
-        File stagingDir =
-                new File(runtimeRoot, "staging-" + UUID.randomUUID().toString());
-        if (!stagingDir.mkdirs()) {
+        File stagingDir = deterministicStagingDir();
+        if (!stagingDir.mkdirs() && !stagingDir.isDirectory()) {
             status("opencode install failed: cannot create staging dir");
             return fallbackOrFail("cannot create staging dir");
         }
         File payloadDir = new File(stagingDir, "payload");
-        File zipFile = new File(stagingDir, "opencode.zip");
+        File zipPartFile = new File(stagingDir, "opencode.zip.part");
 
         status("downloading opencode " + version + " ...");
         try {
-            downloader.download(downloadUrl, zipFile, progressListener());
+            downloader.download(downloadUrl, zipPartFile, progressListener());
         } catch (IOException e) {
+            // Keep the staging dir and its partial (+ sidecar) so the
+            // next attempt resumes instead of restarting from zero.
             status("opencode download failed: " + e.getMessage());
-            deleteRecursive(stagingDir);
             return fallbackOrFail("download failed: " + e.getMessage());
         }
 
         String actualSha;
         try {
-            actualSha = sha256HexOf(zipFile);
+            actualSha = sha256HexOf(zipPartFile);
         } catch (IOException e) {
             status("opencode download failed: " + e.getMessage());
             deleteRecursive(stagingDir);
@@ -352,7 +667,7 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         status("opencode " + version + " download verified");
 
         try {
-            extractZip(zipFile, payloadDir);
+            extractZip(zipPartFile, payloadDir);
         } catch (IOException e) {
             status("opencode extract failed: " + e.getMessage());
             deleteRecursive(stagingDir);
@@ -558,11 +873,22 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
     private void cleanStagingDebris() {
         File[] kids = runtimeRoot.listFiles();
         if (kids == null) return;
+        String keepName = deterministicStagingDir().getName();
         for (File kid : kids) {
-            if (kid.isDirectory() && kid.getName().startsWith("staging-")) {
+            if (kid.isDirectory() && kid.getName().startsWith("staging-")
+                    && !kid.getName().equals(keepName)) {
                 deleteRecursive(kid);
             }
         }
+    }
+
+    /**
+     * The one staging dir that is allowed to survive between attempts:
+     * it holds the resumable {@code opencode.zip.part} partial. Every
+     * other {@code staging-*} dir is debris from an older scheme.
+     */
+    private File deterministicStagingDir() {
+        return new File(runtimeRoot, "staging-" + version);
     }
 
     private File versionsDir() {
