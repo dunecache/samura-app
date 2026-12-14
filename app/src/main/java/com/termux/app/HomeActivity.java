@@ -3,6 +3,7 @@ package com.termux.app;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -32,6 +33,7 @@ import com.termux.R;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.RingView;
+import com.termux.app.home.StepDotView;
 import com.termux.app.home.TimelineReducer;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
@@ -87,6 +89,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private int mPollAttempts;
     private String mLastStatus = "";
     private boolean mModePlan;
+    private boolean mEarlierExpanded;
+    private boolean mStopped;
+    private String mPollSuccessToast;
+    private final Set<String> mHiddenActionRows = new HashSet<>();
+    private View mKeysExtra;
 
     private TextView mSessionsButton;
     private TextView mTitleText;
@@ -102,6 +109,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private EditText mInput;
     private TextView mSendButton;
     private TextView mModeChip;
+    private View mScrollContent;
+    private TextView mSessionHeading;
+    private TextView mSessionSub;
+    private LinearLayout mFooter;
+    private TextView mToast;
 
     private int mBgColor;
     private int mRaisedColor;
@@ -126,16 +138,37 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 updateHeaderTitle();
                 updateComposerState();
                 updateStatusSubline();
+                if (mPollSuccessToast != null) {
+                    String message = mPollSuccessToast;
+                    mPollSuccessToast = null;
+                    showToast(message);
+                }
                 return;
             }
             mPollAttempts++;
             if (mPollAttempts >= POLL_MAX_ATTEMPTS) {
                 mPolling = false;
+                mPollSuccessToast = null;
                 updateComposerState();
                 updateStatusSubline();
                 return;
             }
             mMainHandler.postDelayed(this, POLL_INTERVAL_MS);
+        }
+    };
+
+    private final Runnable mEndLoadRunnable = new Runnable() {
+        @Override public void run() {
+            if (mReducer.isLoadMode()) {
+                mReducer.setLoadMode(false);
+                renderTimeline();
+            }
+        }
+    };
+
+    private final Runnable mToastRunnable = new Runnable() {
+        @Override public void run() {
+            if (mToast != null) mToast.setVisibility(View.GONE);
         }
     };
 
@@ -156,6 +189,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     renderTimeline();
                     updateRing();
                     updateSlashRow();
+                    if (mReducer.isLoadMode()) scheduleEndLoadWatch();
                 }
             });
         }
@@ -170,12 +204,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
 
         @Override public void onPromptFinished(final String sessionId, String stopReasonOrError) {
+            final String reason = stopReasonOrError;
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
                     if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
                         mInFlight = false;
+                        mStopped = reason != null
+                            && reason.toLowerCase().contains("cancel");
                         updateComposerState();
                         updateStatusSubline();
+                        renderTimeline();
                     }
                 }
             });
@@ -213,8 +251,27 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mInput = findViewById(R.id.home_input);
         mSendButton = findViewById(R.id.home_send_button);
         mModeChip = findViewById(R.id.home_mode_chip);
+        mScrollContent = findViewById(R.id.home_scroll_content);
+        mSessionHeading = findViewById(R.id.home_session_heading);
+        mSessionSub = findViewById(R.id.home_session_sub);
+        mFooter = findViewById(R.id.home_footer);
+        mToast = findViewById(R.id.home_toast);
 
         mSessionsButton.setText("\u2261");
+        mTitleText.setTypeface(MEDIUM);
+        mRingText.setTypeface(MEDIUM);
+        mSessionHeading.setTypeface(MEDIUM);
+        if (mEmptyState instanceof ViewGroup
+                && ((ViewGroup) mEmptyState).getChildCount() > 0) {
+            View firstChild = ((ViewGroup) mEmptyState).getChildAt(0);
+            if (firstChild instanceof TextView) {
+                ((TextView) firstChild).setTypeface(MEDIUM);
+            }
+        }
+        mSessionHeading.setLetterSpacing(-0.01f);
+        mSessionHeading.setLineSpacing(0f, 1.3f);
+        if (mScrollContent != null) mScrollContent.setClipChildren(false);
+        mTimelineContainer.setClipChildren(false);
         mSessionsButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showSessionsSheet(); }
         });
@@ -247,6 +304,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateHeaderTitle();
         updateComposerState();
         updateStatusSubline();
+        mFooter.addView(buildKeysRow());
         ensureServiceBound();
     }
 
@@ -360,15 +418,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (mService == null) return;
         if (mInFlight) {
             // Stop only requests cancellation; onPromptFinished clears
-            // the in-flight state when the prompt actually ends.
+            // the in-flight state when the prompt actually ends. The
+            // running step's dot flips to the stopped state immediately,
+            // like the mockup's Stop toggle.
             if (mActiveSessionId != null) {
                 mService.samuraCancelPrompt(mActiveSessionId);
             }
+            mStopped = true;
+            renderTimeline();
             return;
         }
         if (mActiveSessionId == null) return;
         String text = mInput.getText().toString().trim();
         if (text.isEmpty()) return;
+        mMainHandler.removeCallbacks(mEndLoadRunnable);
+        if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
+        mStopped = false;
         mReducer.appendLocalUser(text);
         renderTimeline();
         mInFlight = true;
@@ -394,38 +459,54 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
     }
 
+    private String currentStatusText() {
+        if (mInFlight) return "Working";
+        if (!mLastStatus.isEmpty()) return mLastStatus;
+        if (mPolling || mActiveSessionId == null) return "Starting session";
+        return "Idle";
+    }
+
     private void updateStatusSubline() {
-        String text;
-        if (mInFlight) {
-            text = "Working";
-        } else if (!mLastStatus.isEmpty()) {
-            text = mLastStatus;
-        } else if (mPolling || mActiveSessionId == null) {
-            text = "Starting session";
-        } else {
-            text = "Idle";
+        mStatusText.setText(currentStatusText());
+        updateHeadingBlock();
+    }
+
+    /** Mockup h2 block: shown only when the registry knows a real
+     *  session title and the timeline has content. Heading is the
+     *  session title; sub is the last backend status when present. */
+    private void updateHeadingBlock() {
+        String title = registryTitle(mActiveSessionId);
+        int total = mReducer.getItems().size() + mReducer.getEarlierItems().size();
+        boolean show = title != null && total > 0;
+        mSessionHeading.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) mSessionHeading.setText(title);
+        boolean showSub = show && !mLastStatus.isEmpty();
+        mSessionSub.setVisibility(showSub ? View.VISIBLE : View.GONE);
+        if (showSub) mSessionSub.setText(mLastStatus);
+    }
+
+    private String registryTitle(String sessionId) {
+        if (mService == null || sessionId == null) return null;
+        List<SessionRegistry.SessionInfo> sessions = mService.getSamuraSessions();
+        if (sessions == null) return null;
+        for (SessionRegistry.SessionInfo info : sessions) {
+            if (sessionId.equals(info.sessionId)
+                    && info.title != null && !info.title.isEmpty()) {
+                return info.title;
+            }
         }
-        mStatusText.setText(text);
+        return null;
+    }
+
+    private String nameForSession(String sessionId) {
+        String title = registryTitle(sessionId);
+        if (title != null) return title;
+        return sessionId == null ? "Session" : shortSessionId(sessionId);
     }
 
     private void updateHeaderTitle() {
-        String title = null;
-        if (mService != null && mActiveSessionId != null) {
-            List<SessionRegistry.SessionInfo> sessions = mService.getSamuraSessions();
-            if (sessions != null) {
-                for (SessionRegistry.SessionInfo info : sessions) {
-                    if (mActiveSessionId.equals(info.sessionId)
-                            && info.title != null && !info.title.isEmpty()) {
-                        title = info.title;
-                        break;
-                    }
-                }
-            }
-        }
-        if (title == null) {
-            title = mActiveSessionId != null ? shortSessionId(mActiveSessionId) : "Session";
-        }
-        mTitleText.setText(title);
+        mTitleText.setText(nameForSession(mActiveSessionId));
+        updateHeadingBlock();
     }
 
     private static String shortSessionId(String sessionId) {
@@ -465,7 +546,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         button.setTypeface(Typeface.MONOSPACE);
         button.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
         button.setPadding(dp(12), dp(8), dp(12), dp(8));
-        button.setMinHeight(dp(36));
+        button.setMinimumHeight(dp(36));
         button.setGravity(Gravity.CENTER);
         button.setClickable(true);
         button.setFocusable(true);
@@ -487,13 +568,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void renderTimeline() {
         boolean wasAtBottom = !mScrollView.canScrollVertically(1);
         List<TimelineReducer.Item> items = mReducer.getItems();
+        List<TimelineReducer.Item> earlier = mReducer.getEarlierItems();
         mTimelineContainer.removeAllViews();
-        boolean empty = items.isEmpty();
+        boolean empty = items.isEmpty() && earlier.isEmpty();
         mEmptyState.setVisibility(empty ? View.VISIBLE : View.GONE);
         mTimelineContainer.setVisibility(empty ? View.GONE : View.VISIBLE);
+        if (!earlier.isEmpty()) {
+            mTimelineContainer.addView(buildEarlierFold(earlier, !items.isEmpty()));
+        }
         for (int i = 0; i < items.size(); i++) {
             mTimelineContainer.addView(buildItemView(items.get(i), i == items.size() - 1));
         }
+        updateHeadingBlock();
         if (wasAtBottom && !empty) {
             mScrollView.post(new Runnable() {
                 @Override public void run() {
@@ -501,6 +587,58 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 }
             });
         }
+    }
+
+    /** Folded replay history (mockup details/summary): a mute 44dp
+     *  summary row that expands to reveal the load-replay items. */
+    private View buildEarlierFold(List<TimelineReducer.Item> earlier, boolean hasLive) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setClipChildren(false);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.HORIZONTAL);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setMinimumHeight(dp(44));
+        summary.setClickable(true);
+        summary.setFocusable(true);
+        summary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView label = makeText("Earlier: " + earlier.size() + " updates", 14f, mMuteColor);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        summary.addView(label);
+
+        final TextView chevron = makeText(mEarlierExpanded ? "\u2304" : "\u203a", 18f, mMuteColor);
+        chevron.setGravity(Gravity.CENTER);
+        chevron.setMinimumWidth(dp(44));
+        chevron.setMinimumHeight(dp(44));
+        summary.addView(chevron);
+        column.addView(summary);
+
+        final LinearLayout expandedItems = new LinearLayout(this);
+        expandedItems.setOrientation(LinearLayout.VERTICAL);
+        expandedItems.setClipChildren(false);
+        expandedItems.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < earlier.size(); i++) {
+            boolean last = i == earlier.size() - 1 && !hasLive;
+            expandedItems.addView(buildItemView(earlier.get(i), last));
+        }
+        column.addView(expandedItems);
+
+        summary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mEarlierExpanded = !mEarlierExpanded;
+                expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
+                chevron.setText(mEarlierExpanded ? "\u2304" : "\u203a");
+            }
+        });
+        return column;
     }
 
     private View buildItemView(TimelineReducer.Item item, boolean isLast) {
@@ -523,7 +661,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         row.setGravity(Gravity.END);
         row.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.setPadding(0, dp(6), 0, dp(10));
+        row.setPadding(0, dp(8), 0, dp(8));
 
         TextView bubble = makeText(nullToEmpty(item.body), 14f, mInkColor);
         bubble.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sent_background));
@@ -554,23 +692,43 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
         final String key = thoughtKey(item);
         final boolean expanded = mExpandedThoughts.contains(key);
-        final TextView title = makeText(expanded ? "Thought \u25be" : "Thought \u25b8", 13.5f, mMuteColor);
-        title.setTypeface(MEDIUM);
-        title.setMinHeight(dp(36));
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        title.setClickable(true);
-        title.setFocusable(true);
-        title.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        column.addView(title);
 
-        final TextView body = makeText(nullToEmpty(item.body), 13.5f, mMuteColor);
-        body.setLayoutParams(new LinearLayout.LayoutParams(
+        // Details/summary row: 44dp mute label, chevron pinned right.
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.HORIZONTAL);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setMinimumHeight(dp(44));
+        summary.setClickable(true);
+        summary.setFocusable(true);
+        summary.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView label = makeText("Thought", 14f, mMuteColor);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        summary.addView(label);
+
+        final TextView chevron = makeText(expanded ? "\u2304" : "\u203a", 18f, mMuteColor);
+        chevron.setGravity(Gravity.CENTER);
+        chevron.setMinimumWidth(dp(44));
+        chevron.setMinimumHeight(dp(44));
+        summary.addView(chevron);
+        column.addView(summary);
+
+        // Expanded body follows the mockup pre block: raised, 12dp
+        // radius, 12dp padding, mono 12sp.
+        final TextView body = makeText(nullToEmpty(item.body), 12f, mInkColor);
+        body.setTypeface(Typeface.MONOSPACE);
+        body.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        body.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bodyParams.setMargins(0, 0, 0, dp(8));
+        body.setLayoutParams(bodyParams);
         body.setVisibility(expanded ? View.VISIBLE : View.GONE);
         column.addView(body);
 
-        title.setOnClickListener(new View.OnClickListener() {
+        summary.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 boolean nowExpanded = !mExpandedThoughts.contains(key);
                 if (nowExpanded) {
@@ -579,7 +737,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mExpandedThoughts.remove(key);
                 }
                 body.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
-                title.setText(nowExpanded ? "Thought \u25be" : "Thought \u25b8");
+                chevron.setText(nowExpanded ? "\u2304" : "\u203a");
             }
         });
         return column;
@@ -596,23 +754,27 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         row.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        row.setClipChildren(false);
         FrameLayout rail = new FrameLayout(this);
-        rail.setLayoutParams(new LinearLayout.LayoutParams(dp(24),
+        rail.setClipChildren(false);
+        rail.setLayoutParams(new LinearLayout.LayoutParams(dp(30),
             ViewGroup.LayoutParams.MATCH_PARENT));
+
         View line = new View(this);
         line.setBackgroundColor(mLineColor);
         line.setVisibility(isLast ? View.GONE : View.VISIBLE);
-        FrameLayout.LayoutParams lineParams = new FrameLayout.LayoutParams(dp(2),
+        FrameLayout.LayoutParams lineParams = new FrameLayout.LayoutParams(dp(1),
             ViewGroup.LayoutParams.MATCH_PARENT);
-        lineParams.gravity = Gravity.CENTER_HORIZONTAL;
+        lineParams.gravity = Gravity.LEFT | Gravity.TOP;
+        lineParams.setMargins(dp(9), dp(22), 0, 0);
         line.setLayoutParams(lineParams);
         rail.addView(line);
 
-        View dot = new View(this);
-        dot.setBackground(circleDrawable(statusColor(item.status)));
-        FrameLayout.LayoutParams dotParams = new FrameLayout.LayoutParams(dp(10), dp(10));
-        dotParams.gravity = Gravity.CENTER_HORIZONTAL | Gravity.TOP;
-        dotParams.setMargins(0, dp(6), 0, 0);
+        StepDotView dot = new StepDotView(this);
+        dot.setState(dotStateFor(item.status));
+        FrameLayout.LayoutParams dotParams = new FrameLayout.LayoutParams(dp(37), dp(26));
+        dotParams.gravity = Gravity.LEFT | Gravity.TOP;
+        dotParams.setMargins(-dp(7), -dp(1), 0, 0);
         dot.setLayoutParams(dotParams);
         rail.addView(dot);
         row.addView(rail);
@@ -654,23 +816,86 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             content.addView(detailView);
         }
 
+        if (item.status == TimelineReducer.Status.RUNNING && mInFlight
+                && !mHiddenActionRows.contains(actionRowKey(item))) {
+            content.addView(buildActionRow(item));
+        }
+
         row.addView(content);
         return row;
     }
 
-    private int statusColor(TimelineReducer.Status status) {
-        if (status == null) return mMuteColor;
+    /** Mockup dot classes: done/bad filled, part half-clay for pending,
+     *  now = running (breathing leaf), stopped = hollow clay after Stop. */
+    private StepDotView.State dotStateFor(TimelineReducer.Status status) {
+        if (status == null) return StepDotView.State.BASE;
         switch (status) {
             case DONE:
-            case RUNNING:
-                return mLeafColor;
-            case PENDING:
-                return mClayColor;
+                return StepDotView.State.DONE;
             case FAILED:
-                return mBadColor;
+                return StepDotView.State.FAILED;
+            case RUNNING:
+                return mStopped ? StepDotView.State.STOPPED : StepDotView.State.NOW;
+            case PENDING:
+                return StepDotView.State.PART;
             default:
-                return mMuteColor;
+                return StepDotView.State.BASE;
         }
+    }
+
+    private String actionRowKey(TimelineReducer.Item item) {
+        if (item.id != null && !item.id.isEmpty()) return item.id;
+        return "tool-" + System.identityHashCode(item);
+    }
+
+    /** Live-step actions (mockup .acts): background collapses the row
+     *  locally; Stop cancels the prompt (dot flips via mStopped). */
+    private View buildActionRow(final TimelineReducer.Item item) {
+        LinearLayout acts = new LinearLayout(this);
+        acts.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actsParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actsParams.setMargins(0, dp(10), 0, 0);
+        acts.setLayoutParams(actsParams);
+
+        TextView background = makeText("Run in background", 14f, mInkColor);
+        styleActionPill(background);
+        LinearLayout.LayoutParams bgParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bgParams.setMargins(0, 0, dp(8), 0);
+        background.setLayoutParams(bgParams);
+        background.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mHiddenActionRows.add(actionRowKey(item));
+                renderTimeline();
+            }
+        });
+        acts.addView(background);
+
+        TextView stop = makeText("Stop", 14f, mInkColor);
+        styleActionPill(stop);
+        stop.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        stop.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mService != null && mActiveSessionId != null) {
+                    mService.samuraCancelPrompt(mActiveSessionId);
+                }
+                mStopped = true;
+                renderTimeline();
+            }
+        });
+        acts.addView(stop);
+        return acts;
+    }
+
+    private void styleActionPill(TextView pill) {
+        pill.setGravity(Gravity.CENTER);
+        pill.setMinimumHeight(dp(40));
+        pill.setPadding(dp(16), 0, dp(16), 0);
+        pill.setBackground(pillDrawable());
+        pill.setClickable(true);
+        pill.setFocusable(true);
     }
 
     private Drawable circleDrawable(int color) {
@@ -746,7 +971,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 TextView button = makeText(name, 14f, mInkColor);
                 button.setTypeface(MEDIUM);
                 button.setGravity(Gravity.CENTER);
-                button.setMinHeight(dp(44));
+                button.setMinimumHeight(dp(44));
                 button.setBackground(pillDrawable());
                 button.setClickable(true);
                 button.setFocusable(true);
@@ -825,7 +1050,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         final BottomSheetDialog dialog = new BottomSheetDialog(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setBackgroundColor(mBgColor);
+        content.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
 
         TextView heading = makeText(getString(R.string.home_sessions_title), 17f, mInkColor);
@@ -846,13 +1071,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setMinHeight(dp(58));
+            row.setMinimumHeight(dp(58));
             row.setPadding(dp(12), dp(8), dp(12), dp(8));
             row.setClickable(true);
             row.setFocusable(true);
             if (active) {
                 row.setBackground(
-                    ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+                    ContextCompat.getDrawable(this, R.drawable.home_raised_radius16));
             }
             LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -890,7 +1115,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView newButton = makeText(getString(R.string.home_new_session), 15f, mBgColor);
         newButton.setTypeface(MEDIUM);
         newButton.setGravity(Gravity.CENTER);
-        newButton.setMinHeight(dp(44));
+        newButton.setMinimumHeight(dp(44));
         newButton.setPadding(dp(16), dp(10), dp(16), dp(10));
         newButton.setBackground(ContextCompat.getDrawable(this, R.drawable.home_send_background));
         newButton.setClickable(true);
@@ -917,6 +1142,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateHeaderTitle();
         updateComposerState();
         updateStatusSubline();
+        showToast("Switched to " + nameForSession(sessionId));
+        // Replay updates fold into "Earlier" until the stream goes
+        // quiet (no load-result callback exists in the binder API).
+        mReducer.setLoadMode(true);
+        scheduleEndLoadWatch();
         if (mService != null) mService.samuraLoadSession(sessionId);
     }
 
@@ -928,6 +1158,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateHeaderTitle();
         updateComposerState();
         updateStatusSubline();
+        mPollSuccessToast = "New session started";
         mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
         startPollForNewSession(previous);
     }
@@ -936,24 +1167,41 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mReducer.reset();
         clearPermissionCards();
         mExpandedThoughts.clear();
+        mHiddenActionRows.clear();
+        mEarlierExpanded = false;
+        mStopped = false;
+        mMainHandler.removeCallbacks(mEndLoadRunnable);
         mInFlight = false;
         renderTimeline();
         updateRing();
         updateSlashRow();
     }
 
+    private void scheduleEndLoadWatch() {
+        mMainHandler.removeCallbacks(mEndLoadRunnable);
+        mMainHandler.postDelayed(mEndLoadRunnable, 700);
+    }
+
+    private void showToast(String message) {
+        if (mToast == null || message == null || message.isEmpty()) return;
+        mToast.setText(message);
+        mToast.setVisibility(View.VISIBLE);
+        mMainHandler.removeCallbacks(mToastRunnable);
+        mMainHandler.postDelayed(mToastRunnable, 1800);
+    }
+
     private void showContextSheet() {
         BottomSheetDialog dialog = new BottomSheetDialog(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setBackgroundColor(mBgColor);
+        content.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
 
         TextView heading = makeText(getString(R.string.home_context_title), 17f, mInkColor);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        headingParams.setMargins(0, 0, 0, dp(14));
+        headingParams.setMargins(0, 0, 0, dp(10));
         heading.setLayoutParams(headingParams);
         content.addView(heading);
 
@@ -987,6 +1235,105 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
         dialog.setContentView(content);
         dialog.show();
+    }
+
+    /**
+     * Mockup terminal keys row, kept for fidelity: Samura has no PTY, so
+     * only "/" (insert into the composer), the latch keys (visual only),
+     * and the ••• expander do anything; every other key is a no-op.
+     */
+    private View buildKeysRow() {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        column.addView(makeKeyRow(new String[] {"esc", "tab", "ctrl", "/", "\u2191", "\u2193", "\u2022\u2022\u2022"}, dp(6), 7));
+
+        LinearLayout extra = new LinearLayout(this);
+        extra.setOrientation(LinearLayout.VERTICAL);
+        extra.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        extra.setVisibility(View.GONE);
+        mKeysExtra = extra;
+        extra.addView(makeKeyRow(new String[] {"alt", "shift", "\u2014", "home", "\u2190", "\u2192", "end"}, dp(2), 7));
+        extra.addView(makeKeyRow(new String[] {"pgup", "pgdn"}, dp(2), 7));
+        column.addView(extra);
+        return column;
+    }
+
+    private View makeKeyRow(String[] labels, int marginTopDp, int columns) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.setMargins(0, dp(marginTopDp), 0, 0);
+        row.setLayoutParams(rowParams);
+        for (int i = 0; i < columns; i++) {
+            if (i < labels.length) {
+                row.addView(makeKeyButton(labels[i], i != columns - 1));
+            } else {
+                View spacer = new View(this);
+                LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
+                    0, dp(40), 1f);
+                spacerParams.setMargins(0, 0, i == columns - 1 ? 0 : dp(2), 0);
+                spacer.setLayoutParams(spacerParams);
+                row.addView(spacer);
+            }
+        }
+        return row;
+    }
+
+    private TextView makeKeyButton(final String label, boolean marginEnd) {
+        final boolean latchable = "ctrl".equals(label) || "alt".equals(label)
+            || "shift".equals(label);
+        TextView key = makeText(label, 12.5f, mMuteColor);
+        key.setTypeface(MEDIUM);
+        key.setGravity(Gravity.CENTER);
+        key.setBackground(keyBackground(false));
+        key.setClickable(true);
+        key.setFocusable(true);
+        if (latchable) key.setTag(Boolean.FALSE);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        params.setMargins(0, 0, marginEnd ? dp(2) : 0, 0);
+        key.setLayoutParams(params);
+        key.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if ("\u2022\u2022\u2022".equals(label)) {
+                    if (mKeysExtra != null) {
+                        mKeysExtra.setVisibility(mKeysExtra.getVisibility() == View.VISIBLE
+                            ? View.GONE : View.VISIBLE);
+                    }
+                } else if (latchable) {
+                    boolean on = !Boolean.TRUE.equals(v.getTag());
+                    v.setTag(on);
+                    v.setBackground(keyBackground(on));
+                    key.setTextColor(on ? mBgColor : mMuteColor);
+                } else if ("/".equals(label)) {
+                    insertSlashFromKey();
+                }
+                // All other keys are no-ops: there is no PTY backend.
+            }
+        });
+        return key;
+    }
+
+    private Drawable keyBackground(boolean on) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setCornerRadius(dp(10));
+        drawable.setColor(on ? mLeafColor : Color.TRANSPARENT);
+        return drawable;
+    }
+
+    private void insertSlashFromKey() {
+        if (mInput == null || mInput.getText() == null) return;
+        int start = mInput.getSelectionStart();
+        int end = mInput.getSelectionEnd();
+        if (start < 0) start = mInput.getText().length();
+        if (end < start) end = start;
+        mInput.getText().replace(start, end, "/");
+        if (mInput.isEnabled()) mInput.requestFocus();
     }
 
     private TextView makeText(String text, float textSizeSp, int color) {

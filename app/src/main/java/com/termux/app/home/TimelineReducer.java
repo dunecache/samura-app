@@ -55,6 +55,8 @@ public final class TimelineReducer {
     }
 
     private final List<Item> items = new ArrayList<>();
+    private final List<Item> earlierItems = new ArrayList<>();
+    private boolean loadMode;
     private final Map<String, Item> chunksByKey = new HashMap<>();
     private final Map<String, Item> toolsById = new HashMap<>();
     private final List<String> availableCommands = new ArrayList<>();
@@ -132,6 +134,8 @@ public final class TimelineReducer {
 
     public synchronized void reset() {
         items.clear();
+        earlierItems.clear();
+        loadMode = false;
         chunksByKey.clear();
         toolsById.clear();
         availableCommands.clear();
@@ -141,6 +145,32 @@ public final class TimelineReducer {
 
     public synchronized List<Item> getItems() {
         return new ArrayList<>(items);
+    }
+
+    /** Items collected while load mode was on (session/load replay). */
+    public synchronized List<Item> getEarlierItems() {
+        return new ArrayList<>(earlierItems);
+    }
+
+    /**
+     * Load mode: while on, newly created items collect into the earlier
+     * list (rendered as the folded "Earlier" history) instead of the
+     * live list. Chunk/tool indexes span both lists, so a message that
+     * starts in replay keeps appending after load mode ends. The screen
+     * turns load mode on before calling session/load and off when the
+     * replay goes quiet (there is no load-result callback in the
+     * binder API).
+     */
+    public synchronized void setLoadMode(boolean loadMode) {
+        this.loadMode = loadMode;
+    }
+
+    public synchronized boolean isLoadMode() {
+        return loadMode;
+    }
+
+    private List<Item> activeList() {
+        return loadMode ? earlierItems : items;
     }
 
     public synchronized long getUsageUsed() {
@@ -179,7 +209,7 @@ public final class TimelineReducer {
             Item item = new Item(Kind.USER, messageId);
             item.body = text;
             item.status = Status.NONE;
-            items.add(item);
+            activeList().add(item);
             chunksByKey.put(key, item);
             return;
         }
@@ -191,7 +221,7 @@ public final class TimelineReducer {
             Item item = new Item(Kind.USER, "");
             item.body = text;
             item.status = Status.NONE;
-            items.add(item);
+            activeList().add(item);
         }
     }
 
@@ -212,7 +242,7 @@ public final class TimelineReducer {
     private Item newChunkItem(Kind kind, String id) {
         Item item = new Item(kind, id);
         if (kind == Kind.THOUGHT) item.title = "Thought";
-        items.add(item);
+        activeList().add(item);
         return item;
     }
 
@@ -222,7 +252,7 @@ public final class TimelineReducer {
         if (item == null) {
             item = new Item(Kind.TOOL, toolCallId.isEmpty() ? null : toolCallId);
             item.status = Status.PENDING;
-            items.add(item);
+            activeList().add(item);
             if (!toolCallId.isEmpty()) toolsById.put(toolCallId, item);
         }
         String name = update.optString("name", "");
@@ -256,7 +286,8 @@ public final class TimelineReducer {
     }
 
     private Item lastItem() {
-        return items.isEmpty() ? null : items.get(items.size() - 1);
+        List<Item> active = activeList();
+        return active.isEmpty() ? null : active.get(active.size() - 1);
     }
 
     private static String chunkKey(Kind kind, String messageId) {

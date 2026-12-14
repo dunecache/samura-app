@@ -173,6 +173,36 @@ public class TimelineReducerTest {
     }
 
     @Test
+    public void loadModeCollectsEarlierItemsSeparately() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.setLoadMode(true);
+        assertTrue(reducer.isLoadMode());
+        reducer.apply(chunk("user_message_chunk", "msg_u", "old prompt"));
+        reducer.apply(chunk("agent_message_chunk", "msg_a", "old "));
+        reducer.apply(chunk("agent_message_chunk", "msg_a", "answer"));
+        assertTrue(reducer.getItems().isEmpty());
+        assertEquals(2, reducer.getEarlierItems().size());
+        assertEquals("old answer", reducer.getEarlierItems().get(1).body);
+
+        reducer.setLoadMode(false);
+        assertFalse(reducer.isLoadMode());
+        reducer.apply(chunk("agent_message_chunk", "msg_live", "live"));
+        assertEquals(1, reducer.getItems().size());
+        assertEquals(2, reducer.getEarlierItems().size());
+
+        // Local echo always lands in the live list, even mid-load-mode.
+        reducer.setLoadMode(true);
+        reducer.appendLocalUser("next");
+        assertEquals(2, reducer.getItems().size());
+        assertEquals(2, reducer.getEarlierItems().size());
+
+        reducer.reset();
+        assertTrue(reducer.getItems().isEmpty());
+        assertTrue(reducer.getEarlierItems().isEmpty());
+        assertFalse(reducer.isLoadMode());
+    }
+
+    @Test
     public void resetClearsItemsUsageAndCommands() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(chunk("agent_message_chunk", "msg_1", "hi"));

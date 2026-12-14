@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/samura_bg"
-    android:fitsSystemWindows="true"
-    android:orientation="vertical">
+    android:fitsSystemWindows="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/samura_bg"
+        android:orientation="vertical">
 
     <!-- Header: sessions button, title/status column, context ring. -->
     <LinearLayout
@@ -44,8 +49,7 @@
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textColor="@color/samura_ink"
-                android:textSize="16sp"
-                android:textStyle="bold" />
+                android:textSize="16sp" />
 
             <TextView
                 android:id="@+id/home_status"
@@ -79,8 +83,7 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="center"
                 android:textColor="@color/samura_ink"
-                android:textSize="10.5sp"
-                android:textStyle="bold" />
+                android:textSize="10.5sp" />
 
         </FrameLayout>
 
@@ -95,6 +98,7 @@
         android:fillViewport="true">
 
         <LinearLayout
+            android:id="@+id/home_scroll_content"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
@@ -128,6 +132,25 @@
 
             </LinearLayout>
 
+            <TextView
+                android:id="@+id/home_session_heading"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:layout_marginBottom="4dp"
+                android:textColor="@color/samura_ink"
+                android:textSize="21sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/home_session_sub"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="22dp"
+                android:textColor="@color/samura_mute"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
             <LinearLayout
                 android:id="@+id/home_timeline"
                 android:layout_width="match_parent"
@@ -149,8 +172,9 @@
         android:paddingEnd="10dp"
         android:visibility="gone" />
 
-    <!-- Footer: slash-command row + composer pill. -->
+    <!-- Footer: slash-command row + composer pill + keys row (built in code). -->
     <LinearLayout
+        android:id="@+id/home_footer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
@@ -233,7 +257,7 @@
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center_vertical"
-                    android:minHeight="44dp"
+                    android:minHeight="36dp"
                     android:paddingStart="9dp"
                     android:paddingEnd="9dp"
                     android:text="@string/home_mode_build"
@@ -272,4 +296,22 @@
 
     </LinearLayout>
 
-</LinearLayout>
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/home_toast"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="76dp"
+        android:background="@drawable/home_toast_background"
+        android:maxLines="1"
+        android:paddingStart="16dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="8dp"
+        android:textColor="@color/samura_bg"
+        android:textSize="14sp"
+        android:visibility="gone" />
+
+</FrameLayout>
