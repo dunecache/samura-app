@@ -45,7 +45,7 @@ import java.util.zip.ZipInputStream;
  * the other backend classes; the downloader, SDK level, and free-space
  * probe are injected seams (fakes in tests, real wiring in production).
  */
-public final class BinaryProvisioner {
+public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
 
     /** Hope's bionic binary requires Android API 28+. */
     public static final int MIN_SDK = 28;
@@ -219,6 +219,18 @@ public final class BinaryProvisioner {
                     }
                 },
                 sdkInt, freeBytesSupplier);
+    }
+
+    @Override
+    public File runtimeRoot() {
+        return runtimeRoot;
+    }
+
+    /** Directory holding one installed version ({@code versions/<version>/}). */
+    public File versionDirFor(File binary) {
+        if (binary == null) return null;
+        File binDir = binary.getParentFile();
+        return binDir == null ? null : binDir.getParentFile();
     }
 
     /**

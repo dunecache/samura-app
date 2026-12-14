@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.StatFs;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -49,6 +50,7 @@ import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
 import com.termux.app.backend.BackendListener;
+import com.termux.app.backend.BinaryProvisioner;
 import com.termux.app.backend.EnvBuilder;
 import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
@@ -108,7 +110,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
      */
     private TermuxShellManager mShellManager;
 
-    /** Samura backend: owns proxy.py + the single `opencode acp` process. */
+    /** Samura backend: owns the provisioned binary + single `opencode acp` process. */
     private SamuraBackend mSamuraBackend;
 
     /** UI-layer listener registered by whichever activity drives the backend. */
@@ -197,7 +199,23 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             }
         });
         registry.load();
-        mSamuraBackend = SamuraBackend.create(envBuilder, prefix, home, mBackendListener, registry);
+        final File runtimeRoot = new File(getFilesDir(), "opencode");
+        BinaryProvisioner provisioner = new BinaryProvisioner(
+            runtimeRoot,
+            com.termux.BuildConfig.SAMURA_OPENCODE_VERSION,
+            com.termux.BuildConfig.SAMURA_OPENCODE_URL,
+            com.termux.BuildConfig.SAMURA_OPENCODE_SHA256,
+            mBackendListener,
+            Build.VERSION.SDK_INT,
+            new java.util.function.LongSupplier() {
+                @Override public long getAsLong() {
+                    // Probe the files dir (always exists), not the runtime
+                    // root, which may not have been created yet.
+                    return new StatFs(getFilesDir().getPath()).getAvailableBytes();
+                }
+            });
+        mSamuraBackend = SamuraBackend.create(envBuilder, prefix, home, provisioner,
+            mBackendListener, registry);
         mSamuraBackend.start();
     }
 
@@ -224,7 +242,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
         SystemEventReceiver.registerPackageUpdateEvents(this);
 
-        // Backend start can block (second stage, proxy wait): never run it
+        // Backend start can block (second stage, binary download): never run it
         // on the service main thread from onCreate.
         new Thread(new Runnable() {
             @Override public void run() {

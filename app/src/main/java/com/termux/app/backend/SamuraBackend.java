@@ -13,17 +13,22 @@ import java.util.function.Consumer;
 
 /**
  * Composition root for the Samura backend: startup sweep, bootstrap
- * second stage, proxy, and exactly one service-owned `opencode acp`
+ * second stage, provisioning of the bionic {@code opencode} binary into
+ * app storage, and exactly one service-owned {@code opencode acp}
  * process (restarted by a watcher when it dies). This is the surface a
  * future UI drives; it knows nothing about Views or terminals.
  */
 public final class SamuraBackend {
 
-    public interface ProxyPort {
-        boolean ensureRunning();
-        void startMonitor();
-        void stop();
-        boolean isPortOpen();
+    /** Floor between provisioning attempts: a failed download must never
+     *  tight-loop a metered connection (design §3). */
+    public static final long DEFAULT_PROVISION_RETRY_MS = 60_000L;
+
+    /** Seam over {@link BinaryProvisioner} (fake in tests). */
+    public interface BinaryPort {
+        BinaryProvisioner.Result ensureInstalled();
+        void pruneOtherVersions(File keepVersionDir);
+        File runtimeRoot();
     }
 
     public interface AcpHandle {
@@ -33,10 +38,10 @@ public final class SamuraBackend {
     }
 
     public interface AcpHandleFactory {
-        AcpHandle spawn(BackendListener listener) throws Exception;
+        AcpHandle spawn(BackendListener listener, File binary) throws Exception;
     }
 
-    private final ProxyPort proxy;
+    private final BinaryPort provisioner;
     private final AcpHandleFactory acpFactory;
     private final SessionRegistry registry;
     private static final BackendListener NOOP_LISTENER = new BackendListener() {
@@ -52,6 +57,7 @@ public final class SamuraBackend {
     private final File homeDir;
     private final BackendListener listener;
     private final long pollIntervalMs;
+    private final long provisionRetryMs;
     private final Object lock = new Object();
 
     private volatile boolean running;
@@ -60,10 +66,23 @@ public final class SamuraBackend {
     private long restartDelayMs;
     private Thread watcher;
 
-    public SamuraBackend(ProxyPort proxy, AcpHandleFactory acpFactory, SessionRegistry registry,
+    public SamuraBackend(BinaryPort provisioner, AcpHandleFactory acpFactory,
+                         SessionRegistry registry,
                          Runnable startupSweep, Runnable respawnSweep, Runnable secondStageRunner,
                          File homeDir, BackendListener listener, long pollIntervalMs) {
-        this.proxy = proxy;
+        this(provisioner, acpFactory, registry, startupSweep, respawnSweep, secondStageRunner,
+            homeDir, listener, pollIntervalMs, DEFAULT_PROVISION_RETRY_MS);
+    }
+
+    public SamuraBackend(BinaryPort provisioner, AcpHandleFactory acpFactory,
+                         SessionRegistry registry,
+                         Runnable startupSweep, Runnable respawnSweep, Runnable secondStageRunner,
+                         File homeDir, BackendListener listener, long pollIntervalMs,
+                         long provisionRetryMs) {
+        if (provisioner == null) {
+            throw new IllegalArgumentException("provisioner == null");
+        }
+        this.provisioner = provisioner;
         this.acpFactory = acpFactory;
         this.registry = registry;
         this.startupSweep = startupSweep;
@@ -72,18 +91,23 @@ public final class SamuraBackend {
         this.homeDir = homeDir;
         this.listener = listener == null ? NOOP_LISTENER : listener;
         this.pollIntervalMs = pollIntervalMs;
+        this.provisionRetryMs = provisionRetryMs;
         this.restartDelayMs = pollIntervalMs;
     }
 
-    /** Production wiring (Android paths/processes). */
+    /**
+     * Production wiring (Android paths/processes). The provisioner is
+     * built by the service from BuildConfig pins; the sweeps here match
+     * only its provisioned runtime paths.
+     */
     public static SamuraBackend create(final EnvBuilder envBuilder, final File prefix,
-                                       final File homeDir, BackendListener listener,
+                                       final File homeDir, final BinaryPort provisioner,
+                                       BackendListener listener,
                                        SessionRegistry registry) {
-        ProxyManager proxy = new ProxyManager(envBuilder, prefix, homeDir);
         Runnable sweep = new Runnable() {
             @Override public void run() {
-                StartupSweep.sweep(new File("/proc"),
-                    new File(prefix, "libexec/opencode").getPath(),
+                StartupSweep.sweepProvisioned(new File("/proc"),
+                    provisioner.runtimeRoot().getPath(),
                     android.os.Process.myPid());
             }
         };
@@ -93,24 +117,19 @@ public final class SamuraBackend {
             }
         };
         AcpHandleFactory factory = new AcpHandleFactory() {
-            @Override public AcpHandle spawn(BackendListener l) throws Exception {
-                return new RealAcpHandle(envBuilder, prefix, homeDir, l);
+            @Override public AcpHandle spawn(BackendListener l, File binary) throws Exception {
+                return new RealAcpHandle(envBuilder, binary, homeDir, l);
             }
         };
         Runnable respawnSweep = new Runnable() {
             @Override public void run() {
-                final String libexec = new File(prefix, "libexec/opencode").getPath();
-                StartupSweep.sweepMatching(new File("/proc"), android.os.Process.myPid(),
-                    new java.util.function.Predicate<String>() {
-                        @Override public boolean test(String cmdline) {
-                            return cmdline.contains("opencode-v2-musl.bin")
-                                && StartupSweep.isSamuraCmdline(cmdline, libexec);
-                        }
-                    });
+                StartupSweep.sweepProvisioned(new File("/proc"),
+                    provisioner.runtimeRoot().getPath(),
+                    android.os.Process.myPid());
             }
         };
-        return new SamuraBackend(proxy, factory, registry, sweep, respawnSweep, secondStage,
-            homeDir, listener, 1000);
+        return new SamuraBackend(provisioner, factory, registry, sweep, respawnSweep,
+            secondStage, homeDir, listener, 1000, DEFAULT_PROVISION_RETRY_MS);
     }
 
     public void start() {
@@ -121,10 +140,6 @@ public final class SamuraBackend {
         try {
             startupSweep.run();
             secondStageRunner.run();
-            if (!proxy.ensureRunning()) {
-                listener.onStatus("proxy not running: port 18080 unavailable");
-            }
-            proxy.startMonitor();
             spawnAndInitialize();
             startWatcher();
         } catch (RuntimeException e) {
@@ -143,7 +158,6 @@ public final class SamuraBackend {
         AcpHandle h = handle;
         handle = null;
         if (h != null) h.destroy();
-        proxy.stop();
         listener.onStatus("backend stopped");
     }
 
@@ -212,9 +226,23 @@ public final class SamuraBackend {
     }
 
     private void spawnAndInitialize() {
+        final BinaryProvisioner.Result provisioned;
+        try {
+            provisioned = provisioner.ensureInstalled();
+        } catch (RuntimeException e) {
+            listener.onStatus("opencode provisioning failed: " + e.getMessage());
+            scheduleProvisionRetry();
+            return;
+        }
+        if (provisioned == null || !provisioned.isReady()) {
+            listener.onStatus("opencode binary unavailable"
+                + (provisioned != null ? ": " + provisioned.message : ""));
+            scheduleProvisionRetry();
+            return;
+        }
         final AcpHandle h;
         try {
-            h = acpFactory.spawn(listener);
+            h = acpFactory.spawn(listener, provisioned.binary);
         } catch (Exception e) {
             listener.onStatus("acp spawn failed: " + e.getMessage());
             scheduleRetry();
@@ -234,6 +262,7 @@ public final class SamuraBackend {
                     nextRetryAtMs = 0;
                 }
                 loadOrNew(h);
+                pruneOldVersions(provisioned.binary);
                 listener.onStatus("acp ready");
             }
         }, new Consumer<JSONObject>() {
@@ -253,6 +282,27 @@ public final class SamuraBackend {
         synchronized (lock) {
             nextRetryAtMs = System.currentTimeMillis() + restartDelayMs;
             restartDelayMs = Math.min(restartDelayMs * 2, 30000L);
+        }
+    }
+
+    /** Provisioning failures retry on the 60 s floor, not the acp backoff. */
+    private void scheduleProvisionRetry() {
+        synchronized (lock) {
+            nextRetryAtMs = System.currentTimeMillis() + provisionRetryMs;
+            restartDelayMs = Math.max(restartDelayMs, provisionRetryMs);
+        }
+    }
+
+    /** Best-effort: keep only the just-initialized version on disk. */
+    private void pruneOldVersions(File binary) {
+        if (binary == null) return;
+        File binDir = binary.getParentFile();
+        File versionDir = binDir == null ? null : binDir.getParentFile();
+        if (versionDir == null) return;
+        try {
+            provisioner.pruneOtherVersions(versionDir);
+        } catch (RuntimeException ignored) {
+            // Pruning must never fail an otherwise-ready backend.
         }
     }
 
@@ -350,12 +400,15 @@ public final class SamuraBackend {
         private final AcpTransport transport;
         private final AcpClient client;
 
-        RealAcpHandle(EnvBuilder envBuilder, File prefix, final File homeDir,
+        RealAcpHandle(EnvBuilder envBuilder, File binary, final File homeDir,
                       BackendListener listener) throws IOException {
-            File bin = new File(prefix, "libexec/opencode/opencode-v2-musl.bin");
+            // Bionic binary: plain exec via the system linker; the crhandler
+            // shim resolves through the binary's $ORIGIN/../lib/opencode
+            // RUNPATH, so the child env stays plain bionic (no preload,
+            // no proxy vars, no musl library path).
             process = ManagedProcess.startAttached(
-                Arrays.asList(bin.getPath(), "acp"),
-                envBuilder.openCodeEnv(envBuilder.baseEnv()), homeDir,
+                Arrays.asList(binary.getPath(), "acp"),
+                envBuilder.bionicEnv(envBuilder.baseEnv()), homeDir,
                 new ManagedProcess.LineListener() {
                     @Override public void onLine(String line) {
                         appendLine(homeDir, "acp.log", line);

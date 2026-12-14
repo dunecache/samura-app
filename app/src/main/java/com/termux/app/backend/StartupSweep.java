@@ -13,11 +13,15 @@ import java.util.function.Predicate;
 
 /**
  * Finds stale Samura-owned child processes (left behind when Android
- * kills the app process) by exact cmdline under samura's libexec dir,
- * and kills them TERM-then-KILL via {@link Os#kill}. Stock Termux
- * processes never match: matching is on samura's full prefix paths and
- * on the executable position (argv[0] or the proxy.py script argument),
- * not on any mere mention of the path in another process's arguments.
+ * kills the app process) and kills them TERM-then-KILL via
+ * {@link Os#kill}. Two matchers live here during the bionic migration:
+ * {@link #isProvisionedCmdline} (the only one production wiring uses —
+ * argv[0] exactly {@code <runtimeRoot>/versions/<ver>/bin/opencode})
+ * and the legacy libexec matcher (musl/proxy tokens, deleted with the
+ * rest of the musl stack in the contract step). Stock Termux processes
+ * never match either: matching is on samura's full app-private paths
+ * and on the executable position, not on any mere mention of the path
+ * in another process's arguments.
  */
 public final class StartupSweep {
 
@@ -49,6 +53,57 @@ public final class StartupSweep {
                 || token.equals(base + "/opencode-v2-musl.bin"))) return true;
         }
         return false;
+    }
+
+    /**
+     * True iff argv[0] is exactly a provisioned samura binary:
+     * {@code <runtimeRoot>/versions/<version>/bin/opencode} with a single
+     * non-empty, non-traversal version segment. A mention of the path in
+     * later arguments (e.g. {@code grep <path>}) never matches.
+     */
+    public static boolean isProvisionedCmdline(String cmdline, String runtimeRoot) {
+        if (cmdline == null || runtimeRoot == null) return false;
+        String base = runtimeRoot.endsWith("/")
+            ? runtimeRoot.substring(0, runtimeRoot.length() - 1) : runtimeRoot;
+        String prefix = base + "/versions/";
+        String[] tokens = cmdline.split("[\\s\\u0000]+");
+        if (tokens.length == 0) return false;
+        String argv0 = tokens[0];
+        if (!argv0.startsWith(prefix)) return false;
+        String rest = argv0.substring(prefix.length());
+        String suffix = "/bin/opencode";
+        if (!rest.endsWith(suffix)) return false;
+        String version = rest.substring(0, rest.length() - suffix.length());
+        if (version.isEmpty() || version.contains("/") || version.contains("\\")
+                || version.equals("..") || version.equals(".")) {
+            return false;
+        }
+        return true;
+    }
+
+    public static List<Integer> findStaleProvisioned(File procRoot, String runtimeRoot,
+                                                     int selfPid) {
+        final String base = runtimeRoot;
+        return findStaleMatching(procRoot, selfPid, new Predicate<String>() {
+            @Override public boolean test(String cmdline) {
+                return isProvisionedCmdline(cmdline, base);
+            }
+        });
+    }
+
+    /** Kills stale provisioned matches TERM-then-KILL; returns first-pass count. */
+    public static int sweepProvisioned(File procRoot, String runtimeRoot, int selfPid) {
+        return sweepProvisioned(procRoot, runtimeRoot, selfPid, OS_KILLER);
+    }
+
+    public static int sweepProvisioned(File procRoot, String runtimeRoot, int selfPid,
+                                       Killer killer) {
+        List<Integer> stale = findStaleProvisioned(procRoot, runtimeRoot, selfPid);
+        for (Integer pid : stale) killer.kill(pid, false);
+        for (Integer pid : findStaleProvisioned(procRoot, runtimeRoot, selfPid)) {
+            killer.kill(pid, true);
+        }
+        return stale.size();
     }
 
     public static List<Integer> findStale(File procRoot, String libexecDir, int selfPid) {

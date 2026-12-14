@@ -63,6 +63,21 @@ public class EnvBuilderTest {
     }
 
     @Test
+    public void acpChildEnvIsPlainBionic() {
+        // The provisioned bionic acp child gets exactly this env: no
+        // preload, no proxy vars, no musl library path (shim via RUNPATH).
+        Map<String, String> env = builder().bionicEnv(builder().baseEnv());
+        assertNull(env.get("LD_PRELOAD"));
+        assertNull(env.get("HTTP_PROXY"));
+        assertNull(env.get("HTTPS_PROXY"));
+        assertNull(env.get("http_proxy"));
+        assertNull(env.get("https_proxy"));
+        assertNull(env.get("NODE_OPTIONS"));
+        assertEquals(PREFIX + "/lib", env.get("LD_LIBRARY_PATH"));
+        assertFalse(env.get("LD_LIBRARY_PATH").contains("libexec"));
+    }
+
+    @Test
     public void bionicEnvStripsMuslVars() {
         Map<String, String> dirty = builder().openCodeEnv(builder().baseEnv());
         Map<String, String> env = builder().bionicEnv(dirty);

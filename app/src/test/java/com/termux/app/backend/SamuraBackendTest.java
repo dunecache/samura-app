@@ -37,15 +37,35 @@ public class SamuraBackendTest {
         @Override public void put(String key, String value) { map.put(key, value); }
     }
 
-    static final class RecordingProxy implements SamuraBackend.ProxyPort {
+    static final class RecordingBinaryPort implements SamuraBackend.BinaryPort {
         final List<String> events;
-        volatile boolean stopped;
-        RecordingProxy(List<String> events) { this.events = events; }
-        volatile boolean ensureResult = true;
-        @Override public boolean ensureRunning() { events.add("proxy-ensure"); return ensureResult; }
-        @Override public void startMonitor() { events.add("proxy-monitor"); }
-        @Override public void stop() { stopped = true; }
-        @Override public boolean isPortOpen() { return true; }
+        final File runtimeRoot = new File("/data/data/dev.samura/files/opencode");
+        final File binary = new File(runtimeRoot, "versions/2.3.2/bin/opencode");
+        final File prevBinary = new File(runtimeRoot, "versions/2.3.1/bin/opencode");
+        volatile boolean ready = true;
+        volatile boolean previous = false;
+        final AtomicInteger ensureCalls = new AtomicInteger();
+        volatile File prunedDir;
+        RecordingBinaryPort(List<String> events) { this.events = events; }
+        @Override public BinaryProvisioner.Result ensureInstalled() {
+            ensureCalls.incrementAndGet();
+            events.add("provision");
+            if (!ready) {
+                return new BinaryProvisioner.Result(
+                    BinaryProvisioner.Outcome.FAILED, null, null, "no binary");
+            }
+            if (previous) {
+                return new BinaryProvisioner.Result(
+                    BinaryProvisioner.Outcome.READY_PREVIOUS_VERSION, prevBinary, "2.3.1", "prev");
+            }
+            return new BinaryProvisioner.Result(
+                BinaryProvisioner.Outcome.READY, binary, "2.3.2", "ok");
+        }
+        @Override public void pruneOtherVersions(File keepVersionDir) {
+            prunedDir = keepVersionDir;
+            events.add("prune");
+        }
+        @Override public File runtimeRoot() { return runtimeRoot; }
     }
 
     static final class RecordingListener implements BackendListener {
@@ -139,6 +159,7 @@ public class SamuraBackendTest {
     static final class FakeFactory implements SamuraBackend.AcpHandleFactory {
         final List<String> events;
         final List<FakeHandle> handles = new CopyOnWriteArrayList<>();
+        final List<File> binaries = new CopyOnWriteArrayList<>();
         final AtomicInteger counter = new AtomicInteger();
         volatile boolean promptError;
         volatile boolean initError;
@@ -146,8 +167,10 @@ public class SamuraBackendTest {
         FakeFactory(List<String> events) { this.events = events; }
 
         @Override
-        public SamuraBackend.AcpHandle spawn(BackendListener listener) throws Exception {
+        public SamuraBackend.AcpHandle spawn(BackendListener listener, File binary)
+                throws Exception {
             events.add("spawn");
+            binaries.add(binary);
             PipedInputStream clientIn = new PipedInputStream();
             PipedOutputStream serverOut = new PipedOutputStream(clientIn);
             PipedOutputStream clientOut = new PipedOutputStream();
@@ -167,17 +190,17 @@ public class SamuraBackendTest {
         FakeServer server(int i) { return handles.get(i).server; }
     }
 
-    volatile RecordingProxy lastProxy;
+    volatile RecordingBinaryPort lastProvisioner;
 
     private SamuraBackend backend(List<String> events, FakeFactory factory,
                                   SessionRegistry registry, RecordingListener listener) {
-        lastProxy = new RecordingProxy(events);
+        lastProvisioner = new RecordingBinaryPort(events);
         return new SamuraBackend(
-            lastProxy, factory, registry,
+            lastProvisioner, factory, registry,
             () -> events.add("sweep"),
             () -> events.add("respawn-sweep"),
             () -> events.add("second-stage"),
-            new File("/tmp/sam-bt-home"), listener, 50);
+            new File("/tmp/sam-bt-home"), listener, 50, 50);
     }
 
     private static void await(String what, BooleanSupplier cond) throws Exception {
@@ -203,7 +226,12 @@ public class SamuraBackendTest {
             backend.start();
             assertEquals("sweep", events.get(0));
             assertEquals("second-stage", events.get(1));
-            assertEquals("proxy-ensure", events.get(2));
+            assertEquals("provision", events.get(2));
+            await("spawn with provisioned binary", () -> !factory.binaries.isEmpty());
+            assertEquals(lastProvisioner.binary, factory.binaries.get(0));
+            await("prune after initialize", () -> lastProvisioner.prunedDir != null);
+            assertEquals(new File(lastProvisioner.runtimeRoot, "versions/2.3.2"),
+                lastProvisioner.prunedDir);
             await("session/new", () -> factory.server(0).methods.contains("session/new"));
             await("registry active", () -> registry.getActiveId() != null);
             assertEquals(new File("/tmp/sam-bt-home").getPath(), registry.list().get(0).cwd);
@@ -264,6 +292,7 @@ public class SamuraBackendTest {
             String firstSid = backend.getActiveSessionId();
             factory.handles.get(0).alive.set(false);
             await("second spawn", () -> factory.handles.size() >= 2);
+            assertTrue("respawn must re-provision", lastProvisioner.ensureCalls.get() >= 2);
             await("reload on second server", () -> factory.server(1).methods.contains("session/load"));
             assertEquals(firstSid, backend.getActiveSessionId());
         } finally {
@@ -289,17 +318,37 @@ public class SamuraBackendTest {
     }
 
     @Test
-    public void proxyFailureSurfacesStatus() throws Exception {
+    public void provisionFailureSurfacesStatusAndDoesNotSpawn() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
         RecordingListener listener = new RecordingListener();
         SamuraBackend backend = backend(events, factory,
             new SessionRegistry(new MemStore()), listener);
-        lastProxy.ensureResult = false;
+        lastProvisioner.ready = false;
         try {
             backend.start();
-            await("proxy status", () -> listener.statuses.stream()
-                .anyMatch(s -> s.contains("proxy")));
+            await("binary unavailable status", () -> listener.statuses.stream()
+                .anyMatch(s -> s.contains("opencode binary unavailable")));
+            assertTrue(factory.handles.isEmpty());
+            await("provision retried by watcher", () -> lastProvisioner.ensureCalls.get() >= 2);
+            assertTrue(factory.handles.isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void previousVersionBinaryIsSpawnedWhenPinUnavailable() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        lastProvisioner.previous = true;
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            assertEquals(lastProvisioner.prevBinary, factory.binaries.get(0));
         } finally {
             backend.stop();
         }
@@ -312,7 +361,7 @@ public class SamuraBackendTest {
         RecordingListener listener = new RecordingListener();
         AtomicInteger attempts = new AtomicInteger();
         SamuraBackend backend = new SamuraBackend(
-            new RecordingProxy(events), factory, new SessionRegistry(new MemStore()),
+            new RecordingBinaryPort(events), factory, new SessionRegistry(new MemStore()),
             () -> { attempts.incrementAndGet(); throw new RuntimeException("sweep boom"); },
             () -> { },
             () -> { }, new File("/tmp/sam-bt-home"), listener, 50);
