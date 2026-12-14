@@ -436,7 +436,7 @@ public final class SetupActivity extends AppCompatActivity implements ServiceCon
     private void openHost() {
         if (mForwarded || isFinishing()) return;
         mForwarded = true;
-        Intent intent = new Intent(this, TermuxActivity.class);
+        Intent intent = new Intent(this, HomeActivity.class);
         startActivity(intent);
         finish();
     }

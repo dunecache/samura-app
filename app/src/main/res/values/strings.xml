@@ -258,4 +258,16 @@
     <string name="setup_retry">Try again</string>
     <string name="setup_exit">Exit</string>
 
+    <!-- Samura home screen -->
+    <string name="home_empty_heading">What should we work on?</string>
+    <string name="home_empty_sub">Describe a task below.</string>
+    <string name="home_composer_hint">Add a note for the agent</string>
+    <string name="home_mode_build">Build</string>
+    <string name="home_mode_plan">Plan</string>
+    <string name="home_model_default">Default model</string>
+    <string name="home_effort_max">max</string>
+    <string name="home_sessions_title">Sessions</string>
+    <string name="home_context_title">Context</string>
+    <string name="home_new_session">New session</string>
+
 </resources>

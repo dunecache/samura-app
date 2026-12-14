@@ -84,6 +84,15 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".app.HomeActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|density|screenLayout|keyboard|keyboardHidden|navigation"
+            android:exported="true"
+            android:label="@string/application_name"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.TermuxActivity.DayNight.NoActionBar"
+            tools:targetApi="n" />
+
         <activity-alias
             android:name=".HomeActivity"
             android:exported="true"
