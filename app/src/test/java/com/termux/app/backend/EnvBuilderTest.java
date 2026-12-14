@@ -41,28 +41,6 @@ public class EnvBuilderTest {
     }
 
     @Test
-    public void openCodeEnvAddsMuslPreloadAndSamuraProxy() {
-        Map<String, String> env = builder().openCodeEnv(builder().baseEnv());
-        assertEquals(PREFIX + "/libexec/opencode/lib/libresolvefix.so", env.get("LD_PRELOAD"));
-        assertTrue(env.get("LD_LIBRARY_PATH").startsWith(PREFIX + "/libexec/opencode/lib:"));
-        assertEquals("http://127.0.0.1:18080", env.get("HTTP_PROXY"));
-        assertEquals("http://127.0.0.1:18080", env.get("https_proxy"));
-        assertEquals("localhost,127.0.0.1,::1", env.get("NO_PROXY"));
-        assertEquals("--dns-result-order=ipv4first", env.get("NODE_OPTIONS"));
-    }
-
-    @Test
-    public void proxyEnvHasPortNoProxyNoPreload() {
-        Map<String, String> env = builder().proxyEnv(builder().baseEnv());
-        assertEquals("18080", env.get("PROXY_PORT"));
-        assertEquals("1", env.get("PROXY_DEBUG"));
-        assertNull(env.get("HTTP_PROXY"));
-        assertNull(env.get("HTTPS_PROXY"));
-        assertNull(env.get("LD_PRELOAD"));
-        assertNull(env.get("NODE_OPTIONS"));
-    }
-
-    @Test
     public void acpChildEnvIsPlainBionic() {
         // The provisioned bionic acp child gets exactly this env: no
         // preload, no proxy vars, no musl library path (shim via RUNPATH).
@@ -78,8 +56,12 @@ public class EnvBuilderTest {
     }
 
     @Test
-    public void bionicEnvStripsMuslVars() {
-        Map<String, String> dirty = builder().openCodeEnv(builder().baseEnv());
+    public void bionicEnvStripsUnsafeVars() {
+        Map<String, String> dirty = new java.util.LinkedHashMap<>(builder().baseEnv());
+        dirty.put("LD_PRELOAD", "/evil/preload.so");
+        dirty.put("HTTP_PROXY", "http://127.0.0.1:9");
+        dirty.put("NODE_OPTIONS", "--dns-result-order=ipv4first");
+        dirty.put("LD_LIBRARY_PATH", "/evil/lib:" + PREFIX + "/lib");
         Map<String, String> env = builder().bionicEnv(dirty);
         assertNull(env.get("LD_PRELOAD"));
         assertNull(env.get("HTTP_PROXY"));

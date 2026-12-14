@@ -4,12 +4,11 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Builds per-child environments. Musl/OpenCode-only variables are scoped
- * to the OpenCode child env and never leak into bionic children.
+ * Builds per-child environments. Every child is bionic now (the acp
+ * binary, the bootstrap second stage); {@link #bionicEnv} defensively
+ * strips preload/proxy/DNS-flag variables that must never reach them.
  */
 public final class EnvBuilder {
-
-    public static final int SAMURA_PROXY_PORT = 18080;
 
     private final String prefix;
     private final String home;
@@ -56,35 +55,13 @@ public final class EnvBuilder {
         return env;
     }
 
-    public Map<String, String> openCodeEnv(Map<String, String> base) {
-        Map<String, String> env = new LinkedHashMap<>(base);
-        String proxy = "http://127.0.0.1:" + SAMURA_PROXY_PORT;
-        env.put("LD_PRELOAD", prefix + "/libexec/opencode/lib/libresolvefix.so");
-        env.put("LD_LIBRARY_PATH", prefix + "/libexec/opencode/lib:" + prefix + "/lib");
-        env.put("HTTP_PROXY", proxy);
-        env.put("http_proxy", proxy);
-        env.put("HTTPS_PROXY", proxy);
-        env.put("https_proxy", proxy);
-        env.put("NO_PROXY", "localhost,127.0.0.1,::1");
-        env.put("no_proxy", "localhost,127.0.0.1,::1");
-        env.put("NODE_OPTIONS", "--dns-result-order=ipv4first");
-        return env;
-    }
-
-    public Map<String, String> proxyEnv(Map<String, String> base) {
-        Map<String, String> env = stripMuslAndProxyVars(base);
-        env.put("PROXY_PORT", String.valueOf(SAMURA_PROXY_PORT));
-        env.put("PROXY_DEBUG", "1");
-        return env;
-    }
-
     public Map<String, String> bionicEnv(Map<String, String> base) {
-        Map<String, String> env = stripMuslAndProxyVars(base);
+        Map<String, String> env = stripUnsafeVars(base);
         env.put("LD_LIBRARY_PATH", prefix + "/lib");
         return env;
     }
 
-    private Map<String, String> stripMuslAndProxyVars(Map<String, String> base) {
+    private Map<String, String> stripUnsafeVars(Map<String, String> base) {
         Map<String, String> env = new LinkedHashMap<>(base);
         env.remove("LD_PRELOAD");
         env.remove("HTTP_PROXY");
