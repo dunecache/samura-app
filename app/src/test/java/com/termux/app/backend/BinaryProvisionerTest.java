@@ -132,6 +132,25 @@ public class BinaryProvisionerTest {
         }
     }
 
+    static final class RecordingProgressSink implements BinaryProvisioner.ProgressSink {
+        final List<Long> downloaded = new ArrayList<>();
+        final List<Long> totals = new ArrayList<>();
+
+        @Override public void onProgress(long downloadedBytes, long totalBytes) {
+            downloaded.add(downloadedBytes);
+            totals.add(totalBytes);
+        }
+
+        long lastDownloaded() {
+            return downloaded.isEmpty() ? -1L
+                    : downloaded.get(downloaded.size() - 1);
+        }
+
+        long lastTotal() {
+            return totals.isEmpty() ? -1L : totals.get(totals.size() - 1);
+        }
+    }
+
     static final class FakeConnection
             implements BinaryProvisioner.ResumableHttpDownloader.Connection {
         private final int status;
@@ -437,6 +456,62 @@ public class BinaryProvisionerTest {
         assertEquals(BinaryProvisioner.Outcome.FAILED, r.outcome);
         assertNull(r.binary);
         assertFalse(new File(root, "versions/2.3.2/bin/opencode").exists());
+    }
+
+    @Test
+    public void checksumMismatchResultKindIsChecksum() throws Exception {
+        // Corrupt download and no previous version to fall back to.
+        downloader.payload = buildZip(
+                new String[][]{
+                        {"bin/opencode", "EVIL"},
+                        {"lib/opencode/libopencode-crhandler.so", "EVIL-SHIM"}
+                });
+        BinaryProvisioner.Result r = provisioner(28, Long.MAX_VALUE, goodSha)
+                .ensureInstalled();
+        assertEquals(BinaryProvisioner.Outcome.FAILED, r.outcome);
+        assertNull(r.binary);
+        assertEquals(BinaryProvisioner.Result.FailureKind.CHECKSUM, r.failureKind);
+    }
+
+    @Test
+    public void downloadFailureResultKindIsDownload() throws Exception {
+        downloader.failure = new IOException("network unreachable");
+        BinaryProvisioner.Result r = provisioner(28, Long.MAX_VALUE, goodSha)
+                .ensureInstalled();
+        assertEquals(BinaryProvisioner.Outcome.FAILED, r.outcome);
+        assertNull(r.binary);
+        assertEquals(BinaryProvisioner.Result.FailureKind.DOWNLOAD, r.failureKind);
+    }
+
+    @Test
+    public void sdkGateResultKindIsTerminal() throws Exception {
+        downloader.neverCalled = true;
+        BinaryProvisioner.Result r = provisioner(27, Long.MAX_VALUE, goodSha)
+                .ensureInstalled();
+        assertEquals(BinaryProvisioner.Outcome.FAILED, r.outcome);
+        assertNull(r.binary);
+        assertEquals(BinaryProvisioner.Result.FailureKind.TERMINAL, r.failureKind);
+    }
+
+    @Test
+    public void progressSinkReceivesCumulativeBytes() throws Exception {
+        FlakyDownloader flaky = new FlakyDownloader(goodZip);
+        BinaryProvisioner p = provisioner(flaky, 28, Long.MAX_VALUE, goodSha);
+        RecordingProgressSink progressSink = new RecordingProgressSink();
+        p.setProgressSink(progressSink);
+
+        // First attempt reports half the payload, then drops.
+        BinaryProvisioner.Result first = p.ensureInstalled();
+        assertEquals(BinaryProvisioner.Outcome.FAILED, first.outcome);
+        assertEquals(goodZip.length / 2, progressSink.lastDownloaded());
+        assertEquals(goodZip.length, progressSink.lastTotal());
+
+        // Second attempt resumes/reports the cumulative total.
+        BinaryProvisioner.Result second = p.ensureInstalled();
+        assertEquals(BinaryProvisioner.Outcome.READY, second.outcome);
+        assertEquals(goodZip.length, progressSink.lastDownloaded());
+        assertEquals(goodZip.length, progressSink.lastTotal());
+        assertTrue(progressSink.downloaded.get(0) <= progressSink.lastDownloaded());
     }
 
     @Test

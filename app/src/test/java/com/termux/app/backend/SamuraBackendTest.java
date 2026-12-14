@@ -44,6 +44,8 @@ public class SamuraBackendTest {
         final File prevBinary = new File(runtimeRoot, "versions/2.3.1/bin/opencode");
         volatile boolean ready = true;
         volatile boolean previous = false;
+        volatile BinaryProvisioner.Result.FailureKind failureKind =
+                BinaryProvisioner.Result.FailureKind.DOWNLOAD;
         final AtomicInteger ensureCalls = new AtomicInteger();
         volatile File prunedDir;
         RecordingBinaryPort(List<String> events) { this.events = events; }
@@ -52,14 +54,16 @@ public class SamuraBackendTest {
             events.add("provision");
             if (!ready) {
                 return new BinaryProvisioner.Result(
-                    BinaryProvisioner.Outcome.FAILED, null, null, "no binary");
+                    BinaryProvisioner.Outcome.FAILED, null, null, "no binary", failureKind);
             }
             if (previous) {
                 return new BinaryProvisioner.Result(
-                    BinaryProvisioner.Outcome.READY_PREVIOUS_VERSION, prevBinary, "2.3.1", "prev");
+                    BinaryProvisioner.Outcome.READY_PREVIOUS_VERSION, prevBinary, "2.3.1", "prev",
+                    BinaryProvisioner.Result.FailureKind.NONE);
             }
             return new BinaryProvisioner.Result(
-                BinaryProvisioner.Outcome.READY, binary, "2.3.2", "ok");
+                BinaryProvisioner.Outcome.READY, binary, "2.3.2", "ok",
+                BinaryProvisioner.Result.FailureKind.NONE);
         }
         @Override public void pruneOtherVersions(File keepVersionDir) {
             prunedDir = keepVersionDir;
@@ -191,16 +195,24 @@ public class SamuraBackendTest {
     }
 
     volatile RecordingBinaryPort lastProvisioner;
+    volatile ProvisioningState lastState;
 
     private SamuraBackend backend(List<String> events, FakeFactory factory,
                                   SessionRegistry registry, RecordingListener listener) {
+        return backend(events, factory, registry, listener, 50);
+    }
+
+    private SamuraBackend backend(List<String> events, FakeFactory factory,
+                                  SessionRegistry registry, RecordingListener listener,
+                                  long provisionRetryMs) {
         lastProvisioner = new RecordingBinaryPort(events);
+        lastState = new ProvisioningState();
         return new SamuraBackend(
             lastProvisioner, factory, registry,
             () -> events.add("sweep"),
             () -> events.add("respawn-sweep"),
             () -> events.add("second-stage"),
-            new File("/tmp/sam-bt-home"), listener, 50, 50);
+            new File("/tmp/sam-bt-home"), listener, 50, provisionRetryMs, lastState);
     }
 
     private static void await(String what, BooleanSupplier cond) throws Exception {
@@ -213,6 +225,11 @@ public class SamuraBackendTest {
     }
 
     interface BooleanSupplier { boolean getAsBoolean(); }
+
+    private static long initFailureCount(RecordingListener listener) {
+        return listener.statuses.stream()
+                .filter(s -> s.contains("acp initialize failed")).count();
+    }
 
     @Test
     public void startOrderAndNewSessionWhenNoActive() throws Exception {
@@ -338,6 +355,170 @@ public class SamuraBackendTest {
     }
 
     @Test
+    public void downloadFailurePausesThenSuccessBecomesReady() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        lastProvisioner.ready = false;
+        lastProvisioner.failureKind = BinaryProvisioner.Result.FailureKind.DOWNLOAD;
+        try {
+            backend.start();
+            await("paused download state", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.OPENCODE_DOWNLOAD
+                        && s.paused
+                        && "Waiting for connection…".equals(s.detail);
+            });
+            assertTrue(factory.handles.isEmpty());
+            lastProvisioner.ready = true;
+            await("READY after successful spawn/initialize",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void checksumFailuresHaltAfterThreeUntilRetryProvisioning() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        lastProvisioner.ready = false;
+        lastProvisioner.failureKind = BinaryProvisioner.Result.FailureKind.CHECKSUM;
+        try {
+            backend.start();
+            await("FAILED after three checksum failures", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.FAILED
+                        && s.retryable
+                        && "Download keeps failing verification".equals(s.detail);
+            });
+            assertEquals(3, lastProvisioner.ensureCalls.get());
+            Thread.sleep(400);
+            assertEquals("halted backend must not provision again",
+                    3, lastProvisioner.ensureCalls.get());
+            assertTrue(factory.handles.isEmpty());
+            lastProvisioner.ready = true;
+            backend.retryProvisioning();
+            await("READY after retryProvisioning",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            assertTrue(lastProvisioner.ensureCalls.get() >= 4);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void initializeFailuresHaltAfterFiveUntilRetryProvisioning() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.initError = true;
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("FAILED after five initialize failures", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.FAILED
+                        && s.retryable
+                        && "OpenCode keeps failing to start".equals(s.detail);
+            });
+            Thread.sleep(400);
+            assertEquals(5, factory.handles.size());
+            assertEquals(5, lastProvisioner.ensureCalls.get());
+            factory.initError = false;
+            backend.retryProvisioning();
+            await("READY after retryProvisioning",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            assertTrue(factory.handles.size() >= 6);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void successResetsChecksumCounter() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        // 300 ms provision retry widens the observation windows below
+        // (watcher natural retries accumulate the counter; retryProvisioning
+        // is not used to drive attempts, it would reset the counter itself).
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener, 300);
+        lastProvisioner.ready = false;
+        lastProvisioner.failureKind = BinaryProvisioner.Result.FailureKind.CHECKSUM;
+        try {
+            backend.start();
+            await("two checksum failures paused", () ->
+                    lastProvisioner.ensureCalls.get() >= 2
+                            && lastState.snapshot().paused
+                            && "Download verification failed — retrying"
+                                    .equals(lastState.snapshot().detail));
+            lastProvisioner.ready = true;
+            await("READY after success",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            await("active session", () -> backend.getActiveSessionId() != null);
+            int ensureBeforeKill = lastProvisioner.ensureCalls.get();
+            lastProvisioner.ready = false;
+            factory.handles.get(factory.handles.size() - 1).alive.set(false);
+            await("first checksum failure after success is paused, not FAILED", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return lastProvisioner.ensureCalls.get() > ensureBeforeKill
+                        && s.phase == ProvisioningState.Phase.OPENCODE_DOWNLOAD
+                        && s.paused
+                        && "Download verification failed — retrying".equals(s.detail);
+            });
+            assertEquals(ProvisioningState.Phase.OPENCODE_DOWNLOAD,
+                    lastState.snapshot().phase);
+            lastProvisioner.ready = true;
+            await("READY again",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void initializeSuccessResetsInitFailureCounter() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.initError = true;
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("two initialize failures",
+                    () -> initFailureCount(listener) >= 2);
+            factory.initError = false;
+            await("READY after initialize success",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            await("active session", () -> backend.getActiveSessionId() != null);
+            long errorsBeforeKill = initFailureCount(listener);
+            factory.initError = true;
+            factory.handles.get(factory.handles.size() - 1).alive.set(false);
+            await("three initialize failures after success",
+                    () -> initFailureCount(listener) >= errorsBeforeKill + 3);
+            // Without the reset on initialize success the counter would be
+            // >= 5 here and the state FAILED/halted.
+            assertEquals(ProvisioningState.Phase.PREPARING,
+                    lastState.snapshot().phase);
+            factory.initError = false;
+            backend.retryProvisioning();
+            await("READY again",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
     public void previousVersionBinaryIsSpawnedWhenPinUnavailable() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
@@ -364,7 +545,7 @@ public class SamuraBackendTest {
             new RecordingBinaryPort(events), factory, new SessionRegistry(new MemStore()),
             () -> { attempts.incrementAndGet(); throw new RuntimeException("sweep boom"); },
             () -> { },
-            () -> { }, new File("/tmp/sam-bt-home"), listener, 50);
+            () -> { }, new File("/tmp/sam-bt-home"), listener, 50, new ProvisioningState());
         for (int i = 0; i < 2; i++) {
             try {
                 backend.start();

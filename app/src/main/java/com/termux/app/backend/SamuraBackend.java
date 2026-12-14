@@ -24,6 +24,12 @@ public final class SamuraBackend {
      *  tight-loop a metered connection (design §3). */
     public static final long DEFAULT_PROVISION_RETRY_MS = 60_000L;
 
+    /** Consecutive checksum failures before provisioning halts (spec §4). */
+    private static final int MAX_CONSECUTIVE_CHECKSUM_FAILURES = 3;
+
+    /** Consecutive spawn/initialize failures before provisioning halts (§4). */
+    private static final int MAX_CONSECUTIVE_INIT_FAILURES = 5;
+
     /** Seam over {@link BinaryProvisioner} (fake in tests). */
     public interface BinaryPort {
         BinaryProvisioner.Result ensureInstalled();
@@ -42,6 +48,7 @@ public final class SamuraBackend {
     }
 
     private final BinaryPort provisioner;
+    private final ProvisioningState provisioningState;
     private final AcpHandleFactory acpFactory;
     private final SessionRegistry registry;
     private static final BackendListener NOOP_LISTENER = new BackendListener() {
@@ -63,26 +70,33 @@ public final class SamuraBackend {
     private volatile boolean running;
     private volatile AcpHandle handle;
     private volatile long nextRetryAtMs;
+    private volatile boolean provisioningHalted;
+    // Both guarded by {@code lock}.
+    private int consecutiveChecksumFailures;
+    private int consecutiveInitFailures;
     private long restartDelayMs;
     private Thread watcher;
 
     public SamuraBackend(BinaryPort provisioner, AcpHandleFactory acpFactory,
                          SessionRegistry registry,
                          Runnable startupSweep, Runnable respawnSweep, Runnable secondStageRunner,
-                         File homeDir, BackendListener listener, long pollIntervalMs) {
+                         File homeDir, BackendListener listener, long pollIntervalMs,
+                         ProvisioningState provisioningState) {
         this(provisioner, acpFactory, registry, startupSweep, respawnSweep, secondStageRunner,
-            homeDir, listener, pollIntervalMs, DEFAULT_PROVISION_RETRY_MS);
+            homeDir, listener, pollIntervalMs, DEFAULT_PROVISION_RETRY_MS, provisioningState);
     }
 
     public SamuraBackend(BinaryPort provisioner, AcpHandleFactory acpFactory,
                          SessionRegistry registry,
                          Runnable startupSweep, Runnable respawnSweep, Runnable secondStageRunner,
                          File homeDir, BackendListener listener, long pollIntervalMs,
-                         long provisionRetryMs) {
+                         long provisionRetryMs, ProvisioningState provisioningState) {
         if (provisioner == null) {
             throw new IllegalArgumentException("provisioner == null");
         }
         this.provisioner = provisioner;
+        this.provisioningState = provisioningState == null
+                ? new ProvisioningState() : provisioningState;
         this.acpFactory = acpFactory;
         this.registry = registry;
         this.startupSweep = startupSweep;
@@ -103,7 +117,8 @@ public final class SamuraBackend {
     public static SamuraBackend create(final EnvBuilder envBuilder, final File prefix,
                                        final File homeDir, final BinaryPort provisioner,
                                        BackendListener listener,
-                                       SessionRegistry registry) {
+                                       SessionRegistry registry,
+                                       ProvisioningState provisioningState) {
         Runnable sweep = new Runnable() {
             @Override public void run() {
                 StartupSweep.sweepProvisioned(new File("/proc"),
@@ -129,7 +144,8 @@ public final class SamuraBackend {
             }
         };
         return new SamuraBackend(provisioner, factory, registry, sweep, respawnSweep,
-            secondStage, homeDir, listener, 1000, DEFAULT_PROVISION_RETRY_MS);
+            secondStage, homeDir, listener, 1000, DEFAULT_PROVISION_RETRY_MS,
+            provisioningState);
     }
 
     public void start() {
@@ -159,6 +175,24 @@ public final class SamuraBackend {
         handle = null;
         if (h != null) h.destroy();
         listener.onStatus("backend stopped");
+    }
+
+    /**
+     * Manual provisioning retry (setup-sequence "Try again"): clears the
+     * failure counters and any halt, clears backoff, and respawns when
+     * running. Safe to call while stopped (counters/halt still clear).
+     */
+    public void retryProvisioning() {
+        synchronized (lock) {
+            consecutiveChecksumFailures = 0;
+            consecutiveInitFailures = 0;
+            provisioningHalted = false;
+            nextRetryAtMs = 0;
+            restartDelayMs = pollIntervalMs;
+        }
+        if (running) {
+            spawnAndInitialize();
+        }
     }
 
     public List<SessionRegistry.SessionInfo> getSessions() {
@@ -226,6 +260,15 @@ public final class SamuraBackend {
     }
 
     private void spawnAndInitialize() {
+        // A fresh attempt is a download attempt unless the previous one
+        // already verified a binary (PREPARING: spawn/initialize retries
+        // stay in PREPARING, spec §4) or the backend was READY and the
+        // acp process died (respawn re-verifies via the stamp check).
+        ProvisioningState.Phase phase = provisioningState.snapshot().phase;
+        if (phase != ProvisioningState.Phase.PREPARING
+                && phase != ProvisioningState.Phase.READY) {
+            provisioningState.beginDownload();
+        }
         final BinaryProvisioner.Result provisioned;
         try {
             provisioned = provisioner.ensureInstalled();
@@ -237,15 +280,21 @@ public final class SamuraBackend {
         if (provisioned == null || !provisioned.isReady()) {
             listener.onStatus("opencode binary unavailable"
                 + (provisioned != null ? ": " + provisioned.message : ""));
-            scheduleProvisionRetry();
+            handleProvisionFailure(provisioned);
             return;
         }
+        // Any READY* outcome resets the consecutive checksum counter.
+        synchronized (lock) {
+            consecutiveChecksumFailures = 0;
+        }
+        // Verified but not yet spawned/initialized.
+        provisioningState.preparing("Preparing OpenCode…");
         final AcpHandle h;
         try {
             h = acpFactory.spawn(listener, provisioned.binary);
         } catch (Exception e) {
             listener.onStatus("acp spawn failed: " + e.getMessage());
-            scheduleRetry();
+            handleInitFailure();
             return;
         }
         synchronized (lock) {
@@ -260,10 +309,13 @@ public final class SamuraBackend {
                 synchronized (lock) {
                     restartDelayMs = pollIntervalMs;
                     nextRetryAtMs = 0;
+                    consecutiveChecksumFailures = 0;
+                    consecutiveInitFailures = 0;
                 }
                 loadOrNew(h);
                 pruneOldVersions(provisioned.binary);
                 listener.onStatus("acp ready");
+                provisioningState.ready();
             }
         }, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject error) {
@@ -273,9 +325,83 @@ public final class SamuraBackend {
                     if (handle == h) handle = null;
                 }
                 h.destroy();
-                scheduleRetry();
+                handleInitFailure();
             }
         });
+    }
+
+    /**
+     * Publishes a FAILED provisioner outcome into the provisioning state
+     * (spec §4) and schedules the next attempt, halting auto-retries when
+     * a bound is reached. The halt flag is set before FAILED is published
+     * so observers reacting to FAILED (e.g. retryProvisioning) and the
+     * watcher both see a consistent state.
+     */
+    private void handleProvisionFailure(BinaryProvisioner.Result provisioned) {
+        BinaryProvisioner.Result.FailureKind kind = provisioned != null
+                && provisioned.failureKind != null
+                ? provisioned.failureKind
+                : BinaryProvisioner.Result.FailureKind.NONE;
+        switch (kind) {
+            case CHECKSUM: {
+                boolean halted;
+                synchronized (lock) {
+                    consecutiveChecksumFailures++;
+                    halted = consecutiveChecksumFailures
+                            >= MAX_CONSECUTIVE_CHECKSUM_FAILURES;
+                    if (halted) provisioningHalted = true;
+                }
+                if (halted) {
+                    provisioningState.failed(
+                            "Download keeps failing verification", true);
+                } else {
+                    provisioningState.setPaused(true,
+                            "Download verification failed — retrying");
+                    scheduleProvisionRetry();
+                }
+                break;
+            }
+            case TERMINAL: {
+                synchronized (lock) {
+                    provisioningHalted = true;
+                }
+                provisioningState.failed(provisioned.message, true);
+                break;
+            }
+            case EXTRACT: {
+                provisioningState.setPaused(true, provisioned.message != null
+                        ? provisioned.message : "Waiting for connection…");
+                scheduleProvisionRetry();
+                break;
+            }
+            case DOWNLOAD:
+            case NONE:
+            default: {
+                // NONE here means an unspecified FAILED outcome (or a null
+                // result): treat it as a transient download pause.
+                provisioningState.setPaused(true, "Waiting for connection…");
+                scheduleProvisionRetry();
+                break;
+            }
+        }
+    }
+
+    /**
+     * Counts a spawn/initialize failure; at the bound, halts auto-retries
+     * and publishes FAILED. Below the bound the existing backoff applies.
+     */
+    private void handleInitFailure() {
+        boolean halted;
+        synchronized (lock) {
+            consecutiveInitFailures++;
+            halted = consecutiveInitFailures >= MAX_CONSECUTIVE_INIT_FAILURES;
+            if (halted) provisioningHalted = true;
+        }
+        if (halted) {
+            provisioningState.failed("OpenCode keeps failing to start", true);
+        } else {
+            scheduleRetry();
+        }
     }
 
     private void scheduleRetry() {
@@ -347,6 +473,7 @@ public final class SamuraBackend {
                     }
                     AcpHandle h = handle;
                     if (running && (h == null || !h.isAlive())) {
+                        if (provisioningHalted) continue;
                         if (System.currentTimeMillis() < nextRetryAtMs) continue;
                         synchronized (lock) {
                             if (handle == h) handle = null;

@@ -77,6 +77,16 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         void onProgress(long downloadedBytes, long totalBytes);
     }
 
+    /**
+     * Structured cumulative-byte progress sink, additionally fed from the
+     * internal download progress listener (production wires this to
+     * {@code ProvisioningState.downloadProgress}). {@code total} is -1
+     * when unknown.
+     */
+    public interface ProgressSink {
+        void onProgress(long downloaded, long total);
+    }
+
     /** Fetches {@code url} into {@code dest}, reporting coarse progress. */
     public interface Downloader {
         void download(String url, File dest, ProgressListener progress) throws IOException;
@@ -92,18 +102,44 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
     }
 
     public static final class Result {
+        /** Why an attempted install of the pin failed. */
+        public enum FailureKind {
+            /** No failure of the attempted install (READY), or unspecified. */
+            NONE,
+            /** The download itself failed (network/HTTP); partials resume. */
+            DOWNLOAD,
+            /** Downloaded bytes failed SHA-256 verification. */
+            CHECKSUM,
+            /** Extraction/install of verified bytes failed. */
+            EXTRACT,
+            /**
+             * Terminal local conditions: SDK too old, insufficient free
+             * space, or an invalid pin. Retrying re-runs the check, it
+             * does not resume a download.
+             */
+            TERMINAL
+        }
+
         public final Outcome outcome;
         /** Resolved binary, or null when {@link Outcome#FAILED}. */
         public final File binary;
         /** Version of {@link #binary}, or null when failed. */
         public final String version;
         public final String message;
+        /**
+         * Why the attempted install failed: {@link FailureKind#NONE} for
+         * READY; for READY_PREVIOUS_VERSION it is the failed update's
+         * kind (the returned previous binary is still usable).
+         */
+        public final FailureKind failureKind;
 
-        Result(Outcome outcome, File binary, String version, String message) {
+        Result(Outcome outcome, File binary, String version, String message,
+               FailureKind failureKind) {
             this.outcome = outcome;
             this.binary = binary;
             this.version = version;
             this.message = message;
+            this.failureKind = failureKind == null ? FailureKind.NONE : failureKind;
         }
 
         public boolean isReady() {
@@ -478,6 +514,7 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
     private final String expectedSha256Hex;
     private final Downloader downloader;
     private final StatusSink statusSink;
+    private volatile ProgressSink progressSink;
     private final int sdkInt;
     private final LongSupplier freeBytesSupplier;
 
@@ -534,6 +571,11 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
                     }
                 },
                 sdkInt, freeBytesSupplier);
+    }
+
+    /** Sets the structured progress sink; null disables it. */
+    public void setProgressSink(ProgressSink sink) {
+        progressSink = sink;
     }
 
     @Override
@@ -602,13 +644,15 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
             String msg = "opencode requires Android API " + MIN_SDK
                     + " or newer (found " + sdkInt + ")";
             status(msg);
-            return new Result(Outcome.FAILED, null, null, msg);
+            return new Result(Outcome.FAILED, null, null, msg,
+                    Result.FailureKind.TERMINAL);
         }
 
         File warm = installedBinaryIfCurrent();
         if (warm != null) {
             return new Result(Outcome.READY, warm, version,
-                    "opencode " + version + " already installed");
+                    "opencode " + version + " already installed",
+                    Result.FailureKind.NONE);
         }
 
         if (freeBytesSupplier != null) {
@@ -621,13 +665,15 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
                 status("not enough free space for opencode download: need "
                         + (MIN_FREE_BYTES / (1024 * 1024)) + " MB, have "
                         + (free / (1024 * 1024)) + " MB");
-                return fallbackOrFail("insufficient free space");
+                return fallbackOrFail("insufficient free space",
+                        Result.FailureKind.TERMINAL);
             }
         }
 
         if (!isHex64(expectedSha256Hex)) {
             status("opencode download checksum is not configured");
-            return fallbackOrFail("checksum not configured");
+            return fallbackOrFail("checksum not configured",
+                    Result.FailureKind.TERMINAL);
         }
 
         if (!versionsDir().isDirectory()) {
@@ -636,7 +682,8 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         File stagingDir = deterministicStagingDir();
         if (!stagingDir.mkdirs() && !stagingDir.isDirectory()) {
             status("opencode install failed: cannot create staging dir");
-            return fallbackOrFail("cannot create staging dir");
+            return fallbackOrFail("cannot create staging dir",
+                    Result.FailureKind.EXTRACT);
         }
         File payloadDir = new File(stagingDir, "payload");
         File zipPartFile = new File(stagingDir, "opencode.zip.part");
@@ -648,7 +695,8 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
             // Keep the staging dir and its partial (+ sidecar) so the
             // next attempt resumes instead of restarting from zero.
             status("opencode download failed: " + e.getMessage());
-            return fallbackOrFail("download failed: " + e.getMessage());
+            return fallbackOrFail("download failed: " + e.getMessage(),
+                    Result.FailureKind.DOWNLOAD);
         }
 
         String actualSha;
@@ -657,12 +705,14 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         } catch (IOException e) {
             status("opencode download failed: " + e.getMessage());
             deleteRecursive(stagingDir);
-            return fallbackOrFail("download unreadable: " + e.getMessage());
+            return fallbackOrFail("download unreadable: " + e.getMessage(),
+                    Result.FailureKind.DOWNLOAD);
         }
         if (!actualSha.equals(expectedSha256Hex)) {
             status("opencode download checksum mismatch");
             deleteRecursive(stagingDir);
-            return fallbackOrFail("checksum mismatch");
+            return fallbackOrFail("checksum mismatch",
+                    Result.FailureKind.CHECKSUM);
         }
         status("opencode " + version + " download verified");
 
@@ -671,7 +721,8 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         } catch (IOException e) {
             status("opencode extract failed: " + e.getMessage());
             deleteRecursive(stagingDir);
-            return fallbackOrFail("extract failed: " + e.getMessage());
+            return fallbackOrFail("extract failed: " + e.getMessage(),
+                    Result.FailureKind.EXTRACT);
         }
 
         File binary = new File(payloadDir, BINARY_REL_PATH);
@@ -680,7 +731,8 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
             status("opencode extract failed: missing " + BINARY_REL_PATH
                     + " or " + SHIM_REL_PATH);
             deleteRecursive(stagingDir);
-            return fallbackOrFail("extracted layout incomplete");
+            return fallbackOrFail("extracted layout incomplete",
+                    Result.FailureKind.EXTRACT);
         }
         // Zip entry modes do not survive ZipInputStream; set explicitly.
         binary.setExecutable(true);
@@ -688,7 +740,8 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         if (!binary.canExecute()) {
             status("opencode extract failed: binary is not executable");
             deleteRecursive(stagingDir);
-            return fallbackOrFail("binary not executable");
+            return fallbackOrFail("binary not executable",
+                    Result.FailureKind.EXTRACT);
         }
 
         try {
@@ -703,14 +756,16 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
         } catch (IOException e) {
             status("opencode install failed: " + e.getMessage());
             deleteRecursive(stagingDir);
-            return fallbackOrFail("install failed: " + e.getMessage());
+            return fallbackOrFail("install failed: " + e.getMessage(),
+                    Result.FailureKind.EXTRACT);
         }
 
         deleteRecursive(stagingDir);
         File installed = new File(versionDir(version), BINARY_REL_PATH);
         status("opencode " + version + " installed");
         return new Result(Outcome.READY, installed, version,
-                "opencode " + version + " installed");
+                "opencode " + version + " installed",
+                Result.FailureKind.NONE);
     }
 
     private ProgressListener progressListener() {
@@ -719,6 +774,15 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
             private boolean unknownEmitted;
 
             @Override public void onProgress(long downloaded, long total) {
+                ProgressSink sink = progressSink;
+                if (sink != null) {
+                    try {
+                        sink.onProgress(downloaded, total);
+                    } catch (RuntimeException ignored) {
+                        // Callback isolation: a throwing sink must never
+                        // break provisioning (mirrors status()).
+                    }
+                }
                 if (total <= 0) {
                     if (!unknownEmitted) {
                         unknownEmitted = true;
@@ -737,16 +801,16 @@ public final class BinaryProvisioner implements SamuraBackend.BinaryPort {
     }
 
     /** Previous usable install, if any; current.txt's version wins. */
-    private Result fallbackOrFail(String reason) {
+    private Result fallbackOrFail(String reason, Result.FailureKind failureKind) {
         File prev = findPreviousUsableBinary();
         if (prev != null) {
             String prevVersion = prev.getParentFile().getParentFile().getName();
             status("opencode update failed (" + reason
                     + "); using previous version " + prevVersion);
             return new Result(Outcome.READY_PREVIOUS_VERSION, prev, prevVersion,
-                    "update failed: " + reason);
+                    "update failed: " + reason, failureKind);
         }
-        return new Result(Outcome.FAILED, null, null, reason);
+        return new Result(Outcome.FAILED, null, null, reason, failureKind);
     }
 
     private File findPreviousUsableBinary() {

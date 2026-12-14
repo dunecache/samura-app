@@ -52,6 +52,7 @@ import com.termux.terminal.TerminalSessionClient;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.BinaryProvisioner;
 import com.termux.app.backend.EnvBuilder;
+import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
 
@@ -113,6 +114,14 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     /** Samura backend: owns the provisioned binary + single `opencode acp` process. */
     private SamuraBackend mSamuraBackend;
 
+    /**
+     * Backend-owned provisioning state for the setup sequence. Built once
+     * here (service lifetime) so it exists before the backend finishes
+     * starting on its thread; the same instance is handed to the backend
+     * and fed by the provisioner's progress sink.
+     */
+    private final ProvisioningState mProvisioningState = new ProvisioningState();
+
     /** UI-layer listener registered by whichever activity drives the backend. */
     private volatile BackendListener mBackendDriverListener;
 
@@ -137,6 +146,14 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     public SamuraBackend getSamuraBackend() {
         return mSamuraBackend;
+    }
+
+    public ProvisioningState getProvisioningState() {
+        return mProvisioningState;
+    }
+
+    public void retryProvisioning() {
+        if (mSamuraBackend != null) mSamuraBackend.retryProvisioning();
     }
 
     public void setSamuraBackendListener(BackendListener listener) {
@@ -214,8 +231,9 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
                     return new StatFs(getFilesDir().getPath()).getAvailableBytes();
                 }
             });
+        provisioner.setProgressSink((d, t) -> mProvisioningState.downloadProgress(d, t));
         mSamuraBackend = SamuraBackend.create(envBuilder, prefix, home, provisioner,
-            mBackendListener, registry);
+            mBackendListener, registry, mProvisioningState);
         mSamuraBackend.start();
     }
 
