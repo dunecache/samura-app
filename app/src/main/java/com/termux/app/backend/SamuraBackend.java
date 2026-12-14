@@ -262,11 +262,13 @@ public final class SamuraBackend {
     private void spawnAndInitialize() {
         // A fresh attempt is a download attempt unless the previous one
         // already verified a binary (PREPARING: spawn/initialize retries
-        // stay in PREPARING, spec §4) or the backend was READY and the
-        // acp process died (respawn re-verifies via the stamp check).
+        // stay in PREPARING, spec §4 — progress must not regress the phase
+        // within such an attempt). A READY backend whose acp died starts a
+        // genuinely fresh attempt: beginDownload() must supersede READY,
+        // because provision-failure publishing (setPaused) does not change
+        // the phase and would otherwise leave a stale READY+paused state.
         ProvisioningState.Phase phase = provisioningState.snapshot().phase;
-        if (phase != ProvisioningState.Phase.PREPARING
-                && phase != ProvisioningState.Phase.READY) {
+        if (phase != ProvisioningState.Phase.PREPARING) {
             provisioningState.beginDownload();
         }
         final BinaryProvisioner.Result provisioned;
