@@ -227,6 +227,13 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         return mSamuraBackend == null ? null : mSamuraBackend.getActiveSessionId();
     }
 
+    /** Pending permission snapshots for (re)presentation by the driver. */
+    public List<JSONObject> getSamuraPendingPermissionSnapshots() {
+        return mSamuraBackend == null
+            ? Collections.<JSONObject>emptyList()
+            : mSamuraBackend.pendingPermissionSnapshots();
+    }
+
     public void samuraNewSession(String cwd) {
         if (mSamuraBackend != null) mSamuraBackend.newSession(cwd);
     }

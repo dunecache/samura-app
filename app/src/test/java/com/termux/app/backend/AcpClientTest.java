@@ -206,12 +206,15 @@ public class AcpClientTest {
         transport.start();
         serverOut.write(("{"
             + "\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/request_permission\",\"params\":"
-            + "{\"sessionId\":\"ses_x\",\"options\":[{\"optionId\":\"once\",\"kind\":\"allow_once\"}]}}"
+            + "{\"sessionId\":\"ses_x\",\"toolCall\":{\"toolCallId\":\"call_1\",\"name\":\"shell\""
+            + ",\"title\":\"echo hi\"},\"options\":[{\"optionId\":\"once\",\"kind\":\"allow_once\"}]}}"
             + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
         serverOut.flush();
         assertTrue(listener.permissionLatch.await(10, TimeUnit.SECONDS));
         assertEquals(1, client.pendingPermissionSnapshots().size());
         assertEquals("0", client.pendingPermissionSnapshots().get(0).optString("requestId"));
+        assertEquals("echo hi", client.pendingPermissionSnapshots().get(0)
+            .getJSONObject("toolCall").getString("title"));
         transport.close();
         long deadline = System.currentTimeMillis() + 10000;
         while (System.currentTimeMillis() < deadline && client.pendingPermissionCount() != 0) {

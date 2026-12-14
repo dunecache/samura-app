@@ -8,6 +8,7 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.Writer;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -216,6 +217,17 @@ public final class SamuraBackend {
 
     public String getActiveSessionId() {
         return registry.getActiveId();
+    }
+
+    /**
+     * Snapshot of permission requests still awaiting an answer
+     * ([{requestId, sessionId, options, toolCall?}]) for a (re)appearing
+     * driver to re-present; empty when no ACP handle is live.
+     */
+    public List<JSONObject> pendingPermissionSnapshots() {
+        AcpHandle h = handle;
+        if (h == null || !h.isAlive()) return Collections.emptyList();
+        return h.client().pendingPermissionSnapshots();
     }
 
     public void newSession(String cwd) {

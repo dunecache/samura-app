@@ -151,7 +151,10 @@ public final class AcpClient {
         return pendingPermissions.size();
     }
 
-    /** Snapshot for a (re)appearing driver: [{requestId, sessionId, options}]. */
+    /** Snapshot for a (re)appearing driver:
+     *  [{requestId, sessionId, options, toolCall?}]. The toolCall (when
+     *  the request carried one) lets the driver re-render the same
+     *  permission card without the original reverse-request message. */
     public java.util.List<JSONObject> pendingPermissionSnapshots() {
         java.util.List<JSONObject> out = new java.util.ArrayList<>();
         for (Map.Entry<String, PendingPermission> e : pendingPermissions.entrySet()) {
@@ -161,6 +164,8 @@ public final class AcpClient {
                 snap.put("requestId", e.getKey());
                 snap.put("sessionId", params == null ? "" : params.optString("sessionId", ""));
                 snap.put("options", params == null ? new JSONArray() : params.optJSONArray("options"));
+                JSONObject toolCall = params == null ? null : params.optJSONObject("toolCall");
+                if (toolCall != null) snap.put("toolCall", toolCall);
             } catch (Exception ignored) {
             }
             out.add(snap);

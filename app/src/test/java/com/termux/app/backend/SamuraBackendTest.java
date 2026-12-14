@@ -373,6 +373,22 @@ public class SamuraBackendTest {
     }
 
     @Test
+    public void sendPromptWhenAcpNotRunningFiresOnPromptFinished() throws Exception {
+        // Handle is null (backend never started): the dead-handle branch
+        // must still finish the prompt lifecycle so the screen cannot
+        // wedge in the in-flight state.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory, new SessionRegistry(new MemStore()), listener);
+        backend.sendPrompt("ses_dead", "hi");
+        assertTrue(listener.promptFinishedSessions.contains("ses_dead"));
+        assertTrue(listener.promptFinishedReasons.contains("acp not running"));
+        assertTrue(listener.statuses.stream()
+            .anyMatch(s -> s.contains("acp not running")));
+    }
+
+    @Test
     public void watcherRestartsDeadAcpAndReloadsSession() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
