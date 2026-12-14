@@ -156,6 +156,59 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         if (mSamuraBackend != null) mSamuraBackend.retryProvisioning();
     }
 
+    /**
+     * Forwards installer bootstrap progress into the service-owned state.
+     * Guarded under the state monitor (see {@link #isBootstrapPublishablePhase()})
+     * so a stale installer event can never regress a phase the backend has
+     * already advanced (in particular READY, which only follows a
+     * successful initialize).
+     */
+    public void publishBootstrapProgress(int entriesExtracted) {
+        synchronized (mProvisioningState) {
+            if (isBootstrapPublishablePhase()) {
+                mProvisioningState.bootstrapProgress(entriesExtracted);
+            }
+        }
+    }
+
+    /** Forwards an installer bootstrap failure into the service-owned state. */
+    public void publishBootstrapFailed(String detail) {
+        synchronized (mProvisioningState) {
+            if (isBootstrapPublishablePhase()) {
+                mProvisioningState.failed(detail, true);
+            }
+        }
+    }
+
+    /**
+     * Forwards the installer completion edge into the service-owned state.
+     * Completion is deliberately not READY (READY only follows a successful
+     * backend initialize): from BOOTSTRAP it is mapped to PREPARING, the
+     * transition edge out of bootstrap, and is a no-op once the backend has
+     * advanced beyond BOOTSTRAP/FAILED. The backend supersedes PREPARING
+     * immediately when applicable — its download progress publishes OPENCODE_DOWNLOAD
+     * directly and a stamp-valid binary re-publishes PREPARING before spawn.
+     * Routing never depends on this.
+     */
+    public void publishBootstrapComplete() {
+        synchronized (mProvisioningState) {
+            if (isBootstrapPublishablePhase()) {
+                mProvisioningState.preparing(null);
+            }
+        }
+    }
+
+    /**
+     * Bootstrap publishes may move BOOTSTRAP or a prior FAILED back into a
+     * bootstrap state (bootstrap retry), but must never regress
+     * OPENCODE_DOWNLOAD, PREPARING, or READY. Callers hold the state monitor.
+     */
+    private boolean isBootstrapPublishablePhase() {
+        ProvisioningState.Phase phase = mProvisioningState.snapshot().phase;
+        return phase == ProvisioningState.Phase.BOOTSTRAP
+                || phase == ProvisioningState.Phase.FAILED;
+    }
+
     public void setSamuraBackendListener(BackendListener listener) {
         mBackendDriverListener = listener;
     }

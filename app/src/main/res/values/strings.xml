@@ -235,4 +235,27 @@
     <!-- Donate Preference -->
     <string name="donate_preference_title">Donate</string>
 
+
+
+    <!-- Samura setup sequence -->
+    <string name="setup_title_setting_up">Setting up</string>
+    <string name="setup_title_preparing">Preparing OpenCode</string>
+    <string name="setup_title_failed">Couldn\'t finish setup</string>
+    <string name="setup_step_bootstrap">Bootstrap</string>
+    <string name="setup_step_opencode">OpenCode</string>
+    <string name="setup_step_ready">Ready</string>
+    <string name="setup_mark_done">✓</string>
+    <string name="setup_mark_active">●</string>
+    <string name="setup_mark_upcoming">○</string>
+    <string name="setup_detail_bootstrap">Installing bootstrap packages…</string>
+    <string name="setup_detail_preparing">Preparing OpenCode…</string>
+    <string name="setup_detail_resumes">Resumes automatically if the connection drops</string>
+    <string name="setup_detail_waiting">Waiting for connection…</string>
+    <string name="setup_detail_download_verification_failed">Download verification failed — retrying</string>
+    <string name="setup_detail_bootstrap_failed">Bootstrap couldn\'t be installed. Try again.</string>
+    <string name="setup_detail_failed">Something went wrong during setup.</string>
+    <string name="setup_bytes_format">%1$d / %2$d MB</string>
+    <string name="setup_retry">Try again</string>
+    <string name="setup_exit">Exit</string>
+
 </resources>
