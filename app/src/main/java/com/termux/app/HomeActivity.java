@@ -109,7 +109,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private EditText mInput;
     private TextView mSendButton;
     private TextView mModeChip;
-    private View mScrollContent;
+    private ViewGroup mScrollContent;
     private TextView mSessionHeading;
     private TextView mSessionSub;
     private LinearLayout mFooter;
