@@ -142,6 +142,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onPermissionRequest(requestId, sessionId, options, raw);
         }
+
+        @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onPromptFinished(sessionId, stopReasonOrError);
+        }
     };
 
     public SamuraBackend getSamuraBackend() {

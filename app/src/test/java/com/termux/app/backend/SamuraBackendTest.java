@@ -103,10 +103,16 @@ public class SamuraBackendTest {
     static final class RecordingListener implements BackendListener {
         final List<String> statuses = new CopyOnWriteArrayList<>();
         final List<JSONObject> updates = new CopyOnWriteArrayList<>();
+        final List<String> promptFinishedSessions = new CopyOnWriteArrayList<>();
+        final List<String> promptFinishedReasons = new CopyOnWriteArrayList<>();
         @Override public void onStatus(String status) { statuses.add(status); }
         @Override public void onUpdate(JSONObject params) { updates.add(params); }
         @Override public void onPermissionRequest(String requestId, String sessionId,
                                                   JSONArray options, JSONObject raw) { }
+        @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
+            promptFinishedSessions.add(sessionId);
+            promptFinishedReasons.add(stopReasonOrError);
+        }
     }
 
     static final class FakeServer implements Runnable {
@@ -318,6 +324,48 @@ public class SamuraBackendTest {
             backend.sendPrompt(backend.getActiveSessionId(), "hi");
             await("error status", () -> listener.statuses.stream()
                 .anyMatch(s -> s.contains("quota test error")));
+            assertTrue(factory.handles.get(0).isAlive());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void promptSuccessFiresOnPromptFinishedWithStopReason() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory, new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            String sessionId = backend.getActiveSessionId();
+            backend.sendPrompt(sessionId, "hi");
+            await("prompt finished", () -> listener.promptFinishedReasons.contains("end_turn"));
+            assertTrue(listener.promptFinishedSessions.contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void promptErrorFiresOnPromptFinishedAndStillEmitsStatus() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptError = true;
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory, new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            String sessionId = backend.getActiveSessionId();
+            backend.sendPrompt(sessionId, "hi");
+            await("prompt finished with error", () ->
+                listener.promptFinishedReasons.contains("quota test error"));
+            assertTrue(listener.promptFinishedSessions.contains(sessionId));
+            // Existing contract: the error also surfaces as a status line.
+            assertTrue(listener.statuses.stream()
+                .anyMatch(s -> s.contains("prompt error") && s.contains("quota test error")));
             assertTrue(factory.handles.get(0).isAlive());
         } finally {
             backend.stop();

@@ -56,6 +56,7 @@ public final class SamuraBackend {
         @Override public void onUpdate(JSONObject params) { }
         @Override public void onPermissionRequest(String requestId, String sessionId,
                                                   JSONArray options, JSONObject raw) { }
+        @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
     };
 
     private final Runnable startupSweep;
@@ -244,15 +245,26 @@ public final class SamuraBackend {
         }, errorConsumer("session/load failed: "));
     }
 
-    public void sendPrompt(String sessionId, String text) {
+    public void sendPrompt(final String sessionId, String text) {
         AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
             listener.onStatus("acp not running");
+            listener.onPromptFinished(sessionId, "acp not running");
             return;
         }
         h.client().prompt(sessionId, text, new Consumer<JSONObject>() {
-            @Override public void accept(JSONObject r) { }
-        }, errorConsumer("prompt error: "));
+            @Override public void accept(JSONObject r) {
+                listener.onPromptFinished(sessionId,
+                    r == null ? "end_turn" : r.optString("stopReason", "end_turn"));
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                String message = error == null ? "prompt error"
+                    : error.optString("message", error.toString());
+                listener.onStatus("prompt error: " + message);
+                listener.onPromptFinished(sessionId, message);
+            }
+        });
     }
 
     public void cancelPrompt(String sessionId) {

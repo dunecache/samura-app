@@ -12,4 +12,11 @@ public interface BackendListener {
 
     /** Agent reverse request; {@code options} are the agent-supplied choices. */
     void onPermissionRequest(String requestId, String sessionId, JSONArray options, JSONObject raw);
+
+    /**
+     * A {@code session/prompt} call finished: {@code stopReasonOrError} is
+     * the result stop reason (e.g. {@code end_turn}) on success, or the
+     * error message on failure.
+     */
+    void onPromptFinished(String sessionId, String stopReasonOrError);
 }
