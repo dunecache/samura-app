@@ -58,7 +58,7 @@ android {
         // repacked zip hash; replace before shipping provisioning.
         buildConfigField "String", "SAMURA_OPENCODE_VERSION", "\"2.3.2\""
         buildConfigField "String", "SAMURA_OPENCODE_URL", "\"https://github.com/dunecache/samura-packages/releases/download/opencode-bionic-2.3.2/opencode-2.3.2-aarch64.zip\""
-        buildConfigField "String", "SAMURA_OPENCODE_SHA256", "\"a0625dc32f28701a1f77cd03f0af4a31b8fc82b056482c5b7d9728b3bcb1b8bb\""
+        buildConfigField "String", "SAMURA_OPENCODE_SHA256", "\"ce117b30834b1495322cccb4b247d3b7f344c49048fb16ea44bc9f51d9b4c51e\""
 
         manifestPlaceholders.TERMUX_PACKAGE_NAME = "dev.samura"
         manifestPlaceholders.TERMUX_APP_NAME = "Samura"
