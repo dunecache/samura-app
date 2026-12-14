@@ -179,8 +179,18 @@ public final class SamuraBackend {
 
     /**
      * Manual provisioning retry (setup-sequence "Try again"): clears the
-     * failure counters and any halt, clears backoff, and respawns when
-     * running. Safe to call while stopped (counters/halt still clear).
+     * failure counters and any halt, and clears backoff. Deliberately does
+     * NOT call {@code spawnAndInitialize()} directly: the watcher is the
+     * sole respawn initiator (single-flight by construction — it invokes
+     * {@code spawnAndInitialize()} sequentially on its own thread and only
+     * when no handle is alive), so a retry requested on any thread, however
+     * often or whenever an attempt is already in flight, coalesces into
+     * the watcher's next poll instead of racing a second spawn (the
+     * provisioner's synchronized {@code ensureInstalled()} serializes
+     * provisioning only, not spawn/handle assignment). The watcher respawns
+     * on its next poll when running with no live handle. Safe to call while
+     * stopped or while a handle is alive/initializing (counters/halt still
+     * clear; no spawn is initiated from here).
      */
     public void retryProvisioning() {
         synchronized (lock) {
@@ -189,9 +199,6 @@ public final class SamuraBackend {
             provisioningHalted = false;
             nextRetryAtMs = 0;
             restartDelayMs = pollIntervalMs;
-        }
-        if (running) {
-            spawnAndInitialize();
         }
     }
 
@@ -276,6 +283,7 @@ public final class SamuraBackend {
             provisioned = provisioner.ensureInstalled();
         } catch (RuntimeException e) {
             listener.onStatus("opencode provisioning failed: " + e.getMessage());
+            publishPausedDownload("Waiting for connection…");
             scheduleProvisionRetry();
             return;
         }
@@ -333,6 +341,25 @@ public final class SamuraBackend {
     }
 
     /**
+     * Publishes a paused download state without losing already-reported
+     * cumulative bytes. {@code setPaused} alone never changes the phase, so
+     * when this attempt entered from PREPARING (the entry guard in
+     * {@code spawnAndInitialize} skipped {@code beginDownload()}) and the
+     * provisioner then failed before any progress, the phase must first be
+     * moved to OPENCODE_DOWNLOAD — otherwise the snapshot wedges at
+     * PREPARING+paused. When the phase is already OPENCODE_DOWNLOAD (the
+     * normal entry/progress case) {@code beginDownload()} is skipped so the
+     * paused snapshot keeps its bytesDownloaded/totalBytes.
+     */
+    private void publishPausedDownload(String detail) {
+        if (provisioningState.snapshot().phase
+                != ProvisioningState.Phase.OPENCODE_DOWNLOAD) {
+            provisioningState.beginDownload();
+        }
+        provisioningState.setPaused(true, detail);
+    }
+
+    /**
      * Publishes a FAILED provisioner outcome into the provisioning state
      * (spec §4) and schedules the next attempt, halting auto-retries when
      * a bound is reached. The halt flag is set before FAILED is published
@@ -357,7 +384,7 @@ public final class SamuraBackend {
                     provisioningState.failed(
                             "Download keeps failing verification", true);
                 } else {
-                    provisioningState.setPaused(true,
+                    publishPausedDownload(
                             "Download verification failed — retrying");
                     scheduleProvisionRetry();
                 }
@@ -371,7 +398,7 @@ public final class SamuraBackend {
                 break;
             }
             case EXTRACT: {
-                provisioningState.setPaused(true, provisioned.message != null
+                publishPausedDownload(provisioned.message != null
                         ? provisioned.message : "Waiting for connection…");
                 scheduleProvisionRetry();
                 break;
@@ -381,7 +408,7 @@ public final class SamuraBackend {
             default: {
                 // NONE here means an unspecified FAILED outcome (or a null
                 // result): treat it as a transient download pause.
-                provisioningState.setPaused(true, "Waiting for connection…");
+                publishPausedDownload("Waiting for connection…");
                 scheduleProvisionRetry();
                 break;
             }

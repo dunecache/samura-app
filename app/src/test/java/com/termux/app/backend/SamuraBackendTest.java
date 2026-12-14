@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -69,6 +70,33 @@ public class SamuraBackendTest {
             prunedDir = keepVersionDir;
             events.add("prune");
         }
+        @Override public File runtimeRoot() { return runtimeRoot; }
+    }
+
+    /** ensureInstalled() blocks until released, to hold an attempt in flight. */
+    static final class BlockingBinaryPort implements SamuraBackend.BinaryPort {
+        final File runtimeRoot = new File("/data/data/dev.samura/files/opencode");
+        final File binary = new File(runtimeRoot, "versions/2.3.2/bin/opencode");
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger ensureCalls = new AtomicInteger();
+
+        @Override public BinaryProvisioner.Result ensureInstalled() {
+            ensureCalls.incrementAndGet();
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return new BinaryProvisioner.Result(
+                    BinaryProvisioner.Outcome.FAILED, null, null, "interrupted",
+                    BinaryProvisioner.Result.FailureKind.DOWNLOAD);
+            }
+            return new BinaryProvisioner.Result(
+                BinaryProvisioner.Outcome.READY, binary, "2.3.2", "ok",
+                BinaryProvisioner.Result.FailureKind.NONE);
+        }
+        @Override public void pruneOtherVersions(File keepVersionDir) { }
         @Override public File runtimeRoot() { return runtimeRoot; }
     }
 
@@ -512,6 +540,90 @@ public class SamuraBackendTest {
             factory.initError = false;
             backend.retryProvisioning();
             await("READY again",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void retryDuringBlockingProvisionSpawnsExactlyOnce() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        BlockingBinaryPort provisioner = new BlockingBinaryPort();
+        ProvisioningState state = new ProvisioningState();
+        SamuraBackend backend = new SamuraBackend(
+            provisioner, factory, new SessionRegistry(new MemStore()),
+            () -> { }, () -> { }, () -> { },
+            new File("/tmp/sam-bt-home"), listener, 50, 50, state);
+        Thread starter = new Thread(() -> backend.start(), "samura-test-start");
+        starter.start();
+        try {
+            await("blocking ensureInstalled entered",
+                    () -> provisioner.entered.getCount() == 0);
+            // Retries while the attempt is in flight (blocked in ensure on
+            // the starter thread) must return promptly and coalesce: no
+            // second ensure/spawn may be initiated from the retry path.
+            Thread retryer = new Thread(() -> {
+                backend.retryProvisioning();
+                backend.retryProvisioning();
+                backend.retryProvisioning();
+            }, "samura-test-retry");
+            retryer.start();
+            retryer.join(5000);
+            assertFalse("retryProvisioning must not block on in-flight provisioning",
+                    retryer.isAlive());
+            assertEquals(1, provisioner.ensureCalls.get());
+            assertTrue(factory.handles.isEmpty());
+
+            provisioner.release.countDown();
+            await("READY after release",
+                    () -> state.snapshot().phase == ProvisioningState.Phase.READY);
+            await("active session", () -> backend.getActiveSessionId() != null);
+            assertEquals(1, factory.handles.size());
+            assertEquals(1, provisioner.ensureCalls.get());
+
+            // Double-tap while the handle is alive: still no second spawn.
+            backend.retryProvisioning();
+            backend.retryProvisioning();
+            Thread.sleep(400);
+            assertEquals(1, factory.handles.size());
+            assertEquals(1, provisioner.ensureCalls.get());
+        } finally {
+            provisioner.release.countDown();
+            backend.stop();
+            starter.join(5000);
+        }
+    }
+
+    @Test
+    public void provisionFailureAfterPreparingPublishesPausedDownloadState() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.initError = true;
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("PREPARING after initialize failure", () ->
+                    lastState.snapshot().phase == ProvisioningState.Phase.PREPARING
+                            && initFailureCount(listener) >= 1);
+            // Next attempt enters from PREPARING (entry guard skips
+            // beginDownload) and now fails provisioning: the paused state
+            // must still be published in the OPENCODE_DOWNLOAD phase.
+            lastProvisioner.ready = false;
+            lastProvisioner.failureKind = BinaryProvisioner.Result.FailureKind.DOWNLOAD;
+            await("OPENCODE_DOWNLOAD paused after provision failure", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.OPENCODE_DOWNLOAD
+                        && s.paused
+                        && "Waiting for connection…".equals(s.detail);
+            });
+            lastProvisioner.ready = true;
+            factory.initError = false;
+            await("READY after recovery",
                     () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
         } finally {
             backend.stop();
