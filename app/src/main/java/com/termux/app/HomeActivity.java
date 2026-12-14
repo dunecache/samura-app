@@ -1248,7 +1248,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         column.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        column.addView(makeKeyRow(new String[] {"esc", "tab", "ctrl", "/", "\u2191", "\u2193", "\u2022\u2022\u2022"}, dp(6), 7));
+        column.addView(makeKeyRow(new String[] {"esc", "tab", "ctrl", "/", "\u2191", "\u2193", "\u2022\u2022\u2022"}, 6, 7));
 
         LinearLayout extra = new LinearLayout(this);
         extra.setOrientation(LinearLayout.VERTICAL);
@@ -1256,8 +1256,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         extra.setVisibility(View.GONE);
         mKeysExtra = extra;
-        extra.addView(makeKeyRow(new String[] {"alt", "shift", "\u2014", "home", "\u2190", "\u2192", "end"}, dp(2), 7));
-        extra.addView(makeKeyRow(new String[] {"pgup", "pgdn"}, dp(2), 7));
+        extra.addView(makeKeyRow(new String[] {"alt", "shift", "\u2014", "home", "\u2190", "\u2192", "end"}, 2, 7));
+        extra.addView(makeKeyRow(new String[] {"pgup", "pgdn"}, 2, 7));
         column.addView(extra);
         return column;
     }
