@@ -670,6 +670,41 @@ public class SamuraBackendTest {
     }
 
     @Test
+    public void startCreatesMissingHomeAndTmp() throws Exception {
+        // Fresh installs have no $HOME; second-stage and acp spawns use it
+        // as cwd and ProcessBuilder.start() throws error=2 if missing.
+        File home = new File("/tmp/sam-bt-home-fix-test");
+        deleteRecursive(home);
+        assertFalse(home.exists());
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = new SamuraBackend(
+            new RecordingBinaryPort(events), factory, new SessionRegistry(new MemStore()),
+            () -> events.add("sweep"),
+            () -> events.add("respawn-sweep"),
+            () -> events.add("second-stage"),
+            home, listener, 50, 50, new ProvisioningState());
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            assertTrue(home.isDirectory());
+            assertTrue(new File(home, "tmp").isDirectory());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File kid : kids) deleteRecursive(kid);
+        }
+        f.delete();
+    }
+
+    @Test
     public void appendLineRotatesAtOneMb() throws Exception {
         File home = java.nio.file.Files.createTempDirectory("samura-log").toFile();
         StringBuilder sb = new StringBuilder();

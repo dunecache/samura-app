@@ -154,6 +154,13 @@ public final class SamuraBackend {
             running = true;
         }
         try {
+            // Fresh installs have no $HOME yet (nothing on the setup path
+            // creates it), and both the second-stage script and the acp
+            // child spawn with cwd=homeDir — ProcessBuilder.start() throws
+            // error=2 when cwd is missing, so create HOME and its tmp
+            // (the children's TMPDIR) before anything spawns.
+            homeDir.mkdirs();
+            new File(homeDir, "tmp").mkdirs();
             startupSweep.run();
             secondStageRunner.run();
             spawnAndInitialize();
