@@ -7,9 +7,12 @@ import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.Writer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -61,6 +64,8 @@ public final class SamuraBackend {
         @Override public void onPermissionRequest(String requestId, String sessionId,
                                                   JSONArray options, JSONObject raw) { }
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
+        @Override public void onConfigChanged(String sessionId,
+                                              List<ConfigOptionInfo> options) { }
     };
 
     private final Runnable startupSweep;
@@ -76,6 +81,9 @@ public final class SamuraBackend {
     private volatile AcpHandle handle;
     private volatile long nextRetryAtMs;
     private volatile boolean provisioningHalted;
+    /** Per-session agent-confirmed config options; guarded by {@code lock}. */
+    private final Map<String, List<ConfigOptionInfo>> configOptionsBySession =
+            new HashMap<>();
     // Both guarded by {@code lock}.
     private int consecutiveChecksumFailures;
     private int consecutiveProvisionRuntimeFailures;
@@ -244,6 +252,74 @@ public final class SamuraBackend {
         createNewSession(h, cwd);
     }
 
+    /** Stored agent-confirmed config options for a session; empty when the
+     *  session is unknown or its options were never captured. */
+    public List<ConfigOptionInfo> getConfigOptions(String sessionId) {
+        if (sessionId == null) return Collections.emptyList();
+        synchronized (lock) {
+            List<ConfigOptionInfo> stored = configOptionsBySession.get(sessionId);
+            return stored == null ? Collections.<ConfigOptionInfo>emptyList()
+                    : new ArrayList<>(stored);
+        }
+    }
+
+    /**
+     * Asks the agent to switch one config option (model/effort/mode) for a
+     * session. Only an agent-confirmed success (a refreshed configOptions
+     * result) replaces the stored state and fires
+     * {@link BackendListener#onConfigChanged}; any failure leaves the stored
+     * state unchanged and surfaces through the normal status path.
+     */
+    public void setConfigOption(final String sessionId, final String configId,
+                                final String value) {
+        final AcpHandle h = handle;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("acp not running");
+            return;
+        }
+        if (sessionId == null || sessionId.isEmpty()
+                || configId == null || configId.isEmpty()
+                || value == null || value.isEmpty()) {
+            listener.onStatus("session/set_config_option failed: invalid arguments");
+            return;
+        }
+        h.client().setConfigOption(sessionId, configId, value,
+                new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject r) {
+                        List<ConfigOptionInfo> stored;
+                        synchronized (lock) {
+                            if (handle != h) return;
+                            stored = storeConfigOptionsLocked(sessionId,
+                                    ConfigOptionInfo.parseResult(r));
+                        }
+                        if (stored != null) listener.onConfigChanged(sessionId, stored);
+                    }
+                }, new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject error) {
+                        synchronized (lock) {
+                            if (handle != h) return;
+                        }
+                        String message = error == null ? "unknown error"
+                                : error.optString("message", error.toString());
+                        listener.onStatus("session/set_config_option failed: " + message);
+                    }
+                });
+    }
+
+    /** Caller holds {@code lock}. Returns the stored snapshot to notify with,
+     *  or {@code null} (state untouched) when there is nothing to store. */
+    private List<ConfigOptionInfo> storeConfigOptionsLocked(
+            String sessionId, List<ConfigOptionInfo> parsed) {
+        if (sessionId == null || sessionId.isEmpty()
+                || parsed == null || parsed.isEmpty()) {
+            return null;
+        }
+        List<ConfigOptionInfo> stored =
+                Collections.unmodifiableList(new ArrayList<>(parsed));
+        configOptionsBySession.put(sessionId, stored);
+        return stored;
+    }
+
     public void loadSession(final String sessionId) {
         final AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
@@ -254,10 +330,15 @@ public final class SamuraBackend {
         String cwd = info != null && info.cwd != null ? info.cwd : homeDir.getPath();
         h.client().loadSession(sessionId, cwd, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
+                List<ConfigOptionInfo> stored;
                 synchronized (lock) {
+                    if (handle != h) return;
                     registry.setActive(sessionId);
                     registry.save();
+                    stored = storeConfigOptionsLocked(sessionId,
+                            ConfigOptionInfo.parseResult(r));
                 }
+                if (stored != null) listener.onConfigChanged(sessionId, stored);
             }
         }, errorConsumer("session/load failed: "));
     }
@@ -525,8 +606,17 @@ public final class SamuraBackend {
         String active = registry.getActiveId();
         SessionRegistry.SessionInfo info = active == null ? null : registry.get(active);
         if (info != null) {
+            final String activeId = active;
             h.client().loadSession(active, info.cwd, new Consumer<JSONObject>() {
-                @Override public void accept(JSONObject r) { }
+                @Override public void accept(JSONObject r) {
+                    List<ConfigOptionInfo> stored;
+                    synchronized (lock) {
+                        if (handle != h) return;
+                        stored = storeConfigOptionsLocked(activeId,
+                                ConfigOptionInfo.parseResult(r));
+                    }
+                    if (stored != null) listener.onConfigChanged(activeId, stored);
+                }
             }, new Consumer<JSONObject>() {
                 @Override public void accept(JSONObject e) {
                     createNewSession(h, homeDir.getPath());
@@ -538,14 +628,18 @@ public final class SamuraBackend {
     }
 
     private void createNewSession(final AcpHandle h, final String cwd) {
-        h.client().newSession(cwd, new Consumer<String>() {
-            @Override public void accept(String sessionId) {
+        h.client().newSessionFull(cwd, new Consumer<AcpClient.NewSessionResult>() {
+            @Override public void accept(AcpClient.NewSessionResult result) {
+                List<ConfigOptionInfo> stored;
                 synchronized (lock) {
                     if (handle != h) return;
+                    String sessionId = result.sessionId;
                     registry.put(new SessionRegistry.SessionInfo(sessionId, cwd, null));
                     registry.setActive(sessionId);
                     registry.save();
+                    stored = storeConfigOptionsLocked(sessionId, result.configOptions);
                 }
+                if (stored != null) listener.onConfigChanged(result.sessionId, stored);
             }
         }, errorConsumer("session/new failed: "));
     }

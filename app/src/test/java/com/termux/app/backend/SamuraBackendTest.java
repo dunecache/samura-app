@@ -111,6 +111,8 @@ public class SamuraBackendTest {
         final List<JSONObject> updates = new CopyOnWriteArrayList<>();
         final List<String> promptFinishedSessions = new CopyOnWriteArrayList<>();
         final List<String> promptFinishedReasons = new CopyOnWriteArrayList<>();
+        final List<String> configChangedSessions = new CopyOnWriteArrayList<>();
+        final List<List<ConfigOptionInfo>> configChangedOptions = new CopyOnWriteArrayList<>();
         @Override public void onStatus(String status) { statuses.add(status); }
         @Override public void onUpdate(JSONObject params) { updates.add(params); }
         @Override public void onPermissionRequest(String requestId, String sessionId,
@@ -118,6 +120,11 @@ public class SamuraBackendTest {
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
             promptFinishedSessions.add(sessionId);
             promptFinishedReasons.add(stopReasonOrError);
+        }
+        @Override public void onConfigChanged(String sessionId,
+                                              List<ConfigOptionInfo> options) {
+            configChangedSessions.add(sessionId);
+            configChangedOptions.add(options);
         }
     }
 
@@ -129,6 +136,10 @@ public class SamuraBackendTest {
         final String sessionId;
         volatile boolean initError;
         volatile boolean silentInit;
+        volatile boolean setConfigError;
+        String modelValue = "google/gemini-3.5-flash-lite";
+        String effortValue = "default";
+        String modeValue = "build";
         volatile boolean alive;
         volatile Throwable death;
 
@@ -148,6 +159,27 @@ public class SamuraBackendTest {
         private void send(String line) throws Exception {
             out.write(line + "\n");
             out.flush();
+        }
+
+        /** Spike-#18-shaped refreshed list for the server's current values. */
+        private String configOptionsJson() {
+            return "["
+                + "{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\","
+                + "\"type\":\"select\",\"currentValue\":\"" + modelValue + "\",\"options\":["
+                + "{\"value\":\"google/gemini-3.5-flash-lite\",\"name\":\"google/Gemini 3.5 Flash Lite\"},"
+                + "{\"value\":\"google/gemini-2.5-flash-lite\",\"name\":\"google/Gemini 2.5 Flash-Lite\"}]},"
+                + "{\"id\":\"effort\",\"name\":\"Effort\",\"category\":\"thought_level\","
+                + "\"type\":\"select\",\"currentValue\":\"" + effortValue + "\",\"options\":["
+                + "{\"value\":\"minimal\",\"name\":\"Minimal\"},"
+                + "{\"value\":\"low\",\"name\":\"Low\"},"
+                + "{\"value\":\"medium\",\"name\":\"Medium\"},"
+                + "{\"value\":\"high\",\"name\":\"High\"},"
+                + "{\"value\":\"default\",\"name\":\"Default\"}]},"
+                + "{\"id\":\"mode\",\"name\":\"Session Mode\",\"category\":\"mode\","
+                + "\"type\":\"select\",\"currentValue\":\"" + modeValue + "\",\"options\":["
+                + "{\"value\":\"build\",\"name\":\"Build\"},"
+                + "{\"value\":\"plan\",\"name\":\"Plan\"}]}"
+                + "]";
         }
 
         @Override
@@ -203,9 +235,25 @@ public class SamuraBackendTest {
                     send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"protocolVersion\":1}}");
                 }
             } else if ("session/new".equals(method)) {
-                send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\"" + sessionId + "\"}}");
+                send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\""
+                    + sessionId + "\",\"configOptions\":" + configOptionsJson() + "}}");
             } else if ("session/load".equals(method)) {
-                send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{}}");
+                send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                    + ",\"result\":{\"configOptions\":" + configOptionsJson() + "}}");
+            } else if ("session/set_config_option".equals(method)) {
+                if (setConfigError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32000,\"message\":\"set_config boom\"}}");
+                } else {
+                    JSONObject params = msg.optJSONObject("params");
+                    String configId = params == null ? "" : params.optString("configId", "");
+                    String value = params == null ? "" : params.optString("value", "");
+                    if ("model".equals(configId)) modelValue = value;
+                    else if ("effort".equals(configId)) effortValue = value;
+                    else if ("mode".equals(configId)) modeValue = value;
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"result\":{\"configOptions\":" + configOptionsJson() + "}}");
+                }
             } else if ("session/prompt".equals(method)) {
                 send("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":"
                     + "{\"sessionId\":\"" + sessionId + "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}");
@@ -1033,6 +1081,122 @@ public class SamuraBackendTest {
             factory.silentInit = false;
             await("READY after server answers initialize again",
                     () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    private static String currentValueOf(List<ConfigOptionInfo> options, String id) {
+        ConfigOptionInfo info = ConfigOptionInfo.findById(options, id);
+        return info == null ? null : info.currentValue;
+    }
+
+    @Test
+    public void configOptionsCapturedFromNewSession() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("config options captured from session/new",
+                    () -> !backend.getConfigOptions(sid).isEmpty());
+            List<ConfigOptionInfo> options = backend.getConfigOptions(sid);
+            assertEquals(3, options.size());
+            assertEquals("google/gemini-3.5-flash-lite", currentValueOf(options, "model"));
+            assertEquals("default", currentValueOf(options, "effort"));
+            assertEquals("build", currentValueOf(options, "mode"));
+            ConfigOptionInfo model = ConfigOptionInfo.findById(options, "model");
+            assertEquals("thought_level",
+                    ConfigOptionInfo.findById(options, "effort").category);
+            assertEquals(2, model.options.size());
+            assertEquals("google/Gemini 3.5 Flash Lite", model.labelForCurrent());
+            assertTrue(backend.getConfigOptions(null).isEmpty());
+            assertTrue(backend.getConfigOptions("ses_unknown").isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void configOptionsCapturedFromLoadSession() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        registry.put(new SessionRegistry.SessionInfo("ses_old", "/work/proj", "Old"));
+        registry.setActive("ses_old");
+        registry.save();
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("config options captured from session/load",
+                    () -> !backend.getConfigOptions("ses_old").isEmpty());
+            assertEquals("build", currentValueOf(
+                    backend.getConfigOptions("ses_old"), "mode"));
+            await("config changed fired for loaded session",
+                    () -> listener.configChangedSessions.contains("ses_old"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void setConfigOptionSuccessUpdatesStateAndFiresOnConfigChanged() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial config changed callback",
+                    () -> listener.configChangedSessions.contains(sid));
+            final int before = listener.configChangedSessions.size();
+            backend.setConfigOption(sid, "mode", "plan");
+            await("config changed callback for set", () ->
+                    listener.configChangedSessions.size() > before
+                        && "plan".equals(currentValueOf(
+                            listener.configChangedOptions
+                                .get(listener.configChangedOptions.size() - 1), "mode")));
+            assertTrue(factory.server(0).methods.contains("session/set_config_option"));
+            assertEquals("plan", currentValueOf(backend.getConfigOptions(sid), "mode"));
+            assertEquals("Plan", ConfigOptionInfo.findById(
+                    backend.getConfigOptions(sid), "mode").labelForCurrent());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void setConfigOptionErrorLeavesStateUnchanged() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial config changed callback",
+                    () -> listener.configChangedSessions.contains(sid));
+            assertEquals("build", currentValueOf(backend.getConfigOptions(sid), "mode"));
+            factory.server(0).setConfigError = true;
+            final int before = listener.configChangedSessions.size();
+            backend.setConfigOption(sid, "mode", "plan");
+            await("set error surfaces as status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/set_config_option failed")
+                            && s.contains("set_config boom")));
+            Thread.sleep(250);
+            assertEquals("state must not change on error (no silent divergence)",
+                    before, listener.configChangedSessions.size());
+            assertEquals("build", currentValueOf(backend.getConfigOptions(sid), "mode"));
         } finally {
             backend.stop();
         }

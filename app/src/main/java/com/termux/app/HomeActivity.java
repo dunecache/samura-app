@@ -32,6 +32,7 @@ import androidx.core.content.ContextCompat;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.termux.R;
 import com.termux.app.backend.BackendListener;
+import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.RingView;
 import com.termux.app.home.PendingPermissions;
@@ -316,6 +317,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     addPermissionCard(requestId, options, raw);
                 }
             });
+        }
+
+        @Override public void onConfigChanged(String sessionId,
+                                              List<ConfigOptionInfo> options) {
+            // Chip rendering wired in the UI change; backend capture/set
+            // lands first so each commit compiles on its own.
         }
 
         @Override public void onPromptFinished(final String sessionId, String stopReasonOrError) {

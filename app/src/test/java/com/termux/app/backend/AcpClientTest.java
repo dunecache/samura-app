@@ -41,6 +41,8 @@ public class AcpClientTest {
             permissionLatch.countDown();
         }
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
+        @Override public void onConfigChanged(String sessionId,
+                                              java.util.List<ConfigOptionInfo> options) { }
     }
 
     /** Scripted fake ACP server on the other end of the pipes. */
