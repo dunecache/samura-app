@@ -886,12 +886,37 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      *  so the material default (white) window/container corners never
      *  show. Content roots must stay transparent — only the container
      *  drawable paints. Call after setContentView, before show. */
-    private void styleSheet(BottomSheetDialog dialog) {
+    private void styleSheet(final BottomSheetDialog dialog) {
+        applySheetStyle(dialog);
+        // Pre-show, design_bottom_sheet may not exist yet (the
+        // delegate container is created on show), so the immediate
+        // attempt above can silently miss; re-apply on show, with a
+        // decor-post retry if it is still missing then. No call site
+        // registers its own OnShowListener (verified), so this
+        // overwrites nothing.
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override public void onShow(DialogInterface d) {
+                if (!applySheetStyle(dialog) && dialog.getWindow() != null) {
+                    dialog.getWindow().getDecorView().post(new Runnable() {
+                        @Override public void run() {
+                            applySheetStyle(dialog);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /** Applies transparent window + rounded samura_bg container;
+     *  returns false when the container view does not exist yet. */
+    private boolean applySheetStyle(BottomSheetDialog dialog) {
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         }
         View sheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
-        if (sheet != null) sheet.setBackgroundResource(R.drawable.sheet_background);
+        if (sheet == null) return false;
+        sheet.setBackgroundResource(R.drawable.sheet_background);
+        return true;
     }
 
     private void showConfigPicker(final String configId) {
