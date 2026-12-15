@@ -29,4 +29,15 @@ public interface BackendListener {
      * refreshed list was stored; {@code options} is an immutable snapshot.
      */
     void onConfigChanged(String sessionId, List<ConfigOptionInfo> options);
+
+    /**
+     * A {@code session/set_config_option} request did not confirm: no state
+     * was stored and the previous confirmed options remain authoritative.
+     * Fired for every failure path (dead/stale handle, transport/agent
+     * error, empty result) alongside the readable
+     * {@code session/set_config_option failed [<sessionId>]: ...} status,
+     * so drivers can correlate the failure with their pending switch —
+     * {@code onStatus} alone carries no session id.
+     */
+    void onConfigFailed(String sessionId, String configId, String message);
 }

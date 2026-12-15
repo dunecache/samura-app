@@ -10,7 +10,9 @@ import java.util.List;
  * rules are unit-testable without a view (same pattern as
  * {@link RingView#percentFor}). Labels always come from agent-confirmed
  * options: display name of the current option, else the raw current value,
- * else the caller's per-chip fallback.
+ * else an honest unknown ("—") — never an invented default shown as if
+ * the agent had confirmed it. The pending-switch latch matching rules
+ * live here for the same reason.
  */
 public final class ConfigChips {
 
@@ -18,9 +20,71 @@ public final class ConfigChips {
     public static final String ID_EFFORT = "effort";
     public static final String ID_MODE = "mode";
 
-    public static final String FALLBACK_MODE = "Build";
-    public static final String FALLBACK_MODEL = "Default model";
-    public static final String FALLBACK_EFFORT = "\u2014";
+    /** Unknown until an agent-confirmed option says otherwise. */
+    public static final String UNKNOWN = "\u2014";
+    public static final String FALLBACK_MODE = UNKNOWN;
+    public static final String FALLBACK_MODEL = UNKNOWN;
+    public static final String FALLBACK_EFFORT = UNKNOWN;
+
+    /** Status prefix emitted by the backend for every failed switch:
+     *  {@code session/set_config_option failed [<sessionId>]: <message>}. */
+    public static final String CONFIG_FAILURE_PREFIX = "session/set_config_option failed";
+
+    /** One in-flight switch: the session/config it was issued for and the
+     *  value the agent must confirm before the latch may clear. */
+    public static final class PendingSwitch {
+        public final String sessionId;
+        public final String configId;
+        public final String value;
+
+        public PendingSwitch(String sessionId, String configId, String value) {
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.configId = configId == null ? "" : configId;
+            this.value = value == null ? "" : value;
+        }
+    }
+
+    /**
+     * True only when a confirmed refresh proves this exact switch landed:
+     * same session, and the confirmed current value for the pending
+     * config equals the requested value. Load/new captures arriving while
+     * a switch is in flight show the old value and must not clear it.
+     */
+    public static boolean completesPending(PendingSwitch pending, String sessionId,
+                                           List<ConfigOptionInfo> confirmed) {
+        if (pending == null || sessionId == null
+                || !pending.sessionId.equals(sessionId)) {
+            return false;
+        }
+        ConfigOptionInfo info = findById(confirmed, pending.configId);
+        return info != null && pending.value.equals(info.currentValue);
+    }
+
+    /**
+     * True when a failure callback belongs to the pending switch: same
+     * session (and config, when the failure carries one). A late failure
+     * for a previous session must not clear a newer session's latch.
+     */
+    public static boolean matchesPendingFailure(PendingSwitch pending, String sessionId,
+                                                String configId) {
+        if (pending == null || sessionId == null
+                || !pending.sessionId.equals(sessionId)) {
+            return false;
+        }
+        return configId == null || configId.isEmpty()
+                || pending.configId.equals(configId);
+    }
+
+    /** Session id embedded in a config-failure status, or {@code null}. */
+    public static String failedSessionId(String status) {
+        if (status == null || !status.startsWith(CONFIG_FAILURE_PREFIX + " [")) {
+            return null;
+        }
+        int start = CONFIG_FAILURE_PREFIX.length() + 2;
+        int end = status.indexOf(']', start);
+        if (end <= start) return null;
+        return status.substring(start, end);
+    }
 
     private ConfigChips() { }
 

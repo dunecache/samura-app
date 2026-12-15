@@ -154,6 +154,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onConfigChanged(sessionId, options);
         }
+
+        @Override public void onConfigFailed(String sessionId, String configId,
+                                             String message) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onConfigFailed(sessionId, configId, message);
+        }
     };
 
     public SamuraBackend getSamuraBackend() {
@@ -273,7 +279,19 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     }
 
     public void samuraSetConfigOption(String sessionId, String configId, String value) {
-        if (mSamuraBackend != null) mSamuraBackend.setConfigOption(sessionId, configId, value);
+        if (mSamuraBackend != null) {
+            mSamuraBackend.setConfigOption(sessionId, configId, value);
+            return;
+        }
+        // No backend: still surface the failure (same status shape and
+        // correlated callback the backend emits) instead of silently
+        // dropping the switch and wedging the driver's in-flight latch.
+        String sid = sessionId == null ? "" : sessionId;
+        String cid = configId == null ? "" : configId;
+        mBackendListener.onStatus(
+                "session/set_config_option failed [" + sid + "]: backend unavailable");
+        BackendListener driver = mBackendDriverListener;
+        if (driver != null) driver.onConfigFailed(sid, cid, "backend unavailable");
     }
 
     private void startSamuraBackend() {
