@@ -1,5 +1,6 @@
 package com.termux.app.home;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -691,66 +692,121 @@ public class TimelineReducerTest {
     // --- Live task cards (#35 round 2: proven live-capture shapes) ---
     // Fixtures trimmed from spike/fixtures-bionic/
     // prompt_subagent_wait.json + prompt_auth_subagent.json.
+    // Payloads are built with the JSONObject API (round 3): the
+    // round-2 string literals contained an unescaped quote inside
+    // the subagent prompt text, which made most of these tests
+    // throw JSONException before reaching any assertion.
 
-    private static final String SUBAGENT_PENDING =
-        "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_sub\""
-            + ",\"name\":\"subagent\",\"title\":\"subagent\",\"kind\":\"think\""
-            + ",\"status\":\"pending\",\"locations\":[],\"rawInput\":{}}";
+    /** Alternating key/value pairs into a JSONObject. */
+    private static JSONObject obj(Object... keyValues) throws Exception {
+        JSONObject object = new JSONObject();
+        for (int i = 0; i + 1 < keyValues.length; i += 2) {
+            object.put((String) keyValues[i], keyValues[i + 1]);
+        }
+        return object;
+    }
 
-    private static final String SUBAGENT_IN_PROGRESS =
-        "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_sub\""
-            + ",\"status\":\"in_progress\",\"kind\":\"think\",\"title\":\"subagent\""
-            + ",\"locations\":[],\"rawInput\":{\"description\""
-            + ":\"Count letter e in first 50 primes\",\"prompt\":\"Write out the\""
-            + " first 50 prime numbers as words and count letter e\""
-            + ",\"agent\":\"general\"}";
+    private static JSONArray arr(Object... values) {
+        JSONArray array = new JSONArray();
+        for (Object value : values) array.put(value);
+        return array;
+    }
+
+    /** Wraps an update object in ses_1 session/update params. */
+    private static JSONObject wrap(JSONObject update) throws Exception {
+        return obj("sessionId", "ses_1", "update", update);
+    }
+
+    private static JSONObject textContent(String text) throws Exception {
+        return obj("type", "content", "content",
+            obj("type", "text", "text", text));
+    }
+
+    /** Adds the forwarded-child _meta block to an update object. */
+    private static void withChildMeta(JSONObject update, String title)
+            throws Exception {
+        update.put("_meta", obj("opencode/child-session",
+            obj("id", "ses_child", "parentID", "ses_1", "depth", 1,
+                "title", title)));
+    }
+
+    private static JSONObject subagentPending() throws Exception {
+        return wrap(obj("sessionUpdate", "tool_call", "toolCallId", "call_sub",
+            "name", "subagent", "title", "subagent", "kind", "think",
+            "status", "pending", "locations", new JSONArray(),
+            "rawInput", new JSONObject()));
+    }
+
+    private static JSONObject subagentInProgress() throws Exception {
+        return wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_sub", "status", "in_progress",
+            "kind", "think", "title", "subagent",
+            "locations", new JSONArray(),
+            "rawInput", obj(
+                "description", "Count letter e in first 50 primes",
+                "prompt", "Write out the first 50 prime numbers as words"
+                    + " and count letter e",
+                "agent", "general")));
+    }
 
     /** Launch ack: completed + rawOutput.metadata.status=="running". */
-    private static final String SUBAGENT_ACK =
-        "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_sub\""
-            + ",\"status\":\"completed\",\"locations\":[]"
-            + ",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\""
-            + ",\"text\":\"The subagent is working in the background "
-            + "(sessionID: ses_child). You will receive a <subagent> message "
-            + "when it goes idle.\"}}]"
-            + ",\"rawOutput\":{\"metadata\":{\"sessionID\":\"ses_child\""
-            + ",\"status\":\"running\",\"truncated\":false}}}";
+    private static JSONObject subagentAck() throws Exception {
+        return wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_sub", "status", "completed",
+            "locations", new JSONArray(),
+            "content", arr(textContent(
+                "The subagent is working in the background "
+                    + "(sessionID: ses_child). You will receive a <subagent> "
+                    + "message when it goes idle.")),
+            "rawOutput", obj("metadata", obj(
+                "sessionID", "ses_child", "status", "running",
+                "truncated", false))));
+    }
 
-    private static final String CHILD_META =
-        ",\"_meta\":{\"opencode/child-session\":{\"id\":\"ses_child\""
-            + ",\"parentID\":\"ses_1\",\"depth\":1"
-            + ",\"title\":\"Count letter e in first 50 primes\"}}";
+    private static JSONObject childShellPending() throws Exception {
+        JSONObject update = obj("sessionUpdate", "tool_call",
+            "toolCallId", "ses_child:call_1", "name", "shell",
+            "title", "Count letter e in first 50 primes: shell",
+            "kind", "execute", "status", "pending",
+            "locations", arr(obj("path", "/work")),
+            "rawInput", obj("cwd", "/work"));
+        withChildMeta(update, "Count letter e in first 50 primes");
+        return wrap(update);
+    }
 
-    private static final String CHILD_SHELL_PENDING =
-        "{\"sessionUpdate\":\"tool_call\""
-            + ",\"toolCallId\":\"ses_child:call_1\",\"name\":\"shell\""
-            + ",\"title\":\"Count letter e in first 50 primes: shell\""
-            + ",\"kind\":\"execute\",\"status\":\"pending\""
-            + ",\"locations\":[{\"path\":\"/work\"}]"
-            + ",\"rawInput\":{\"cwd\":\"/work\"}" + CHILD_META + "}";
+    private static JSONObject childShellRunning() throws Exception {
+        JSONObject update = obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "ses_child:call_1", "status", "in_progress",
+            "kind", "execute",
+            "title", "Count letter e in first 50 primes: python3 -c pass",
+            "locations", arr(obj("path", "/work")),
+            "rawInput", obj("command", "python3 -c pass", "cwd", "/work"));
+        withChildMeta(update, "Count letter e in first 50 primes");
+        return wrap(update);
+    }
 
-    private static final String CHILD_SHELL_RUNNING =
-        "{\"sessionUpdate\":\"tool_call_update\""
-            + ",\"toolCallId\":\"ses_child:call_1\",\"status\":\"in_progress\""
-            + ",\"kind\":\"execute\""
-            + ",\"title\":\"Count letter e in first 50 primes: python3 -c pass\""
-            + ",\"locations\":[{\"path\":\"/work\"}]"
-            + ",\"rawInput\":{\"command\":\"python3 -c pass\",\"cwd\":\"/work\"}"
-            + CHILD_META + "}";
+    private static JSONObject childChunk(String messageId, String text)
+            throws Exception {
+        JSONObject update = obj("sessionUpdate", "agent_message_chunk",
+            "messageId", messageId,
+            "content", obj("type", "text", "text", text));
+        withChildMeta(update, "Count letter e in first 50 primes");
+        return wrap(update);
+    }
 
     @Test
     public void subagentLaunchAckStaysRunning() throws Exception {
         FakeClock clock = new FakeClock(1000);
         TimelineReducer reducer = new TimelineReducer(clock);
         reducer.onPromptStarted();
-        reducer.apply(params(SUBAGENT_PENDING));
+        reducer.apply(subagentPending());
         TimelineReducer.Item card = reducer.getItems().get(0);
         assertFalse("initial tool_call has empty rawInput: not classified yet",
             card.task);
         assertEquals(TimelineReducer.Status.PENDING, card.status);
 
         clock.now = 2000;
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
+        reducer.apply(subagentInProgress());
         assertTrue("in_progress rawInput classifies the subagent card",
             card.task);
         assertTrue(TaskCard.isSubagent(card));
@@ -761,7 +817,7 @@ public class TimelineReducerTest {
             TaskCard.summary(card, clock.now).label);
 
         clock.now = 4000;
-        reducer.apply(params(SUBAGENT_ACK));
+        reducer.apply(subagentAck());
         assertEquals(1, reducer.getItems().size());
         assertEquals("launch ack is not completion",
             TimelineReducer.Status.RUNNING, card.status);
@@ -775,31 +831,28 @@ public class TimelineReducerTest {
     @Test
     public void childToolAndChunkRouteIntoSubagentCard() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(SUBAGENT_PENDING));
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
-        reducer.apply(params(SUBAGENT_ACK));
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
+        reducer.apply(subagentAck());
         TimelineReducer.Item card = reducer.getItems().get(0);
 
-        reducer.apply(params(CHILD_SHELL_PENDING));
+        reducer.apply(childShellPending());
         assertEquals("child tool must not become a parent item",
             1, reducer.getItems().size());
         assertTrue(card.childBody.contains("shell (pending)"));
 
-        reducer.apply(params(CHILD_SHELL_RUNNING));
+        reducer.apply(childShellRunning());
         assertEquals(1, reducer.getItems().size());
         assertTrue(card.childBody.contains("python3 -c pass (in_progress)"));
 
         // Duplicate child update: the status line must not repeat.
-        reducer.apply(params(CHILD_SHELL_RUNNING));
+        reducer.apply(childShellRunning());
         String body = card.childBody;
         assertEquals("duplicate child line deduped",
             body.indexOf("(in_progress)"), body.lastIndexOf("(in_progress)"));
 
         // Child agent chunk forwarded with the same _meta routes too.
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_child\""
-                + ",\"content\":{\"type\":\"text\",\"text\":\"counting primes\"}"
-                + CHILD_META + "}"));
+        reducer.apply(childChunk("msg_child", "counting primes"));
         assertEquals(1, reducer.getItems().size());
         assertTrue("child chunk text routed into the card",
             card.childBody.contains("counting primes"));
@@ -810,25 +863,24 @@ public class TimelineReducerTest {
     @Test
     public void childRoutingFallsBackToMetaTitleMatch() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(SUBAGENT_PENDING));
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
         TimelineReducer.Item card = reducer.getItems().get(0);
         assertEquals("", card.childSessionId);
 
         // Child update arrives before any ack registered the child
         // id; _meta.title == the captured description is the link.
-        reducer.apply(params(CHILD_SHELL_PENDING));
+        reducer.apply(childShellPending());
         assertEquals(1, reducer.getItems().size());
         assertTrue(card.childBody.contains("shell (pending)"));
 
         // The fallback hit registered the id: a later child update
         // under an unrelated title still routes via the id map.
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_late\""
-                + ",\"content\":{\"type\":\"text\",\"text\":\"late text\"}"
-                + ",\"_meta\":{\"opencode/child-session\":{\"id\":\"ses_child\""
-                + ",\"parentID\":\"ses_1\",\"depth\":1"
-                + ",\"title\":\"Unrelated title\"}}}"));
+        JSONObject late = obj("sessionUpdate", "agent_message_chunk",
+            "messageId", "msg_late",
+            "content", obj("type", "text", "text", "late text"));
+        withChildMeta(late, "Unrelated title");
+        reducer.apply(wrap(late));
         assertEquals(1, reducer.getItems().size());
         assertTrue(card.childBody.contains("late text"));
     }
@@ -836,13 +888,10 @@ public class TimelineReducerTest {
     @Test
     public void unresolvableChildUpdateIsDroppedNeverLeaked() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(CHILD_SHELL_PENDING));
+        reducer.apply(childShellPending());
         assertTrue("no matching card: child tool creates no parent item",
             reducer.getItems().isEmpty());
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_child\""
-                + ",\"content\":{\"type\":\"text\",\"text\":\"orphan\"}"
-                + CHILD_META + "}"));
+        reducer.apply(childChunk("msg_child", "orphan"));
         assertTrue("orphan child chunk creates no parent item",
             reducer.getItems().isEmpty());
     }
@@ -852,34 +901,32 @@ public class TimelineReducerTest {
             throws Exception {
         FakeClock clock = new FakeClock(1000);
         TimelineReducer reducer = new TimelineReducer(clock);
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_bg\""
-                + ",\"name\":\"shell\",\"title\":\"shell\",\"kind\":\"execute\""
-                + ",\"status\":\"pending\",\"rawInput\":{\"cwd\":\"/work\"}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call",
+            "toolCallId", "call_bg", "name", "shell", "title", "shell",
+            "kind", "execute", "status", "pending",
+            "rawInput", obj("cwd", "/work"))));
         TimelineReducer.Item shell = reducer.getItems().get(0);
         assertFalse("no background flag yet", shell.task);
 
         clock.now = 2000;
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_bg\""
-                + ",\"status\":\"in_progress\",\"kind\":\"execute\""
-                + ",\"title\":\"sleep 15 && echo done-bg-marker\""
-                + ",\"rawInput\":{\"background\":true"
-                + ",\"command\":\"sleep 15 && echo done-bg-marker\""
-                + ",\"cwd\":\"/work\"}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_bg", "status", "in_progress",
+            "kind", "execute", "title", "sleep 15 && echo done-bg-marker",
+            "rawInput", obj("background", true,
+                "command", "sleep 15 && echo done-bg-marker",
+                "cwd", "/work"))));
         assertTrue(shell.task);
         assertTrue(shell.background);
         assertTrue(TaskCard.isBackgroundShell(shell));
 
         clock.now = 4000;
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_bg\""
-                + ",\"status\":\"completed\""
-                + ",\"content\":[{\"type\":\"content\",\"content\""
-                + ":{\"type\":\"text\",\"text\":\"Command moved to the "
-                + "background (shell ID: sh_1).\"}}]"
-                + ",\"rawOutput\":{\"metadata\":{\"status\":\"running\""
-                + ",\"truncated\":false,\"shellID\":\"sh_1\",\"pid\":20135}}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_bg", "status", "completed",
+            "content", arr(textContent(
+                "Command moved to the background (shell ID: sh_1).")),
+            "rawOutput", obj("metadata", obj(
+                "status", "running", "truncated", false,
+                "shellID", "sh_1", "pid", 20135)))));
         assertEquals("backgrounding ack is not completion",
             TimelineReducer.Status.RUNNING, shell.status);
         assertEquals("ack must not freeze the timer", 0, shell.endedMs);
@@ -887,11 +934,9 @@ public class TimelineReducerTest {
             shell.background && TaskCard.isBackgroundShell(shell));
 
         clock.now = 20000;
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_bg\""
-                + ",\"status\":\"completed\""
-                + ",\"content\":[{\"type\":\"content\",\"content\""
-                + ":{\"type\":\"text\",\"text\":\"done-bg-marker\"}}]}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_bg", "status", "completed",
+            "content", arr(textContent("done-bg-marker")))));
         assertEquals(TimelineReducer.Status.DONE, shell.status);
         assertEquals(19000, shell.durationMs(clock.now));
         assertEquals(1, reducer.getItems().size());
@@ -901,11 +946,10 @@ public class TimelineReducerTest {
     public void plainShellWithoutBackgroundStaysFoldBehaviour()
             throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\""
-                + ",\"name\":\"shell\",\"title\":\"echo hi\",\"kind\":\"execute\""
-                + ",\"status\":\"in_progress\""
-                + ",\"rawInput\":{\"command\":\"echo hi\",\"cwd\":\"/work\"}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call",
+            "toolCallId", "call_1", "name", "shell", "title", "echo hi",
+            "kind", "execute", "status", "in_progress",
+            "rawInput", obj("command", "echo hi", "cwd", "/work"))));
         assertFalse(reducer.getItems().get(0).task);
     }
 
@@ -913,14 +957,14 @@ public class TimelineReducerTest {
     public void duplicateLaunchAcksStayRunningSingleCard() throws Exception {
         FakeClock clock = new FakeClock(1000);
         TimelineReducer reducer = new TimelineReducer(clock);
-        reducer.apply(params(SUBAGENT_PENDING));
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
         clock.now = 3000;
-        reducer.apply(params(SUBAGENT_ACK));
+        reducer.apply(subagentAck());
         // Fixture replay sends the in_progress + ack again.
         clock.now = 5000;
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
-        reducer.apply(params(SUBAGENT_ACK));
+        reducer.apply(subagentInProgress());
+        reducer.apply(subagentAck());
         TimelineReducer.Item card = reducer.getItems().get(0);
         assertEquals(1, reducer.getItems().size());
         assertEquals(TimelineReducer.Status.RUNNING, card.status);
@@ -933,16 +977,17 @@ public class TimelineReducerTest {
             throws Exception {
         FakeClock clock = new FakeClock(1000);
         TimelineReducer reducer = new TimelineReducer(clock);
-        reducer.apply(params(SUBAGENT_PENDING));
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
-        reducer.apply(params(SUBAGENT_ACK));
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
+        reducer.apply(subagentAck());
         TimelineReducer.Item card = reducer.getItems().get(0);
 
         clock.now = 9000;
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_sub\""
-                + ",\"content\":{\"type\":\"text\",\"text\":\"<subagent "
-                + "sessionID=ses_child>idle: the count is 153</subagent>\"}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "agent_message_chunk",
+            "messageId", "msg_sub",
+            "content", obj("type", "text", "text",
+                "<subagent sessionID=ses_child>idle: the count is 153"
+                    + "</subagent>"))));
         assertEquals("completion chunk routed into the card, no parent item",
             1, reducer.getItems().size());
         assertEquals(TimelineReducer.Status.DONE, card.status);
@@ -950,9 +995,9 @@ public class TimelineReducerTest {
         assertTrue(card.childBody.contains("the count is 153"));
 
         // Later chunks of the same message keep routing to the card.
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_sub\""
-                + ",\"content\":{\"type\":\"text\",\"text\":\" (verified)\"}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "agent_message_chunk",
+            "messageId", "msg_sub",
+            "content", obj("type", "text", "text", " (verified)"))));
         assertEquals(1, reducer.getItems().size());
         assertTrue(card.childBody.contains("(verified)"));
     }
@@ -961,10 +1006,10 @@ public class TimelineReducerTest {
     public void subagentTagWithoutKnownSessionStaysParentChunk()
             throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_q\""
-                + ",\"content\":{\"type\":\"text\""
-                + ",\"text\":\"quoting <subagent> syntax here\"}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "agent_message_chunk",
+            "messageId", "msg_q",
+            "content", obj("type", "text", "text",
+                "quoting <subagent> syntax here"))));
         assertEquals(1, reducer.getItems().size());
         assertEquals(TimelineReducer.Kind.AGENT, reducer.getItems().get(0).kind);
     }
@@ -973,17 +1018,15 @@ public class TimelineReducerTest {
     public void taskFailureStaysFailedAndExpanded() throws Exception {
         FakeClock clock = new FakeClock(1000);
         TimelineReducer reducer = new TimelineReducer(clock);
-        reducer.apply(params(SUBAGENT_PENDING));
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
         TimelineReducer.Item card = reducer.getItems().get(0);
         assertTrue(card.task);
 
         clock.now = 3000;
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_sub\""
-                + ",\"status\":\"failed\""
-                + ",\"content\":[{\"type\":\"content\",\"content\""
-                + ":{\"type\":\"text\",\"text\":\"boom\"}}]}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_sub", "status", "failed",
+            "content", arr(textContent("boom")))));
         assertEquals(TimelineReducer.Status.FAILED, card.status);
         assertFalse("failed tasks never auto-collapse",
             TaskCard.collapsesByDefault(card));
@@ -997,14 +1040,13 @@ public class TimelineReducerTest {
             throws Exception {
         FakeClock clock = new FakeClock(1000);
         TimelineReducer reducer = new TimelineReducer(clock);
-        reducer.apply(params(SUBAGENT_PENDING));
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
-        reducer.apply(params(SUBAGENT_ACK));
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
+        reducer.apply(subagentAck());
 
         clock.now = 10000;
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_sub\""
-                + ",\"status\":\"completed\"}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_sub", "status", "completed")));
         TimelineReducer.Item card = reducer.getItems().get(0);
         assertEquals(TimelineReducer.Status.DONE, card.status);
         assertEquals(10000, card.endedMs);
@@ -1012,8 +1054,8 @@ public class TimelineReducerTest {
         // Late in_progress, and even a late running-ack shape, must
         // not resurrect a truly completed card.
         clock.now = 15000;
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
-        reducer.apply(params(SUBAGENT_ACK));
+        reducer.apply(subagentInProgress());
+        reducer.apply(subagentAck());
         assertEquals(TimelineReducer.Status.DONE, card.status);
         assertEquals(10000, card.endedMs);
         assertEquals(1, reducer.getItems().size());
@@ -1022,16 +1064,14 @@ public class TimelineReducerTest {
     @Test
     public void firstTerminalOutcomeWinsOverLaterFlip() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\""
-                + ",\"name\":\"shell\",\"title\":\"echo hi\",\"kind\":\"execute\""
-                + ",\"status\":\"failed\"}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call",
+            "toolCallId", "call_1", "name", "shell", "title", "echo hi",
+            "kind", "execute", "status", "failed")));
         TimelineReducer.Item item = reducer.getItems().get(0);
         assertEquals(TimelineReducer.Status.FAILED, item.status);
 
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\""
-                + ",\"status\":\"completed\"}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_1", "status", "completed")));
         assertEquals("a late completed must not flip a failed tool",
             TimelineReducer.Status.FAILED, item.status);
     }
@@ -1039,33 +1079,30 @@ public class TimelineReducerTest {
     @Test
     public void terminalStickinessAppliesToPlainToolsToo() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\""
-                + ",\"name\":\"shell\",\"title\":\"echo hi\",\"kind\":\"execute\""
-                + ",\"status\":\"completed\"}"));
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\""
-                + ",\"status\":\"in_progress\"}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call",
+            "toolCallId", "call_1", "name", "shell", "title", "echo hi",
+            "kind", "execute", "status", "completed")));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_1", "status", "in_progress")));
         assertEquals(TimelineReducer.Status.DONE, reducer.getItems().get(0).status);
     }
 
     @Test
     public void concurrentTasksAreIndependentCards() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(SUBAGENT_PENDING));
-        reducer.apply(params(SUBAGENT_IN_PROGRESS));
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_bg\""
-                + ",\"name\":\"shell\",\"title\":\"shell\",\"kind\":\"execute\""
-                + ",\"status\":\"pending\",\"rawInput\":{\"cwd\":\"/work\"}}"));
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_bg\""
-                + ",\"status\":\"in_progress\",\"kind\":\"execute\""
-                + ",\"title\":\"sleep 5\""
-                + ",\"rawInput\":{\"background\":true,\"command\":\"sleep 5\""
-                + ",\"cwd\":\"/work\"}}"));
-        reducer.apply(params(SUBAGENT_ACK));
-        reducer.apply(params(CHILD_SHELL_RUNNING));
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call",
+            "toolCallId", "call_bg", "name", "shell", "title", "shell",
+            "kind", "execute", "status", "pending",
+            "rawInput", obj("cwd", "/work"))));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_bg", "status", "in_progress",
+            "kind", "execute", "title", "sleep 5",
+            "rawInput", obj("background", true, "command", "sleep 5",
+                "cwd", "/work"))));
+        reducer.apply(subagentAck());
+        reducer.apply(childShellRunning());
 
         assertEquals(2, reducer.getItems().size());
         TimelineReducer.Item subagent = reducer.getItems().get(0);
@@ -1085,17 +1122,15 @@ public class TimelineReducerTest {
         // classification signal; it stays a plain completed tool and
         // registers no child routing.
         TimelineReducer reducer = new TimelineReducer();
-        reducer.apply(params(
-            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_x\""
-                + ",\"status\":\"completed\""
-                + ",\"content\":[{\"type\":\"content\",\"content\""
-                + ":{\"type\":\"text\",\"text\":\"The subagent is working\"}}]"
-                + ",\"rawOutput\":{\"metadata\":{\"sessionID\":\"ses_child\""
-                + ",\"status\":\"running\"}}}"));
+        reducer.apply(wrap(obj("sessionUpdate", "tool_call_update",
+            "toolCallId", "call_x", "status", "completed",
+            "content", arr(textContent("The subagent is working")),
+            "rawOutput", obj("metadata", obj(
+                "sessionID", "ses_child", "status", "running")))));
         TimelineReducer.Item item = reducer.getItems().get(0);
         assertFalse(item.task);
         assertEquals(TimelineReducer.Status.DONE, item.status);
-        reducer.apply(params(CHILD_SHELL_PENDING));
+        reducer.apply(childShellPending());
         assertEquals("unregistered child output dropped, not leaked",
             1, reducer.getItems().size());
     }
