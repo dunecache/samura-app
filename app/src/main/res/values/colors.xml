@@ -1,3 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Samura Quiet Terminal tokens (setup sequence). -->
+    <color name="samura_bg">#1d1c18</color>
+    <color name="samura_raised">#27261f</color>
+    <color name="samura_line">#35332b</color>
+    <color name="samura_ink">#e2dfd2</color>
+    <color name="samura_mute">#9b978a</color>
+    <color name="samura_leaf">#a3b588</color>
+    <color name="samura_clay">#d0a868</color>
+    <color name="samura_bad">#d58a7c</color>
 </resources>

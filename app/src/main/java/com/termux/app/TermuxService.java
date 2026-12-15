@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.StatFs;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -48,9 +49,21 @@ import com.termux.shared.shell.command.ExecutionCommand.ShellCreateMode;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
+import com.termux.app.backend.BackendListener;
+import com.termux.app.backend.BinaryProvisioner;
+import com.termux.app.backend.EnvBuilder;
+import com.termux.app.backend.ProvisioningState;
+import com.termux.app.backend.SamuraBackend;
+import com.termux.app.backend.SessionRegistry;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.TimeZone;
 
 /**
  * A service holding a list of {@link TermuxSession} in {@link TermuxShellManager#mTermuxSessions} and background {@link AppShell}
@@ -98,6 +111,201 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
      */
     private TermuxShellManager mShellManager;
 
+    /** Samura backend: owns the provisioned binary + single `opencode acp` process. */
+    private SamuraBackend mSamuraBackend;
+
+    /**
+     * Backend-owned provisioning state for the setup sequence. Built once
+     * here (service lifetime) so it exists before the backend finishes
+     * starting on its thread; the same instance is handed to the backend
+     * and fed by the provisioner's progress sink.
+     */
+    private final ProvisioningState mProvisioningState = new ProvisioningState();
+
+    /** UI-layer listener registered by whichever activity drives the backend. */
+    private volatile BackendListener mBackendDriverListener;
+
+    private final BackendListener mBackendListener = new BackendListener() {
+        @Override public void onStatus(String status) {
+            Logger.logInfo(LOG_TAG, "[samura] " + status);
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onStatus(status);
+        }
+
+        @Override public void onUpdate(JSONObject params) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onUpdate(params);
+        }
+
+        @Override public void onPermissionRequest(String requestId, String sessionId,
+                                                  JSONArray options, JSONObject raw) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onPermissionRequest(requestId, sessionId, options, raw);
+        }
+
+        @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onPromptFinished(sessionId, stopReasonOrError);
+        }
+    };
+
+    public SamuraBackend getSamuraBackend() {
+        return mSamuraBackend;
+    }
+
+    public ProvisioningState getProvisioningState() {
+        return mProvisioningState;
+    }
+
+    public void retryProvisioning() {
+        if (mSamuraBackend != null) mSamuraBackend.retryProvisioning();
+    }
+
+    /**
+     * Forwards installer bootstrap progress into the service-owned state.
+     * Guarded under the state monitor (see {@link #isBootstrapPublishablePhase()})
+     * so a stale installer event can never regress a phase the backend has
+     * already advanced (in particular READY, which only follows a
+     * successful initialize).
+     */
+    public void publishBootstrapProgress(int entriesExtracted) {
+        synchronized (mProvisioningState) {
+            if (isBootstrapPublishablePhase()) {
+                mProvisioningState.bootstrapProgress(entriesExtracted);
+            }
+        }
+    }
+
+    /** Forwards an installer bootstrap failure into the service-owned state. */
+    public void publishBootstrapFailed(String detail) {
+        synchronized (mProvisioningState) {
+            if (isBootstrapPublishablePhase()) {
+                mProvisioningState.bootstrapFailed(detail, true);
+            }
+        }
+    }
+
+    /**
+     * Forwards the installer completion edge into the service-owned state.
+     * Completion is deliberately not READY (READY only follows a successful
+     * backend initialize): from BOOTSTRAP it is mapped to PREPARING, the
+     * transition edge out of bootstrap, and is a no-op once the backend has
+     * advanced beyond BOOTSTRAP/FAILED. The backend supersedes PREPARING
+     * immediately when applicable — its download progress publishes OPENCODE_DOWNLOAD
+     * directly and a stamp-valid binary re-publishes PREPARING before spawn.
+     * Routing never depends on this.
+     */
+    public void publishBootstrapComplete() {
+        synchronized (mProvisioningState) {
+            if (isBootstrapPublishablePhase()) {
+                mProvisioningState.preparing(null);
+            }
+        }
+    }
+
+    /**
+     * Bootstrap publishes may move BOOTSTRAP or a bootstrap-origin FAILED
+     * back into a bootstrap state (bootstrap retry), but must never regress
+     * OPENCODE_DOWNLOAD, PREPARING, READY, or a backend-origin FAILED
+     * (a halted backend FAILED must not be moved to PREPARING, where no
+     * respawn would ever happen and "Try again" would disappear).
+     * Callers hold the state monitor.
+     */
+    private boolean isBootstrapPublishablePhase() {
+        ProvisioningState.Snapshot snapshot = mProvisioningState.snapshot();
+        return snapshot.phase == ProvisioningState.Phase.BOOTSTRAP
+                || (snapshot.phase == ProvisioningState.Phase.FAILED
+                        && snapshot.failedPhase == ProvisioningState.Phase.BOOTSTRAP);
+    }
+
+    public void setSamuraBackendListener(BackendListener listener) {
+        mBackendDriverListener = listener;
+    }
+
+    public List<SessionRegistry.SessionInfo> getSamuraSessions() {
+        return mSamuraBackend == null
+            ? Collections.<SessionRegistry.SessionInfo>emptyList() : mSamuraBackend.getSessions();
+    }
+
+    public String getActiveSamuraSessionId() {
+        return mSamuraBackend == null ? null : mSamuraBackend.getActiveSessionId();
+    }
+
+    /** Pending permission snapshots for (re)presentation by the driver. */
+    public List<JSONObject> getSamuraPendingPermissionSnapshots() {
+        return mSamuraBackend == null
+            ? Collections.<JSONObject>emptyList()
+            : mSamuraBackend.pendingPermissionSnapshots();
+    }
+
+    public void samuraNewSession(String cwd) {
+        if (mSamuraBackend != null) mSamuraBackend.newSession(cwd);
+    }
+
+    public void samuraLoadSession(String sessionId) {
+        if (mSamuraBackend != null) mSamuraBackend.loadSession(sessionId);
+    }
+
+    public void samuraSendPrompt(String sessionId, String text) {
+        if (mSamuraBackend != null) mSamuraBackend.sendPrompt(sessionId, text);
+    }
+
+    public void samuraCancelPrompt(String sessionId) {
+        if (mSamuraBackend != null) mSamuraBackend.cancelPrompt(sessionId);
+    }
+
+    public void samuraAnswerPermission(String requestId, String optionId) {
+        if (mSamuraBackend != null) mSamuraBackend.answerPermission(requestId, optionId);
+    }
+
+    private void startSamuraBackend() {
+        if (mSamuraBackend != null) return;
+        File prefix = TermuxConstants.TERMUX_PREFIX_DIR;
+        File home = TermuxConstants.TERMUX_HOME_DIR;
+        String existingPath = System.getenv("PATH");
+        String path = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":"
+            + (existingPath != null && !existingPath.isEmpty() ? existingPath : "/system/bin");
+        EnvBuilder envBuilder = new EnvBuilder(
+            TermuxConstants.TERMUX_PREFIX_DIR_PATH,
+            TermuxConstants.TERMUX_HOME_DIR_PATH,
+            TermuxConstants.TERMUX_HOME_DIR_PATH + "/tmp",
+            TimeZone.getDefault().getID(),
+            System.getenv("LANG"), System.getenv("TERM"),
+            com.termux.BuildConfig.VERSION_NAME, System.getenv("ANDROID_ROOT"), path);
+        SessionRegistry registry = new SessionRegistry(new SessionRegistry.StringStore() {
+            @Override public String get(String key) {
+                return getSharedPreferences("samura-sessions", MODE_PRIVATE).getString(key, null);
+            }
+
+            @Override public void put(String key, String value) {
+                android.content.SharedPreferences.Editor e =
+                    getSharedPreferences("samura-sessions", MODE_PRIVATE).edit();
+                if (value == null) e.remove(key); else e.putString(key, value);
+                e.apply();
+            }
+        });
+        registry.load();
+        final File runtimeRoot = new File(getFilesDir(), "opencode");
+        BinaryProvisioner provisioner = new BinaryProvisioner(
+            runtimeRoot,
+            com.termux.BuildConfig.SAMURA_OPENCODE_VERSION,
+            com.termux.BuildConfig.SAMURA_OPENCODE_URL,
+            com.termux.BuildConfig.SAMURA_OPENCODE_SHA256,
+            mBackendListener,
+            Build.VERSION.SDK_INT,
+            new java.util.function.LongSupplier() {
+                @Override public long getAsLong() {
+                    // Probe the files dir (always exists), not the runtime
+                    // root, which may not have been created yet.
+                    return new StatFs(getFilesDir().getPath()).getAvailableBytes();
+                }
+            });
+        provisioner.setProgressSink((d, t) -> mProvisioningState.downloadProgress(d, t));
+        mSamuraBackend = SamuraBackend.create(envBuilder, prefix, home, provisioner,
+            mBackendListener, registry, mProvisioningState);
+        mSamuraBackend.start();
+    }
+
     /** The wake lock and wifi lock are always acquired and released together. */
     private PowerManager.WakeLock mWakeLock;
     private WifiManager.WifiLock mWifiLock;
@@ -120,6 +328,18 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         runStartForeground();
 
         SystemEventReceiver.registerPackageUpdateEvents(this);
+
+        // Backend start can block (second stage, binary download): never run it
+        // on the service main thread from onCreate.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    startSamuraBackend();
+                } catch (Exception e) {
+                    Logger.logStackTraceWithMessage(LOG_TAG, "Failed to start Samura backend", e);
+                }
+            }
+        }, "samura-backend-start").start();
     }
 
     @SuppressLint("Wakelock")
@@ -168,6 +388,20 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     @Override
     public void onDestroy() {
         Logger.logVerbose(LOG_TAG, "onDestroy");
+
+        if (mSamuraBackend != null) {
+            final SamuraBackend backend = mSamuraBackend;
+            mSamuraBackend = null;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        backend.stop();
+                    } catch (Exception e) {
+                        Logger.logStackTraceWithMessage(LOG_TAG, "Failed to stop Samura backend", e);
+                    }
+                }
+            }, "samura-backend-stop").start();
+        }
 
         TermuxShellUtils.clearTermuxTMPDIR(true);
 

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 
 <!DOCTYPE resources [
-    <!ENTITY TERMUX_PACKAGE_NAME "com.termux">
-    <!ENTITY TERMUX_APP_NAME "Termux">
+    <!ENTITY TERMUX_PACKAGE_NAME "dev.samura">
+    <!ENTITY TERMUX_APP_NAME "Samura">
     <!ENTITY TERMUX_API_APP_NAME "Termux:API">
     <!ENTITY TERMUX_BOOT_APP_NAME "Termux:Boot">
     <!ENTITY TERMUX_FLOAT_APP_NAME "Termux:Float">
@@ -234,5 +234,40 @@
 
     <!-- Donate Preference -->
     <string name="donate_preference_title">Donate</string>
+
+
+
+    <!-- Samura setup sequence -->
+    <string name="setup_title_setting_up">Setting up</string>
+    <string name="setup_title_preparing">Preparing OpenCode</string>
+    <string name="setup_title_failed">Couldn\'t finish setup</string>
+    <string name="setup_step_bootstrap">Bootstrap</string>
+    <string name="setup_step_opencode">OpenCode</string>
+    <string name="setup_step_ready">Ready</string>
+    <string name="setup_mark_done">✓</string>
+    <string name="setup_mark_active">●</string>
+    <string name="setup_mark_upcoming">○</string>
+    <string name="setup_detail_bootstrap">Installing bootstrap packages…</string>
+    <string name="setup_detail_preparing">Preparing OpenCode…</string>
+    <string name="setup_detail_resumes">Resumes automatically if the connection drops</string>
+    <string name="setup_detail_waiting">Waiting for connection…</string>
+    <string name="setup_detail_download_verification_failed">Download verification failed — retrying</string>
+    <string name="setup_detail_bootstrap_failed">Bootstrap couldn\'t be installed. Try again.</string>
+    <string name="setup_detail_failed">Something went wrong during setup.</string>
+    <string name="setup_bytes_format">%1$d / %2$d MB</string>
+    <string name="setup_retry">Try again</string>
+    <string name="setup_exit">Exit</string>
+
+    <!-- Samura home screen -->
+    <string name="home_empty_heading">What should we work on?</string>
+    <string name="home_empty_sub">Describe a task below.</string>
+    <string name="home_composer_hint">Add a note for the agent</string>
+    <string name="home_mode_build">Build</string>
+    <string name="home_mode_plan">Plan</string>
+    <string name="home_model_default">Default model</string>
+    <string name="home_effort_max">max</string>
+    <string name="home_sessions_title">Sessions</string>
+    <string name="home_context_title">Context</string>
+    <string name="home_new_session">New session</string>
 
 </resources>

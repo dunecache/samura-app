@@ -1,0 +1,645 @@
+package com.termux.app.backend;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.io.Writer;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.function.Consumer;
+
+/**
+ * Composition root for the Samura backend: startup sweep, bootstrap
+ * second stage, provisioning of the bionic {@code opencode} binary into
+ * app storage, and exactly one service-owned {@code opencode acp}
+ * process (restarted by a watcher when it dies). This is the surface a
+ * future UI drives; it knows nothing about Views or terminals.
+ */
+public final class SamuraBackend {
+
+    /** Floor between provisioning attempts: a failed download must never
+     *  tight-loop a metered connection (design §3). */
+    public static final long DEFAULT_PROVISION_RETRY_MS = 60_000L;
+
+    /** Consecutive checksum failures before provisioning halts (spec §4). */
+    private static final int MAX_CONSECUTIVE_CHECKSUM_FAILURES = 3;
+
+    /** Consecutive provisioner RuntimeException failures before halting. */
+    private static final int MAX_CONSECUTIVE_PROVISION_RUNTIME_FAILURES = 3;
+
+    /** Consecutive spawn/initialize failures before provisioning halts (§4). */
+    private static final int MAX_CONSECUTIVE_INIT_FAILURES = 5;
+
+    /** Seam over {@link BinaryProvisioner} (fake in tests). */
+    public interface BinaryPort {
+        BinaryProvisioner.Result ensureInstalled();
+        void pruneOtherVersions(File keepVersionDir);
+        File runtimeRoot();
+    }
+
+    public interface AcpHandle {
+        AcpClient client();
+        boolean isAlive();
+        void destroy();
+    }
+
+    public interface AcpHandleFactory {
+        AcpHandle spawn(BackendListener listener, File binary) throws Exception;
+    }
+
+    private final BinaryPort provisioner;
+    private final ProvisioningState provisioningState;
+    private final AcpHandleFactory acpFactory;
+    private final SessionRegistry registry;
+    private static final BackendListener NOOP_LISTENER = new BackendListener() {
+        @Override public void onStatus(String status) { }
+        @Override public void onUpdate(JSONObject params) { }
+        @Override public void onPermissionRequest(String requestId, String sessionId,
+                                                  JSONArray options, JSONObject raw) { }
+        @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
+    };
+
+    private final Runnable startupSweep;
+    private final Runnable respawnSweep;
+    private final Runnable secondStageRunner;
+    private final File homeDir;
+    private final BackendListener listener;
+    private final long pollIntervalMs;
+    private final long provisionRetryMs;
+    private final Object lock = new Object();
+
+    private volatile boolean running;
+    private volatile AcpHandle handle;
+    private volatile long nextRetryAtMs;
+    private volatile boolean provisioningHalted;
+    // Both guarded by {@code lock}.
+    private int consecutiveChecksumFailures;
+    private int consecutiveProvisionRuntimeFailures;
+    private int consecutiveInitFailures;
+    private long restartDelayMs;
+    private Thread watcher;
+
+    public SamuraBackend(BinaryPort provisioner, AcpHandleFactory acpFactory,
+                         SessionRegistry registry,
+                         Runnable startupSweep, Runnable respawnSweep, Runnable secondStageRunner,
+                         File homeDir, BackendListener listener, long pollIntervalMs,
+                         ProvisioningState provisioningState) {
+        this(provisioner, acpFactory, registry, startupSweep, respawnSweep, secondStageRunner,
+            homeDir, listener, pollIntervalMs, DEFAULT_PROVISION_RETRY_MS, provisioningState);
+    }
+
+    public SamuraBackend(BinaryPort provisioner, AcpHandleFactory acpFactory,
+                         SessionRegistry registry,
+                         Runnable startupSweep, Runnable respawnSweep, Runnable secondStageRunner,
+                         File homeDir, BackendListener listener, long pollIntervalMs,
+                         long provisionRetryMs, ProvisioningState provisioningState) {
+        if (provisioner == null) {
+            throw new IllegalArgumentException("provisioner == null");
+        }
+        this.provisioner = provisioner;
+        this.provisioningState = provisioningState == null
+                ? new ProvisioningState() : provisioningState;
+        this.acpFactory = acpFactory;
+        this.registry = registry;
+        this.startupSweep = startupSweep;
+        this.respawnSweep = respawnSweep;
+        this.secondStageRunner = secondStageRunner;
+        this.homeDir = homeDir;
+        this.listener = listener == null ? NOOP_LISTENER : listener;
+        this.pollIntervalMs = pollIntervalMs;
+        this.provisionRetryMs = provisionRetryMs;
+        this.restartDelayMs = pollIntervalMs;
+    }
+
+    /**
+     * Production wiring (Android paths/processes). The provisioner is
+     * built by the service from BuildConfig pins; the sweeps here match
+     * only its provisioned runtime paths.
+     */
+    public static SamuraBackend create(final EnvBuilder envBuilder, final File prefix,
+                                       final File homeDir, final BinaryPort provisioner,
+                                       BackendListener listener,
+                                       SessionRegistry registry,
+                                       ProvisioningState provisioningState) {
+        Runnable sweep = new Runnable() {
+            @Override public void run() {
+                StartupSweep.sweepProvisioned(new File("/proc"),
+                    provisioner.runtimeRoot().getPath(),
+                    android.os.Process.myPid());
+            }
+        };
+        Runnable secondStage = new Runnable() {
+            @Override public void run() {
+                runSecondStageIfPresent(envBuilder, prefix, homeDir);
+            }
+        };
+        AcpHandleFactory factory = new AcpHandleFactory() {
+            @Override public AcpHandle spawn(BackendListener l, File binary) throws Exception {
+                return new RealAcpHandle(envBuilder, binary, homeDir, l);
+            }
+        };
+        Runnable respawnSweep = new Runnable() {
+            @Override public void run() {
+                StartupSweep.sweepProvisioned(new File("/proc"),
+                    provisioner.runtimeRoot().getPath(),
+                    android.os.Process.myPid());
+            }
+        };
+        return new SamuraBackend(provisioner, factory, registry, sweep, respawnSweep,
+            secondStage, homeDir, listener, 1000, DEFAULT_PROVISION_RETRY_MS,
+            provisioningState);
+    }
+
+    public void start() {
+        synchronized (lock) {
+            if (running) return;
+            running = true;
+        }
+        try {
+            // Fresh installs have no $HOME yet (nothing on the setup path
+            // creates it), and both the second-stage script and the acp
+            // child spawn with cwd=homeDir — ProcessBuilder.start() throws
+            // error=2 when cwd is missing, so create HOME and its tmp
+            // (the children's TMPDIR) before anything spawns.
+            homeDir.mkdirs();
+            new File(homeDir, "tmp").mkdirs();
+            startupSweep.run();
+            secondStageRunner.run();
+            spawnAndInitialize();
+            startWatcher();
+        } catch (RuntimeException e) {
+            synchronized (lock) {
+                running = false;
+            }
+            throw e;
+        }
+    }
+
+    public void stop() {
+        synchronized (lock) {
+            running = false;
+        }
+        if (watcher != null) watcher.interrupt();
+        AcpHandle h = handle;
+        handle = null;
+        if (h != null) h.destroy();
+        listener.onStatus("backend stopped");
+    }
+
+    /**
+     * Manual provisioning retry (setup-sequence "Try again"): clears the
+     * failure counters and any halt, and clears backoff. Deliberately does
+     * NOT call {@code spawnAndInitialize()} directly: the watcher is the
+     * sole respawn initiator (single-flight by construction — it invokes
+     * {@code spawnAndInitialize()} sequentially on its own thread and only
+     * when no handle is alive), so a retry requested on any thread, however
+     * often or whenever an attempt is already in flight, coalesces into
+     * the watcher's next poll instead of racing a second spawn (the
+     * provisioner's synchronized {@code ensureInstalled()} serializes
+     * provisioning only, not spawn/handle assignment). The watcher respawns
+     * on its next poll when running with no live handle. Safe to call while
+     * stopped or while a handle is alive/initializing (counters/halt still
+     * clear; no spawn is initiated from here).
+     */
+    public void retryProvisioning() {
+        synchronized (lock) {
+            consecutiveChecksumFailures = 0;
+            consecutiveProvisionRuntimeFailures = 0;
+            consecutiveInitFailures = 0;
+            provisioningHalted = false;
+            nextRetryAtMs = 0;
+            restartDelayMs = pollIntervalMs;
+        }
+    }
+
+    public List<SessionRegistry.SessionInfo> getSessions() {
+        return registry.list();
+    }
+
+    public String getActiveSessionId() {
+        return registry.getActiveId();
+    }
+
+    /**
+     * Snapshot of permission requests still awaiting an answer
+     * ([{requestId, sessionId, options, toolCall?}]) for a (re)appearing
+     * driver to re-present; empty when no ACP handle is live.
+     */
+    public List<JSONObject> pendingPermissionSnapshots() {
+        AcpHandle h = handle;
+        if (h == null || !h.isAlive()) return Collections.emptyList();
+        return h.client().pendingPermissionSnapshots();
+    }
+
+    public void newSession(String cwd) {
+        AcpHandle h = handle;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("acp not running");
+            return;
+        }
+        createNewSession(h, cwd);
+    }
+
+    public void loadSession(final String sessionId) {
+        final AcpHandle h = handle;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("acp not running");
+            return;
+        }
+        SessionRegistry.SessionInfo info = registry.get(sessionId);
+        String cwd = info != null && info.cwd != null ? info.cwd : homeDir.getPath();
+        h.client().loadSession(sessionId, cwd, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject r) {
+                synchronized (lock) {
+                    registry.setActive(sessionId);
+                    registry.save();
+                }
+            }
+        }, errorConsumer("session/load failed: "));
+    }
+
+    public void sendPrompt(final String sessionId, String text) {
+        AcpHandle h = handle;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("acp not running");
+            listener.onPromptFinished(sessionId, "acp not running");
+            return;
+        }
+        h.client().prompt(sessionId, text, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject r) {
+                listener.onPromptFinished(sessionId,
+                    r == null ? "end_turn" : r.optString("stopReason", "end_turn"));
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                String message = error == null ? "prompt error"
+                    : error.optString("message", error.toString());
+                listener.onStatus("prompt error: " + message);
+                listener.onPromptFinished(sessionId, message);
+            }
+        });
+    }
+
+    public void cancelPrompt(String sessionId) {
+        AcpHandle h = handle;
+        if (h != null) h.client().cancelSession(sessionId);
+    }
+
+    public void answerPermission(String requestId, String optionId) {
+        AcpHandle h = handle;
+        if (h != null) h.client().answerPermission(requestId, optionId);
+    }
+
+    private Consumer<JSONObject> errorConsumer(final String prefix) {
+        return new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                listener.onStatus(prefix + error.optString("message", error.toString()));
+            }
+        };
+    }
+
+    private void spawnAndInitialize() {
+        // A fresh attempt is a download attempt unless the previous one
+        // already verified a binary (PREPARING: spawn/initialize retries
+        // stay in PREPARING, spec §4 — progress must not regress the phase
+        // within such an attempt). A READY backend whose acp died starts a
+        // genuinely fresh attempt: beginDownload() must supersede READY,
+        // because provision-failure publishing (setPaused) does not change
+        // the phase and would otherwise leave a stale READY+paused state.
+        ProvisioningState.Phase phase = provisioningState.snapshot().phase;
+        if (phase != ProvisioningState.Phase.PREPARING) {
+            provisioningState.beginDownload();
+        }
+        final BinaryProvisioner.Result provisioned;
+        try {
+            provisioned = provisioner.ensureInstalled();
+        } catch (RuntimeException e) {
+            listener.onStatus("opencode provisioning failed: " + e.getMessage());
+            handleProvisionRuntimeFailure();
+            return;
+        }
+        if (provisioned == null || !provisioned.isReady()) {
+            listener.onStatus("opencode binary unavailable"
+                + (provisioned != null ? ": " + provisioned.message : ""));
+            handleProvisionFailure(provisioned);
+            return;
+        }
+        // Any READY* outcome resets the consecutive checksum and
+        // provisioner-RuntimeException counters.
+        synchronized (lock) {
+            consecutiveChecksumFailures = 0;
+            consecutiveProvisionRuntimeFailures = 0;
+        }
+        // Verified but not yet spawned/initialized.
+        provisioningState.preparing("Preparing OpenCode…");
+        final AcpHandle h;
+        try {
+            h = acpFactory.spawn(listener, provisioned.binary);
+        } catch (Exception e) {
+            listener.onStatus("acp spawn failed: " + e.getMessage());
+            handleInitFailure();
+            return;
+        }
+        synchronized (lock) {
+            if (!running) {
+                h.destroy();
+                return;
+            }
+            handle = h;
+        }
+        h.client().initialize(new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject r) {
+                synchronized (lock) {
+                    restartDelayMs = pollIntervalMs;
+                    nextRetryAtMs = 0;
+                    consecutiveChecksumFailures = 0;
+                    consecutiveProvisionRuntimeFailures = 0;
+                    consecutiveInitFailures = 0;
+                }
+                loadOrNew(h);
+                pruneOldVersions(provisioned.binary);
+                listener.onStatus("acp ready");
+                provisioningState.ready();
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                listener.onStatus("acp initialize failed: "
+                    + error.optString("message", error.toString()));
+                synchronized (lock) {
+                    if (handle == h) handle = null;
+                }
+                h.destroy();
+                handleInitFailure();
+            }
+        });
+    }
+
+    /**
+     * Publishes a paused download state without losing already-reported
+     * cumulative bytes. {@code setPaused} alone never changes the phase, so
+     * when this attempt entered from PREPARING (the entry guard in
+     * {@code spawnAndInitialize} skipped {@code beginDownload()}) and the
+     * provisioner then failed before any progress, the phase must first be
+     * moved to OPENCODE_DOWNLOAD — otherwise the snapshot wedges at
+     * PREPARING+paused. When the phase is already OPENCODE_DOWNLOAD (the
+     * normal entry/progress case) {@code beginDownload()} is skipped so the
+     * paused snapshot keeps its bytesDownloaded/totalBytes.
+     */
+    private void publishPausedDownload(String detail) {
+        if (provisioningState.snapshot().phase
+                != ProvisioningState.Phase.OPENCODE_DOWNLOAD) {
+            provisioningState.beginDownload();
+        }
+        provisioningState.setPaused(true, detail);
+    }
+
+    /**
+     * Counts a provisioner RuntimeException like a checksum failure: the
+     * first failures publish a paused download and retry on the 60 s
+     * floor, but the streak is bounded — at the bound auto-retries halt
+     * (same shape as the checksum bound) instead of retrying forever.
+     */
+    private void handleProvisionRuntimeFailure() {
+        boolean halted;
+        synchronized (lock) {
+            consecutiveProvisionRuntimeFailures++;
+            halted = consecutiveProvisionRuntimeFailures
+                    >= MAX_CONSECUTIVE_PROVISION_RUNTIME_FAILURES;
+            if (halted) provisioningHalted = true;
+        }
+        if (halted) {
+            provisioningState.failed("OpenCode download keeps failing", true);
+        } else {
+            publishPausedDownload("Waiting for connection…");
+            scheduleProvisionRetry();
+        }
+    }
+
+    /**
+     * Publishes a FAILED provisioner outcome into the provisioning state
+     * (spec §4) and schedules the next attempt, halting auto-retries when
+     * a bound is reached. The halt flag is set before FAILED is published
+     * so observers reacting to FAILED (e.g. retryProvisioning) and the
+     * watcher both see a consistent state.
+     */
+    private void handleProvisionFailure(BinaryProvisioner.Result provisioned) {
+        BinaryProvisioner.Result.FailureKind kind = provisioned != null
+                && provisioned.failureKind != null
+                ? provisioned.failureKind
+                : BinaryProvisioner.Result.FailureKind.NONE;
+        switch (kind) {
+            case CHECKSUM: {
+                boolean halted;
+                synchronized (lock) {
+                    consecutiveChecksumFailures++;
+                    halted = consecutiveChecksumFailures
+                            >= MAX_CONSECUTIVE_CHECKSUM_FAILURES;
+                    if (halted) provisioningHalted = true;
+                }
+                if (halted) {
+                    provisioningState.failed(
+                            "Download keeps failing verification", true);
+                } else {
+                    publishPausedDownload(
+                            "Download verification failed — retrying");
+                    scheduleProvisionRetry();
+                }
+                break;
+            }
+            case TERMINAL: {
+                synchronized (lock) {
+                    provisioningHalted = true;
+                }
+                provisioningState.failed(provisioned.message, true);
+                break;
+            }
+            case EXTRACT: {
+                publishPausedDownload(provisioned.message != null
+                        ? provisioned.message : "Waiting for connection…");
+                scheduleProvisionRetry();
+                break;
+            }
+            case DOWNLOAD:
+            case NONE:
+            default: {
+                // NONE here means an unspecified FAILED outcome (or a null
+                // result): treat it as a transient download pause.
+                publishPausedDownload("Waiting for connection…");
+                scheduleProvisionRetry();
+                break;
+            }
+        }
+    }
+
+    /**
+     * Counts a spawn/initialize failure; at the bound, halts auto-retries
+     * and publishes FAILED. Below the bound the existing backoff applies.
+     */
+    private void handleInitFailure() {
+        boolean halted;
+        synchronized (lock) {
+            consecutiveInitFailures++;
+            halted = consecutiveInitFailures >= MAX_CONSECUTIVE_INIT_FAILURES;
+            if (halted) provisioningHalted = true;
+        }
+        if (halted) {
+            provisioningState.failed("OpenCode keeps failing to start", true);
+        } else {
+            scheduleRetry();
+        }
+    }
+
+    private void scheduleRetry() {
+        synchronized (lock) {
+            nextRetryAtMs = System.currentTimeMillis() + restartDelayMs;
+            restartDelayMs = Math.min(restartDelayMs * 2, 30000L);
+        }
+    }
+
+    /** Provisioning failures retry on the 60 s floor, not the acp backoff. */
+    private void scheduleProvisionRetry() {
+        synchronized (lock) {
+            nextRetryAtMs = System.currentTimeMillis() + provisionRetryMs;
+            restartDelayMs = Math.max(restartDelayMs, provisionRetryMs);
+        }
+    }
+
+    /** Best-effort: keep only the just-initialized version on disk. */
+    private void pruneOldVersions(File binary) {
+        if (binary == null) return;
+        File binDir = binary.getParentFile();
+        File versionDir = binDir == null ? null : binDir.getParentFile();
+        if (versionDir == null) return;
+        try {
+            provisioner.pruneOtherVersions(versionDir);
+        } catch (RuntimeException ignored) {
+            // Pruning must never fail an otherwise-ready backend.
+        }
+    }
+
+    private void loadOrNew(final AcpHandle h) {
+        String active = registry.getActiveId();
+        SessionRegistry.SessionInfo info = active == null ? null : registry.get(active);
+        if (info != null) {
+            h.client().loadSession(active, info.cwd, new Consumer<JSONObject>() {
+                @Override public void accept(JSONObject r) { }
+            }, new Consumer<JSONObject>() {
+                @Override public void accept(JSONObject e) {
+                    createNewSession(h, homeDir.getPath());
+                }
+            });
+        } else {
+            createNewSession(h, homeDir.getPath());
+        }
+    }
+
+    private void createNewSession(final AcpHandle h, final String cwd) {
+        h.client().newSession(cwd, new Consumer<String>() {
+            @Override public void accept(String sessionId) {
+                synchronized (lock) {
+                    if (handle != h) return;
+                    registry.put(new SessionRegistry.SessionInfo(sessionId, cwd, null));
+                    registry.setActive(sessionId);
+                    registry.save();
+                }
+            }
+        }, errorConsumer("session/new failed: "));
+    }
+
+    private void startWatcher() {
+        watcher = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running) {
+                    try {
+                        Thread.sleep(pollIntervalMs);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                    AcpHandle h = handle;
+                    if (running && (h == null || !h.isAlive())) {
+                        if (provisioningHalted) continue;
+                        if (System.currentTimeMillis() < nextRetryAtMs) continue;
+                        synchronized (lock) {
+                            if (handle == h) handle = null;
+                        }
+                        respawnSweep.run();
+                        spawnAndInitialize();
+                    }
+                }
+            }
+        }, "samura-acp-watcher");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
+    private static void runSecondStageIfPresent(EnvBuilder envBuilder, File prefix, File homeDir) {
+        File script = new File(prefix, "etc/profile.d/01-termux-bootstrap-second-stage-fallback.sh");
+        if (!script.isFile()) return;
+        try {
+            ManagedProcess p = ManagedProcess.start(
+                Arrays.asList(new File(prefix, "bin/sh").getPath(), script.getPath()),
+                envBuilder.bionicEnv(envBuilder.baseEnv()), homeDir,
+                new ManagedProcess.LineListener() {
+                    @Override public void onLine(String line) { appendLine(homeDir, "second-stage.log", line); }
+                },
+                new ManagedProcess.LineListener() {
+                    @Override public void onLine(String line) { appendLine(homeDir, "second-stage.log", line); }
+                });
+            p.waitFor(120_000);
+            if (p.isAlive()) p.destroyGracefully(2000);
+        } catch (Exception ignored) {
+        }
+    }
+
+    static synchronized void appendLine(File homeDir, String fileName, String line) {
+        try {
+            File dir = new File(homeDir, "tmp");
+            dir.mkdirs();
+            File log = new File(dir, fileName);
+            if (log.isFile() && log.length() > 1_048_576L) {
+                new java.io.FileOutputStream(log, false).close();
+            }
+            Writer w = new FileWriter(log, true);
+            w.write(line + "\n");
+            w.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    static final class RealAcpHandle implements AcpHandle {
+        private final ManagedProcess process;
+        private final AcpTransport transport;
+        private final AcpClient client;
+
+        RealAcpHandle(EnvBuilder envBuilder, File binary, final File homeDir,
+                      BackendListener listener) throws IOException {
+            // Bionic binary: plain exec via the system linker; the crhandler
+            // shim resolves through the binary's $ORIGIN/../lib/opencode
+            // RUNPATH, so the child env stays plain bionic (no preload,
+            // no proxy vars, no musl library path).
+            process = ManagedProcess.startAttached(
+                Arrays.asList(binary.getPath(), "acp"),
+                envBuilder.bionicEnv(envBuilder.baseEnv()), homeDir,
+                new ManagedProcess.LineListener() {
+                    @Override public void onLine(String line) {
+                        appendLine(homeDir, "acp.log", line);
+                    }
+                });
+            transport = new AcpTransport(process.stdout(), process.stdin());
+            client = new AcpClient(transport, listener);
+            transport.start();
+        }
+
+        @Override public AcpClient client() { return client; }
+        @Override public boolean isAlive() { return process.isAlive(); }
+        @Override public void destroy() {
+            transport.close();
+            process.destroyGracefully(2000);
+        }
+    }
+}

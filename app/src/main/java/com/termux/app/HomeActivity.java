@@ -1,0 +1,1512 @@
+package com.termux.app;
+
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
+
+import com.google.android.material.bottomsheet.BottomSheetDialog;
+import com.termux.R;
+import com.termux.app.backend.BackendListener;
+import com.termux.app.backend.SessionRegistry;
+import com.termux.app.home.RingView;
+import com.termux.app.home.PendingPermissions;
+import com.termux.app.home.StepDotView;
+import com.termux.app.home.TimelineReducer;
+import com.termux.shared.logger.Logger;
+import com.termux.shared.termux.TermuxConstants;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Samura home screen: the conversation surface recreated from
+ * {@code mockup.html} (Quiet Terminal) over the ACP backend. Plain
+ * framework Views, no Compose. The {@code TermuxService} is bound
+ * mirroring {@link TermuxActivity}; backend callbacks are marshalled to
+ * the main thread. Launch always creates a fresh session (design §2.1);
+ * previous sessions are reached from the sessions sheet.
+ */
+public final class HomeActivity extends AppCompatActivity implements ServiceConnection {
+
+    private static final String LOG_TAG = "HomeActivity";
+    private static final int POLL_INTERVAL_MS = 300;
+    private static final int POLL_MAX_ATTEMPTS = 50; // ~15 s fast window
+    private static final int POLL_SLOW_INTERVAL_MS = 2000;
+    private static final Typeface MEDIUM =
+        Typeface.create("sans-serif-medium", Typeface.NORMAL);
+
+    private static final class PendingPermission {
+        final String requestId;
+        View cardView;
+        boolean answered;
+        PendingPermission(String requestId) { this.requestId = requestId; }
+    }
+
+    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private final TimelineReducer mReducer = new TimelineReducer();
+    private final Set<String> mExpandedThoughts = new HashSet<>();
+    private final List<PendingPermission> mPendingPermissions = new ArrayList<>();
+    private final PendingPermissions mPermissionIds = new PendingPermissions();
+
+    private TermuxService mService;
+    private boolean mServiceBindRequested;
+    private boolean mResumed;
+    private boolean mListenerRegistered;
+    private boolean mSessionInitDone;
+
+    private String mActiveSessionId;
+    private boolean mInFlight;
+    private boolean mPolling;
+    private String mPollPreviousId;
+    private int mPollAttempts;
+    private String mLastStatus = "";
+    private boolean mEarlierExpanded;
+    private boolean mStopped;
+    private String mPollSuccessToast;
+    private final Set<String> mHiddenActionRows = new HashSet<>();
+    private final Set<String> mExpandedShells = new HashSet<>();
+    private View mKeysExtra;
+
+    private TextView mSessionsButton;
+    private TextView mTitleText;
+    private TextView mStatusText;
+    private RingView mRing;
+    private TextView mRingText;
+    private ScrollView mScrollView;
+    private View mEmptyState;
+    private LinearLayout mTimelineContainer;
+    private LinearLayout mPermissionContainer;
+    private HorizontalScrollView mSlashScroll;
+    private LinearLayout mSlashRow;
+    private EditText mInput;
+    private TextView mSendButton;
+    private TextView mModeChip;
+    private ViewGroup mScrollContent;
+    private TextView mSessionHeading;
+    private TextView mSessionSub;
+    private LinearLayout mFooter;
+    private TextView mToast;
+
+    private int mBgColor;
+    private int mRaisedColor;
+    private int mLineColor;
+    private int mInkColor;
+    private int mMuteColor;
+    private int mLeafColor;
+    private int mClayColor;
+    private int mBadColor;
+
+    private final Runnable mPollRunnable = new Runnable() {
+        @Override public void run() {
+            if (mService == null || isFinishing() || isDestroyed()) {
+                mPolling = false;
+                return;
+            }
+            String current = mService.getActiveSamuraSessionId();
+            if (current != null
+                    && (mPollPreviousId == null || !current.equals(mPollPreviousId))) {
+                mActiveSessionId = current;
+                mPolling = false;
+                // Anything streamed in while the active id was unknown
+                // may belong to the previous session: start clean.
+                resetTimelineState();
+                mReducer.setSessionId(current);
+                updateHeaderTitle();
+                updateComposerState();
+                updateStatusSubline();
+                if (mPollSuccessToast != null) {
+                    String message = mPollSuccessToast;
+                    mPollSuccessToast = null;
+                    showToast(message);
+                }
+                return;
+            }
+            mPollAttempts++;
+            if (mPollAttempts >= POLL_MAX_ATTEMPTS) {
+                if (mActiveSessionId == null) {
+                    // Fast window exhausted with no session adopted: do
+                    // not wedge the composer forever. The backend is the
+                    // sole session creator (loadOrNew on every initialize/
+                    // respawn), so keep discovering at a slow cadence
+                    // until it creates/loads a session this poll can
+                    // adopt (success path above clears mPolling). Pure
+                    // discovery avoids racing a duplicate session/new
+                    // against the backend's in-flight loadOrNew.
+                    mMainHandler.postDelayed(this, POLL_SLOW_INTERVAL_MS);
+                    return;
+                }
+                mPolling = false;
+                mPollSuccessToast = null;
+                updateComposerState();
+                updateStatusSubline();
+                return;
+            }
+            mMainHandler.postDelayed(this, POLL_INTERVAL_MS);
+        }
+    };
+
+    private final Runnable mEndLoadRunnable = new Runnable() {
+        @Override public void run() {
+            if (mReducer.isLoadMode()) {
+                mReducer.setLoadMode(false);
+                renderTimeline();
+            }
+        }
+    };
+
+    private final Runnable mToastRunnable = new Runnable() {
+        @Override public void run() {
+            if (mToast != null) mToast.setVisibility(View.GONE);
+        }
+    };
+
+    private final BackendListener mBackendListener = new BackendListener() {
+        @Override public void onStatus(final String status) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    mLastStatus = status == null ? "" : status;
+                    updateStatusSubline();
+                }
+            });
+        }
+
+        @Override public void onUpdate(final JSONObject params) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Session isolation: drop other sessions' streams
+                    // (the reducer re-checks against its bound session).
+                    String updateSessionId = params == null ? ""
+                        : params.optString("sessionId", "");
+                    if (mActiveSessionId != null && !updateSessionId.isEmpty()
+                            && !updateSessionId.equals(mActiveSessionId)) return;
+                    mReducer.apply(params);
+                    renderTimeline();
+                    updateRing();
+                    updateSlashRow();
+                    if (mReducer.isLoadMode()) scheduleEndLoadWatch();
+                }
+            });
+        }
+
+        @Override public void onPermissionRequest(final String requestId, String sessionId,
+                                                  final JSONArray options, final JSONObject raw) {
+            final String permissionSessionId = sessionId;
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    if (mActiveSessionId != null && permissionSessionId != null
+                            && !permissionSessionId.isEmpty()
+                            && !permissionSessionId.equals(mActiveSessionId)) return;
+                    addPermissionCard(requestId, options, raw);
+                }
+            });
+        }
+
+        @Override public void onPromptFinished(final String sessionId, String stopReasonOrError) {
+            final String reason = stopReasonOrError;
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
+                        mInFlight = false;
+                        mStopped = reason != null
+                            && reason.toLowerCase().contains("cancel");
+                        updateComposerState();
+                        updateStatusSubline();
+                        renderTimeline();
+                    }
+                }
+            });
+        }
+    };
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Logger.logDebug(LOG_TAG, "onCreate");
+
+        setContentView(R.layout.activity_home);
+
+        mBgColor = ContextCompat.getColor(this, R.color.samura_bg);
+        mRaisedColor = ContextCompat.getColor(this, R.color.samura_raised);
+        mLineColor = ContextCompat.getColor(this, R.color.samura_line);
+        mInkColor = ContextCompat.getColor(this, R.color.samura_ink);
+        mMuteColor = ContextCompat.getColor(this, R.color.samura_mute);
+        mLeafColor = ContextCompat.getColor(this, R.color.samura_leaf);
+        mClayColor = ContextCompat.getColor(this, R.color.samura_clay);
+        mBadColor = ContextCompat.getColor(this, R.color.samura_bad);
+
+        mSessionsButton = findViewById(R.id.home_sessions_button);
+        mTitleText = findViewById(R.id.home_title);
+        mStatusText = findViewById(R.id.home_status);
+        mRing = findViewById(R.id.home_ring);
+        mRingText = findViewById(R.id.home_ring_text);
+        mScrollView = findViewById(R.id.home_scroll);
+        mEmptyState = findViewById(R.id.home_empty_state);
+        mTimelineContainer = findViewById(R.id.home_timeline);
+        mPermissionContainer = findViewById(R.id.home_permission_container);
+        mSlashScroll = findViewById(R.id.home_slash_scroll);
+        mSlashRow = findViewById(R.id.home_slash_row);
+        mInput = findViewById(R.id.home_input);
+        mSendButton = findViewById(R.id.home_send_button);
+        mModeChip = findViewById(R.id.home_mode_chip);
+        mScrollContent = findViewById(R.id.home_scroll_content);
+        mSessionHeading = findViewById(R.id.home_session_heading);
+        mSessionSub = findViewById(R.id.home_session_sub);
+        mFooter = findViewById(R.id.home_footer);
+        mToast = findViewById(R.id.home_toast);
+
+        mSessionsButton.setText("\u2261");
+        mTitleText.setTypeface(MEDIUM);
+        mRingText.setTypeface(MEDIUM);
+        mSessionHeading.setTypeface(MEDIUM);
+        if (mEmptyState instanceof ViewGroup
+                && ((ViewGroup) mEmptyState).getChildCount() > 0) {
+            View firstChild = ((ViewGroup) mEmptyState).getChildAt(0);
+            if (firstChild instanceof TextView) {
+                ((TextView) firstChild).setTypeface(MEDIUM);
+            }
+        }
+        mSessionHeading.setLetterSpacing(-0.01f);
+        mSessionHeading.setLineSpacing(0f, 1.3f);
+        if (mScrollContent != null) mScrollContent.setClipChildren(false);
+        mTimelineContainer.setClipChildren(false);
+        mSessionsButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showSessionsSheet(); }
+        });
+        findViewById(R.id.home_ring_button).setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showContextSheet(); }
+        });
+        mSendButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onSendClicked(); }
+        });
+        // Mode chip is a static label only: Build/Plan is not wired to
+        // the backend via config options yet, so it must carry no toggle,
+        // click, focus, or button semantics (a user must not believe
+        // "Plan" makes the agent read-only while it executes writes).
+        mModeChip.setClickable(false);
+        mModeChip.setFocusable(false);
+        mModeChip.setOnClickListener(null);
+        mInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable s) { updateSlashRow(); }
+        });
+        mInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    onSendClicked();
+                    return true;
+                }
+                return false;
+            }
+        });
+
+        renderTimeline();
+        updateRing();
+        updateHeaderTitle();
+        updateComposerState();
+        updateStatusSubline();
+        mFooter.addView(buildKeysRow());
+        ensureServiceBound();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        mResumed = true;
+        tryRegisterListener();
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        mResumed = false;
+        clearListener();
+    }
+
+    @Override
+    public void onDestroy() {
+        Logger.logDebug(LOG_TAG, "onDestroy");
+        mMainHandler.removeCallbacksAndMessages(null);
+        clearListener();
+        if (mServiceBindRequested) {
+            try {
+                unbindService(this);
+            } catch (Exception e) {
+                // ignore: never bound or already disconnected.
+            }
+            mServiceBindRequested = false;
+        }
+        mService = null;
+        super.onDestroy();
+    }
+
+    @Override
+    public void onServiceConnected(ComponentName name, IBinder service) {
+        Logger.logDebug(LOG_TAG, "onServiceConnected");
+        mService = ((TermuxService.LocalBinder) service).service;
+        tryRegisterListener();
+        handleSessionOnConnect();
+    }
+
+    @Override
+    public void onServiceDisconnected(ComponentName name) {
+        Logger.logDebug(LOG_TAG, "onServiceDisconnected");
+        mService = null;
+        mListenerRegistered = false;
+        updateComposerState();
+    }
+
+    private void ensureServiceBound() {
+        if (mServiceBindRequested) return;
+        try {
+            Intent serviceIntent = new Intent(this, TermuxService.class);
+            startService(serviceIntent);
+            if (!bindService(serviceIntent, this, 0))
+                throw new RuntimeException("bindService() failed");
+            mServiceBindRequested = true;
+        } catch (Exception e) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "HomeActivity failed to start TermuxService", e);
+        }
+    }
+
+    private void tryRegisterListener() {
+        if (mService == null || !mResumed || mListenerRegistered) return;
+        mService.setSamuraBackendListener(mBackendListener);
+        mListenerRegistered = true;
+        // Requests that arrived while paused/backgrounded were dropped
+        // for this driver; re-present them from the backend snapshot
+        // (deduped by requestId in addPermissionCard).
+        presentPendingPermissionSnapshots();
+    }
+
+    private void clearListener() {
+        if (mService != null && mListenerRegistered) {
+            mService.setSamuraBackendListener(null);
+        }
+        mListenerRegistered = false;
+    }
+
+    /**
+     * Always start a fresh session on connect (design §2.1), including
+     * process-death recreation: a recreated activity has an empty
+     * reducer, so adopting the previous session would show an empty
+     * timeline with no replay. Capture the previous active id first so
+     * the poll can tell the new session apart.
+     */
+    private void handleSessionOnConnect() {
+        if (mService == null) return;
+        if (mSessionInitDone) {
+            // Reconnect after a disconnect stopped the poll (the poll
+            // runnable clears mPolling when the service vanished) while
+            // still no session was adopted: resume discovery against the
+            // originally captured previous id instead of staying wedged.
+            if (mActiveSessionId == null && !mPolling) {
+                startPollForNewSession(mPollPreviousId);
+            }
+            return;
+        }
+        mSessionInitDone = true;
+        String previous = mService.getActiveSamuraSessionId();
+        mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
+        startPollForNewSession(previous);
+    }
+
+    private void startPollForNewSession(String previousId) {
+        mPollPreviousId = previousId;
+        mPollAttempts = 0;
+        mPolling = true;
+        mMainHandler.removeCallbacks(mPollRunnable);
+        mMainHandler.postDelayed(mPollRunnable, POLL_INTERVAL_MS);
+        updateStatusSubline();
+    }
+
+    private void onSendClicked() {
+        if (mService == null) return;
+        if (mInFlight) {
+            // Stop only requests cancellation; onPromptFinished clears
+            // the in-flight state when the prompt actually ends. The
+            // running step's dot flips to the stopped state immediately,
+            // like the mockup's Stop toggle.
+            if (mActiveSessionId != null) {
+                mService.samuraCancelPrompt(mActiveSessionId);
+            }
+            mStopped = true;
+            renderTimeline();
+            return;
+        }
+        if (mActiveSessionId == null) return;
+        String text = mInput.getText().toString().trim();
+        if (text.isEmpty()) return;
+        mMainHandler.removeCallbacks(mEndLoadRunnable);
+        if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
+        mStopped = false;
+        mReducer.appendLocalUser(text);
+        renderTimeline();
+        mInFlight = true;
+        updateComposerState();
+        updateStatusSubline();
+        mInput.setText("");
+        mService.samuraSendPrompt(mActiveSessionId, text);
+    }
+
+    private void updateComposerState() {
+        boolean hasSession = mActiveSessionId != null && mService != null;
+        mInput.setEnabled(hasSession && !mInFlight);
+        mSendButton.setEnabled(hasSession);
+        mSendButton.setAlpha(hasSession ? 1f : 0.4f);
+        mSendButton.setText(mInFlight ? "\u25a0" : "\u2191");
+        mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
+    }
+
+    private String currentStatusText() {
+        if (mInFlight) return "Working";
+        if (!mLastStatus.isEmpty()) return mLastStatus;
+        if (mPolling || mActiveSessionId == null) return "Starting session";
+        return "Idle";
+    }
+
+    private void updateStatusSubline() {
+        mStatusText.setText(currentStatusText());
+        updateHeadingBlock();
+    }
+
+    /** Mockup h2 block: shown only when the registry knows a real
+     *  session title and the timeline has content. Heading is the
+     *  session title; sub is the last backend status when present. */
+    private void updateHeadingBlock() {
+        String title = registryTitle(mActiveSessionId);
+        int total = mReducer.getItems().size() + mReducer.getEarlierItems().size();
+        boolean show = title != null && total > 0;
+        mSessionHeading.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) mSessionHeading.setText(title);
+        boolean showSub = show && !mLastStatus.isEmpty();
+        mSessionSub.setVisibility(showSub ? View.VISIBLE : View.GONE);
+        if (showSub) mSessionSub.setText(mLastStatus);
+    }
+
+    private String registryTitle(String sessionId) {
+        if (mService == null || sessionId == null) return null;
+        List<SessionRegistry.SessionInfo> sessions = mService.getSamuraSessions();
+        if (sessions == null) return null;
+        for (SessionRegistry.SessionInfo info : sessions) {
+            if (sessionId.equals(info.sessionId)
+                    && info.title != null && !info.title.isEmpty()) {
+                return info.title;
+            }
+        }
+        return null;
+    }
+
+    private String nameForSession(String sessionId) {
+        String title = registryTitle(sessionId);
+        if (title != null) return title;
+        return sessionId == null ? "Session" : shortSessionId(sessionId);
+    }
+
+    private void updateHeaderTitle() {
+        mTitleText.setText(nameForSession(mActiveSessionId));
+        updateHeadingBlock();
+    }
+
+    private static String shortSessionId(String sessionId) {
+        return sessionId.length() > 14 ? sessionId.substring(0, 14) : sessionId;
+    }
+
+    private void updateRing() {
+        long used = mReducer.getUsageUsed();
+        long size = mReducer.getUsageSize();
+        mRing.setUsage(used, size);
+        if (size > 0) {
+            long percent = Math.round(100.0 * used / size);
+            if (percent < 0) percent = 0;
+            if (percent > 100) percent = 100;
+            mRingText.setText(percent + "%");
+        } else {
+            mRingText.setText("\u2014");
+        }
+    }
+
+    private void updateSlashRow() {
+        String text = mInput.getText() == null ? "" : mInput.getText().toString();
+        List<String> commands = mReducer.getAvailableCommands();
+        mSlashRow.removeAllViews();
+        if (!text.startsWith("/") || commands.isEmpty()) {
+            mSlashScroll.setVisibility(View.GONE);
+            return;
+        }
+        for (String name : commands) {
+            mSlashRow.addView(makeSlashButton(name));
+        }
+        mSlashScroll.setVisibility(View.VISIBLE);
+    }
+
+    private TextView makeSlashButton(final String name) {
+        TextView button = makeText("/" + name, 12f, mInkColor);
+        button.setTypeface(Typeface.MONOSPACE);
+        button.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        button.setPadding(dp(12), dp(8), dp(12), dp(8));
+        button.setMinimumHeight(dp(44));
+        button.setGravity(Gravity.CENTER);
+        button.setClickable(true);
+        button.setFocusable(true);
+        LinearLayout.LayoutParams params =
+            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(0, 0, dp(6), 0);
+        button.setLayoutParams(params);
+        button.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String value = "/" + name;
+                mInput.setText(value);
+                mInput.setSelection(value.length());
+            }
+        });
+        return button;
+    }
+
+    private void renderTimeline() {
+        boolean wasAtBottom = !mScrollView.canScrollVertically(1);
+        List<TimelineReducer.Item> items = mReducer.getItems();
+        List<TimelineReducer.Item> earlier = mReducer.getEarlierItems();
+        mTimelineContainer.removeAllViews();
+        boolean empty = items.isEmpty() && earlier.isEmpty();
+        mEmptyState.setVisibility(empty ? View.VISIBLE : View.GONE);
+        mTimelineContainer.setVisibility(empty ? View.GONE : View.VISIBLE);
+        if (!earlier.isEmpty()) {
+            mTimelineContainer.addView(buildEarlierFold(earlier, !items.isEmpty()));
+        }
+        buildTimelineItems(items, mTimelineContainer, true);
+        updateHeadingBlock();
+        if (wasAtBottom && !empty) {
+            mScrollView.post(new Runnable() {
+                @Override public void run() {
+                    mScrollView.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
+    }
+
+    /** Folded replay history (mockup details/summary): a mute 44dp
+     *  summary row that expands to reveal the load-replay items. */
+    private View buildEarlierFold(List<TimelineReducer.Item> earlier, boolean hasLive) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setClipChildren(false);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.HORIZONTAL);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setMinimumHeight(dp(44));
+        summary.setClickable(true);
+        summary.setFocusable(true);
+        summary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView label = makeText("Earlier: " + earlier.size() + " updates", 14f, mMuteColor);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        summary.addView(label);
+
+        final TextView chevron = makeText(mEarlierExpanded ? "\u2304" : "\u203a", 18f, mMuteColor);
+        chevron.setGravity(Gravity.CENTER);
+        chevron.setMinimumWidth(dp(44));
+        chevron.setMinimumHeight(dp(44));
+        summary.addView(chevron);
+        column.addView(summary);
+
+        final LinearLayout expandedItems = new LinearLayout(this);
+        expandedItems.setOrientation(LinearLayout.VERTICAL);
+        expandedItems.setClipChildren(false);
+        expandedItems.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
+        buildTimelineItems(earlier, expandedItems, !hasLive);
+        column.addView(expandedItems);
+
+        summary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mEarlierExpanded = !mEarlierExpanded;
+                expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
+                chevron.setText(mEarlierExpanded ? "\u2304" : "\u203a");
+            }
+        });
+        return column;
+    }
+
+    /** Renders a timeline list, collapsing consecutive execute-kind
+     *  tool items into one "Shell activity" fold (mockup.html:127). */
+    private void buildTimelineItems(List<TimelineReducer.Item> items,
+                                    LinearLayout parent, boolean markLastOverall) {
+        int i = 0;
+        while (i < items.size()) {
+            TimelineReducer.Item item = items.get(i);
+            if (isShellItem(item)) {
+                List<TimelineReducer.Item> run = new ArrayList<>();
+                while (i < items.size() && isShellItem(items.get(i))) {
+                    run.add(items.get(i));
+                    i++;
+                }
+                parent.addView(buildShellFold(run));
+            } else {
+                parent.addView(buildItemView(item, markLastOverall && i == items.size() - 1));
+                i++;
+            }
+        }
+    }
+
+    private boolean isShellItem(TimelineReducer.Item item) {
+        return item.kind == TimelineReducer.Kind.TOOL
+            && ("execute".equals(item.toolKind) || "shell".equals(item.toolName));
+    }
+
+    private String shellKey(TimelineReducer.Item item) {
+        if (item.id != null && !item.id.isEmpty()) return item.id;
+        return "shell-" + System.identityHashCode(item);
+    }
+
+    /** Shell-activity fold: mute summary row expanding to mono
+     *  command/output lines on the raised block. */
+    private View buildShellFold(List<TimelineReducer.Item> run) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setClipChildren(false);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.HORIZONTAL);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setMinimumHeight(dp(44));
+        summary.setClickable(true);
+        summary.setFocusable(true);
+        summary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView label = makeText("Shell activity", 14f, mMuteColor);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        summary.addView(label);
+
+        final TimelineReducer.Item first = run.get(0);
+        final String key = shellKey(first);
+        final boolean expanded = mExpandedShells.contains(key);
+        final TextView chevron = makeText(expanded ? "\u2304" : "\u203a", 18f, mMuteColor);
+        chevron.setGravity(Gravity.CENTER);
+        chevron.setMinimumWidth(dp(44));
+        chevron.setMinimumHeight(dp(44));
+        summary.addView(chevron);
+        column.addView(summary);
+
+        StringBuilder lines = new StringBuilder();
+        for (TimelineReducer.Item item : run) {
+            String title = !nullToEmpty(item.title).isEmpty() ? item.title
+                : (!nullToEmpty(item.toolName).isEmpty() ? item.toolName : "shell");
+            if (lines.length() > 0) lines.append('\n');
+            lines.append("$ ").append(title);
+            String output = nullToEmpty(item.body).trim();
+            if (!output.isEmpty()) lines.append('\n').append(output);
+        }
+        final TextView body = makeText(lines.toString(), 12f, mInkColor);
+        body.setTypeface(Typeface.MONOSPACE);
+        body.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        body.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bodyParams.setMargins(0, 0, 0, dp(8));
+        body.setLayoutParams(bodyParams);
+        body.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        column.addView(body);
+
+        summary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean nowExpanded = !mExpandedShells.contains(key);
+                if (nowExpanded) {
+                    mExpandedShells.add(key);
+                } else {
+                    mExpandedShells.remove(key);
+                }
+                body.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
+                chevron.setText(nowExpanded ? "\u2304" : "\u203a");
+            }
+        });
+        return column;
+    }
+
+    private View buildItemView(TimelineReducer.Item item, boolean isLast) {
+        switch (item.kind) {
+            case USER:
+                return buildUserView(item);
+            case AGENT:
+                return buildAgentView(item);
+            case THOUGHT:
+                return buildThoughtView(item);
+            case TOOL:
+            default:
+                return buildToolView(item, isLast);
+        }
+    }
+
+    private View buildUserView(TimelineReducer.Item item) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.setPadding(0, dp(8), 0, dp(8));
+
+        TextView bubble = makeText(nullToEmpty(item.body), 14f, mInkColor);
+        bubble.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sent_background));
+        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.gravity = Gravity.END;
+        params.setMargins(dp(40), 0, 0, 0);
+        bubble.setLayoutParams(params);
+        row.addView(bubble);
+        return row;
+    }
+
+    private View buildAgentView(TimelineReducer.Item item) {
+        TextView text = makeText(nullToEmpty(item.body), 15f, mInkColor);
+        text.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        text.setPadding(0, dp(2), 0, dp(14));
+        return text;
+    }
+
+    private View buildThoughtView(final TimelineReducer.Item item) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        column.setPadding(0, dp(4), 0, dp(10));
+
+        final String key = thoughtKey(item);
+        final boolean expanded = mExpandedThoughts.contains(key);
+
+        // Details/summary row: 44dp mute label, chevron pinned right.
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.HORIZONTAL);
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.setMinimumHeight(dp(44));
+        summary.setClickable(true);
+        summary.setFocusable(true);
+        summary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView label = makeText("Thought", 14f, mMuteColor);
+        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        summary.addView(label);
+
+        final TextView chevron = makeText(expanded ? "\u2304" : "\u203a", 18f, mMuteColor);
+        chevron.setGravity(Gravity.CENTER);
+        chevron.setMinimumWidth(dp(44));
+        chevron.setMinimumHeight(dp(44));
+        summary.addView(chevron);
+        column.addView(summary);
+
+        // Expanded body follows the mockup pre block: raised, 12dp
+        // radius, 12dp padding, mono 12sp.
+        final TextView body = makeText(nullToEmpty(item.body), 12f, mInkColor);
+        body.setTypeface(Typeface.MONOSPACE);
+        body.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        body.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bodyParams.setMargins(0, 0, 0, dp(8));
+        body.setLayoutParams(bodyParams);
+        body.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        column.addView(body);
+
+        summary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean nowExpanded = !mExpandedThoughts.contains(key);
+                if (nowExpanded) {
+                    mExpandedThoughts.add(key);
+                } else {
+                    mExpandedThoughts.remove(key);
+                }
+                body.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
+                chevron.setText(nowExpanded ? "\u2304" : "\u203a");
+            }
+        });
+        return column;
+    }
+
+    private String thoughtKey(TimelineReducer.Item item) {
+        if (item.id != null && !item.id.isEmpty()) return item.id;
+        return "thought-" + System.identityHashCode(item);
+    }
+
+    private View buildToolView(TimelineReducer.Item item, boolean isLast) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        row.setClipChildren(false);
+        FrameLayout rail = new FrameLayout(this);
+        rail.setClipChildren(false);
+        rail.setLayoutParams(new LinearLayout.LayoutParams(dp(30),
+            ViewGroup.LayoutParams.MATCH_PARENT));
+
+        View line = new View(this);
+        line.setBackgroundColor(mLineColor);
+        line.setVisibility(isLast ? View.GONE : View.VISIBLE);
+        FrameLayout.LayoutParams lineParams = new FrameLayout.LayoutParams(dp(1),
+            ViewGroup.LayoutParams.MATCH_PARENT);
+        lineParams.gravity = Gravity.LEFT | Gravity.TOP;
+        lineParams.setMargins(dp(9), dp(22), 0, 0);
+        line.setLayoutParams(lineParams);
+        rail.addView(line);
+
+        StepDotView dot = new StepDotView(this);
+        dot.setState(dotStateFor(item.status));
+        FrameLayout.LayoutParams dotParams = new FrameLayout.LayoutParams(dp(37), dp(26));
+        dotParams.gravity = Gravity.LEFT | Gravity.TOP;
+        dotParams.setMargins(-dp(7), -dp(1), 0, 0);
+        dot.setLayoutParams(dotParams);
+        rail.addView(dot);
+        row.addView(rail);
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams contentParams = new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        content.setLayoutParams(contentParams);
+        content.setPadding(0, 0, 0, dp(22));
+
+        String title = !nullToEmpty(item.title).isEmpty() ? item.title
+            : (!nullToEmpty(item.toolName).isEmpty() ? item.toolName : "Tool");
+        TextView titleView = makeText(title, 15f, mInkColor);
+        titleView.setTypeface(MEDIUM);
+        titleView.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        content.addView(titleView);
+
+        if (!nullToEmpty(item.body).isEmpty()) {
+            TextView bodyView = makeText(item.body, 13.5f, mMuteColor);
+            LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            bodyParams.setMargins(0, dp(2), 0, 0);
+            bodyView.setLayoutParams(bodyParams);
+            content.addView(bodyView);
+        }
+
+        if (!nullToEmpty(item.detail).isEmpty()) {
+            TextView detailView = makeText(item.detail, 12f, mInkColor);
+            detailView.setTypeface(Typeface.MONOSPACE);
+            detailView.setBackground(
+                ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+            detailView.setPadding(dp(12), dp(12), dp(12), dp(12));
+            LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            detailParams.setMargins(0, dp(8), 0, 0);
+            detailView.setLayoutParams(detailParams);
+            content.addView(detailView);
+        }
+
+        if (item.status == TimelineReducer.Status.RUNNING && mInFlight
+                && !mHiddenActionRows.contains(actionRowKey(item))) {
+            content.addView(buildActionRow(item));
+        }
+
+        row.addView(content);
+        return row;
+    }
+
+    /** Mockup dot classes: done/bad filled, part half-clay for pending,
+     *  now = running (breathing leaf), stopped = hollow clay after Stop. */
+    private StepDotView.State dotStateFor(TimelineReducer.Status status) {
+        if (status == null) return StepDotView.State.BASE;
+        switch (status) {
+            case DONE:
+                return StepDotView.State.DONE;
+            case FAILED:
+                return StepDotView.State.FAILED;
+            case RUNNING:
+                return mStopped ? StepDotView.State.STOPPED : StepDotView.State.NOW;
+            case PENDING:
+                return StepDotView.State.PART;
+            default:
+                return StepDotView.State.BASE;
+        }
+    }
+
+    private String actionRowKey(TimelineReducer.Item item) {
+        if (item.id != null && !item.id.isEmpty()) return item.id;
+        return "tool-" + System.identityHashCode(item);
+    }
+
+    /** Live-step actions (mockup .acts): background collapses the row
+     *  locally; Stop cancels the prompt (dot flips via mStopped). */
+    private View buildActionRow(final TimelineReducer.Item item) {
+        LinearLayout acts = new LinearLayout(this);
+        acts.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actsParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actsParams.setMargins(0, dp(10), 0, 0);
+        acts.setLayoutParams(actsParams);
+
+        TextView background = makeText("Run in background", 14f, mInkColor);
+        styleActionPill(background);
+        LinearLayout.LayoutParams bgParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bgParams.setMargins(0, 0, dp(8), 0);
+        background.setLayoutParams(bgParams);
+        background.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mHiddenActionRows.add(actionRowKey(item));
+                renderTimeline();
+            }
+        });
+        acts.addView(background);
+
+        TextView stop = makeText("Stop", 14f, mInkColor);
+        styleActionPill(stop);
+        stop.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        stop.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mService != null && mActiveSessionId != null) {
+                    mService.samuraCancelPrompt(mActiveSessionId);
+                }
+                mStopped = true;
+                renderTimeline();
+            }
+        });
+        acts.addView(stop);
+        return acts;
+    }
+
+    private void styleActionPill(TextView pill) {
+        pill.setGravity(Gravity.CENTER);
+        pill.setMinimumHeight(dp(44));
+        pill.setPadding(dp(16), 0, dp(16), 0);
+        pill.setBackground(pillDrawable());
+        pill.setClickable(true);
+        pill.setFocusable(true);
+    }
+
+    private Drawable circleDrawable(int color) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.OVAL);
+        drawable.setColor(color);
+        return drawable;
+    }
+
+    private Drawable pillDrawable() {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setCornerRadius(dp(20));
+        drawable.setColor(mBgColor);
+        drawable.setStroke(dp(1), mLineColor);
+        return drawable;
+    }
+
+    /** Re-presents backend-held permission snapshots (requests that
+     *  arrived while this screen was paused, or for a just-loaded
+     *  session). Idempotent per requestId via {@link PendingPermissions};
+     *  foreign-session snapshots are dropped when the active id is known. */
+    private void presentPendingPermissionSnapshots() {
+        if (mService == null) return;
+        List<JSONObject> snapshots = mService.getSamuraPendingPermissionSnapshots();
+        if (snapshots == null) return;
+        for (JSONObject snap : snapshots) {
+            if (snap == null) continue;
+            String requestId = snap.optString("requestId", "");
+            if (requestId.isEmpty()) continue;
+            String sessionId = snap.optString("sessionId", "");
+            if (mActiveSessionId != null && !sessionId.isEmpty()
+                    && !sessionId.equals(mActiveSessionId)) continue;
+            try {
+                JSONObject params = new JSONObject();
+                params.put("sessionId", sessionId);
+                JSONArray options = snap.optJSONArray("options");
+                params.put("options", options == null ? new JSONArray() : options);
+                JSONObject toolCall = snap.optJSONObject("toolCall");
+                if (toolCall != null) params.put("toolCall", toolCall);
+                JSONObject raw = new JSONObject();
+                raw.put("params", params);
+                addPermissionCard(requestId, params.optJSONArray("options"), raw);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void addPermissionCard(String requestId, JSONArray options, JSONObject raw) {
+        if (requestId == null) return;
+        if (!mPermissionIds.admit(requestId)) return;
+        JSONObject params = raw == null ? null : raw.optJSONObject("params");
+        JSONObject toolCall = params == null ? null : params.optJSONObject("toolCall");
+        String toolTitle = toolCall == null ? "" : toolCall.optString("title", "");
+        if (toolTitle.isEmpty() && toolCall != null) {
+            toolTitle = toolCall.optString("name", "");
+        }
+        if (toolTitle.isEmpty()) toolTitle = "tool";
+
+        final PendingPermission pending = new PendingPermission(requestId);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(ContextCompat.getDrawable(this, R.drawable.home_card_background));
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardParams.setMargins(0, 0, 0, dp(10));
+        card.setLayoutParams(cardParams);
+
+        TextView titleView = makeText("Allow " + toolTitle + "?", 15f, mInkColor);
+        titleView.setTypeface(MEDIUM);
+        card.addView(titleView);
+
+        String detail = permissionDetail(toolCall);
+        if (!detail.isEmpty()) {
+            TextView detailView = makeText(detail, 12f, mMuteColor);
+            detailView.setTypeface(Typeface.MONOSPACE);
+            LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            detailParams.setMargins(0, dp(8), 0, 0);
+            detailView.setLayoutParams(detailParams);
+            card.addView(detailView);
+        }
+
+        LinearLayout buttonsRow = new LinearLayout(this);
+        buttonsRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams buttonsParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        buttonsParams.setMargins(0, dp(12), 0, 0);
+        buttonsRow.setLayoutParams(buttonsParams);
+
+        boolean hasOption = false;
+        if (options != null) {
+            for (int i = 0; i < options.length(); i++) {
+                JSONObject option = options.optJSONObject(i);
+                if (option == null) continue;
+                final String optionId = option.optString("optionId", "");
+                if (optionId.isEmpty()) continue;
+                String name = option.optString("name", optionId);
+                hasOption = true;
+                TextView button = makeText(name, 14f, mInkColor);
+                button.setTypeface(MEDIUM);
+                button.setGravity(Gravity.CENTER);
+                button.setMinimumHeight(dp(44));
+                button.setBackground(pillDrawable());
+                button.setClickable(true);
+                button.setFocusable(true);
+                LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                buttonParams.setMargins(dp(4), 0, dp(4), 0);
+                button.setLayoutParams(buttonParams);
+                button.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (pending.answered) return;
+                        pending.answered = true;
+                        if (!mPermissionIds.claim(pending.requestId)) return;
+                        removePermissionCard(pending);
+                        if (mService != null) {
+                            mService.samuraAnswerPermission(pending.requestId, optionId);
+                        }
+                    }
+                });
+                buttonsRow.addView(button);
+            }
+        }
+        if (!hasOption) {
+            buttonsRow.addView(makeText("No options provided", 13.5f, mMuteColor));
+        }
+        card.addView(buttonsRow);
+
+        pending.cardView = card;
+        mPendingPermissions.add(pending);
+        mPermissionContainer.addView(card);
+        mPermissionContainer.setVisibility(View.VISIBLE);
+    }
+
+    private void removePermissionCard(PendingPermission pending) {
+        mPendingPermissions.remove(pending);
+        if (pending.cardView != null && pending.cardView.getParent() == mPermissionContainer) {
+            mPermissionContainer.removeView(pending.cardView);
+        }
+        mPermissionContainer.setVisibility(
+            mPendingPermissions.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void clearPermissionCards() {
+        mPermissionIds.clear();
+        mPendingPermissions.clear();
+        mPermissionContainer.removeAllViews();
+        mPermissionContainer.setVisibility(View.GONE);
+    }
+
+    private static String permissionDetail(JSONObject toolCall) {
+        if (toolCall == null) return "";
+        Set<String> lines = new LinkedHashSet<>();
+        JSONObject rawInput = toolCall.optJSONObject("rawInput");
+        if (rawInput != null) {
+            String command = rawInput.optString("command", "");
+            if (!command.isEmpty()) lines.add(command);
+            String cwd = rawInput.optString("cwd", "");
+            if (!cwd.isEmpty()) lines.add("cwd: " + cwd);
+        }
+        JSONArray locations = toolCall.optJSONArray("locations");
+        if (locations != null) {
+            for (int i = 0; i < locations.length(); i++) {
+                JSONObject loc = locations.optJSONObject(i);
+                if (loc == null) continue;
+                String path = loc.optString("path", "");
+                if (!path.isEmpty()) lines.add(path);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String line : lines) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(line);
+        }
+        return sb.toString();
+    }
+
+    private void showSessionsSheet() {
+        if (mService == null) return;
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText(getString(R.string.home_sessions_title), 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        List<SessionRegistry.SessionInfo> sessions = mService.getSamuraSessions();
+        if (sessions == null) sessions = new ArrayList<>();
+        if (sessions.isEmpty()) {
+            content.addView(makeText("No sessions yet", 14f, mMuteColor));
+        }
+        for (final SessionRegistry.SessionInfo info : sessions) {
+            boolean active = info.sessionId != null && info.sessionId.equals(mActiveSessionId);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(58));
+            row.setPadding(dp(12), dp(8), dp(12), dp(8));
+            row.setClickable(true);
+            row.setFocusable(true);
+            if (active) {
+                row.setBackground(
+                    ContextCompat.getDrawable(this, R.drawable.home_raised_radius16));
+            }
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.setMargins(0, 0, 0, dp(4));
+            row.setLayoutParams(rowParams);
+
+            View dot = new View(this);
+            dot.setBackground(circleDrawable(active ? mLeafColor : mLineColor));
+            LinearLayout.LayoutParams dotParams =
+                new LinearLayout.LayoutParams(dp(8), dp(8));
+            dotParams.setMargins(0, 0, dp(12), 0);
+            dot.setLayoutParams(dotParams);
+            row.addView(dot);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            String name = info.title != null && !info.title.isEmpty()
+                ? info.title : shortSessionId(info.sessionId == null ? "" : info.sessionId);
+            texts.addView(makeText(name, 15f, mInkColor));
+            String sub = info.cwd != null && !info.cwd.isEmpty() ? info.cwd : "Session";
+            texts.addView(makeText(sub, 12f, mMuteColor));
+            row.addView(texts);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    dialog.dismiss();
+                    if (info.sessionId != null) switchToSession(info.sessionId);
+                }
+            });
+            content.addView(row);
+        }
+
+        TextView newButton = makeText(getString(R.string.home_new_session), 15f, mBgColor);
+        newButton.setTypeface(MEDIUM);
+        newButton.setGravity(Gravity.CENTER);
+        newButton.setMinimumHeight(dp(44));
+        newButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        newButton.setBackground(ContextCompat.getDrawable(this, R.drawable.home_send_background));
+        newButton.setClickable(true);
+        newButton.setFocusable(true);
+        LinearLayout.LayoutParams newParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        newParams.setMargins(0, dp(14), 0, 0);
+        newButton.setLayoutParams(newParams);
+        newButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                startNewSessionFromSheet();
+            }
+        });
+        content.addView(newButton);
+
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
+        scrollView.addView(content);
+        dialog.setContentView(scrollView);
+        dialog.show();
+    }
+
+    private void switchToSession(String sessionId) {
+        resetTimelineState();
+        mActiveSessionId = sessionId;
+        mReducer.setSessionId(sessionId);
+        updateHeaderTitle();
+        updateComposerState();
+        updateStatusSubline();
+        showToast("Switched to " + nameForSession(sessionId));
+        // Replay updates fold into "Earlier". The silence watch only
+        // starts on the first replay update (onUpdate), so a slow
+        // first chunk cannot end load mode before replay begins.
+        mReducer.setLoadMode(true);
+        if (mService != null) mService.samuraLoadSession(sessionId);
+        presentPendingPermissionSnapshots();
+    }
+
+    private void startNewSessionFromSheet() {
+        if (mService == null) return;
+        String previous = mService.getActiveSamuraSessionId();
+        resetTimelineState();
+        mActiveSessionId = null;
+        updateHeaderTitle();
+        updateComposerState();
+        updateStatusSubline();
+        mPollSuccessToast = "New session started";
+        mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
+        startPollForNewSession(previous);
+    }
+
+    private void resetTimelineState() {
+        mReducer.reset();
+        clearPermissionCards();
+        mExpandedThoughts.clear();
+        mHiddenActionRows.clear();
+        mExpandedShells.clear();
+        mEarlierExpanded = false;
+        mStopped = false;
+        mMainHandler.removeCallbacks(mEndLoadRunnable);
+        mInFlight = false;
+        renderTimeline();
+        updateRing();
+        updateSlashRow();
+    }
+
+    private void scheduleEndLoadWatch() {
+        mMainHandler.removeCallbacks(mEndLoadRunnable);
+        mMainHandler.postDelayed(mEndLoadRunnable, 700);
+    }
+
+    private void showToast(String message) {
+        if (mToast == null || message == null || message.isEmpty()) return;
+        mToast.setText(message);
+        mToast.setVisibility(View.VISIBLE);
+        mMainHandler.removeCallbacks(mToastRunnable);
+        mMainHandler.postDelayed(mToastRunnable, 1800);
+    }
+
+    private void showContextSheet() {
+        BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText(getString(R.string.home_context_title), 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        long used = mReducer.getUsageUsed();
+        long size = mReducer.getUsageSize();
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(1000);
+        int progress = 0;
+        if (size > 0) {
+            progress = (int) Math.round(1000.0 * used / size);
+            if (progress < 0) progress = 0;
+            if (progress > 1000) progress = 1000;
+        }
+        bar.setProgress(progress);
+        Drawable progressDrawable =
+            ContextCompat.getDrawable(this, R.drawable.home_context_progress);
+        if (progressDrawable != null) bar.setProgressDrawable(progressDrawable);
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
+        content.addView(bar);
+
+        String detail = size > 0
+            ? used + " tokens used of " + size
+            : used + " tokens used";
+        TextView detailView = makeText(detail, 14f, mMuteColor);
+        LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailParams.setMargins(0, dp(10), 0, 0);
+        detailView.setLayoutParams(detailParams);
+        content.addView(detailView);
+
+        dialog.setContentView(content);
+        dialog.show();
+    }
+
+    /**
+     * Mockup terminal keys row, kept for fidelity: Samura has no PTY, so
+     * only "/" (insert into the composer), the latch keys (visual only),
+     * and the ••• expander do anything; every other key is a no-op.
+     */
+    private View buildKeysRow() {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        column.addView(makeKeyRow(new String[] {"esc", "tab", "ctrl", "/", "\u2191", "\u2193", "\u2022\u2022\u2022"}, 6, 7));
+
+        LinearLayout extra = new LinearLayout(this);
+        extra.setOrientation(LinearLayout.VERTICAL);
+        extra.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        extra.setVisibility(View.GONE);
+        mKeysExtra = extra;
+        extra.addView(makeKeyRow(new String[] {"alt", "shift", "\u2014", "home", "\u2190", "\u2192", "end"}, 2, 7));
+        extra.addView(makeKeyRow(new String[] {"pgup", "pgdn"}, 2, 7));
+        column.addView(extra);
+        return column;
+    }
+
+    private View makeKeyRow(String[] labels, int marginTopDp, int columns) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.setMargins(0, dp(marginTopDp), 0, 0);
+        row.setLayoutParams(rowParams);
+        for (int i = 0; i < columns; i++) {
+            if (i < labels.length) {
+                row.addView(makeKeyButton(labels[i], i != columns - 1));
+            } else {
+                View spacer = new View(this);
+                LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(
+                    0, dp(44), 1f);
+                spacerParams.setMargins(0, 0, i == columns - 1 ? 0 : dp(2), 0);
+                spacer.setLayoutParams(spacerParams);
+                row.addView(spacer);
+            }
+        }
+        return row;
+    }
+
+    private TextView makeKeyButton(final String label, boolean marginEnd) {
+        final boolean latchable = "ctrl".equals(label) || "alt".equals(label)
+            || "shift".equals(label);
+        TextView key = makeText(label, 12.5f, mMuteColor);
+        key.setTypeface(MEDIUM);
+        key.setGravity(Gravity.CENTER);
+        key.setBackground(keyBackground(false));
+        key.setClickable(true);
+        key.setFocusable(true);
+        if (latchable) key.setTag(Boolean.FALSE);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        params.setMargins(0, 0, marginEnd ? dp(2) : 0, 0);
+        key.setLayoutParams(params);
+        key.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if ("\u2022\u2022\u2022".equals(label)) {
+                    if (mKeysExtra != null) {
+                        mKeysExtra.setVisibility(mKeysExtra.getVisibility() == View.VISIBLE
+                            ? View.GONE : View.VISIBLE);
+                    }
+                } else if (latchable) {
+                    boolean on = !Boolean.TRUE.equals(v.getTag());
+                    v.setTag(on);
+                    v.setBackground(keyBackground(on));
+                    key.setTextColor(on ? mBgColor : mMuteColor);
+                } else if ("/".equals(label)) {
+                    insertSlashFromKey();
+                }
+                // All other keys are no-ops: there is no PTY backend.
+            }
+        });
+        return key;
+    }
+
+    private Drawable keyBackground(boolean on) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setCornerRadius(dp(10));
+        drawable.setColor(on ? mLeafColor : Color.TRANSPARENT);
+        return drawable;
+    }
+
+    private void insertSlashFromKey() {
+        if (mInput == null || mInput.getText() == null) return;
+        int start = mInput.getSelectionStart();
+        int end = mInput.getSelectionEnd();
+        if (start < 0) start = mInput.getText().length();
+        if (end < start) end = start;
+        mInput.getText().replace(start, end, "/");
+        if (mInput.isEnabled()) mInput.requestFocus();
+    }
+
+    private TextView makeText(String text, float textSizeSp, int color) {
+        TextView view = new TextView(this);
+        if (text != null) view.setText(text);
+        view.setTextSize(textSizeSp);
+        view.setTextColor(color);
+        return view;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
+    }
+}
