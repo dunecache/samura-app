@@ -2691,24 +2691,24 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     /**
-     * Sessions-sheet behavior (#38): non-draggable, fit-to-contents,
-     * opened expanded. The BottomSheetDialog defaults (draggable, no
-     * explicit state/peek) let BottomSheetBehavior treat vertical
-     * drags inside the list as sheet drags -- collapsing or dismissing
-     * the sheet mid-scroll whenever nested scrolling did not already
-     * consume the gesture. With draggable=false the behavior refuses
-     * nested-scroll drags entirely, so every vertical drag inside the
-     * sheet scrolls the bounded ScrollView viewport (both directions)
-     * and can never dismiss mid-list; dismissal remains via scrim tap
-     * and back, which BottomSheetDialog keeps by default. This is a
-     * deliberate trade of handle-drag dismissal for scroll reliability:
-     * the sheet's whole job is picking a session from a scrolling
-     * list, and a handle drag that only works when the list cannot
-     * consume that direction proved unreliable with this plain
-     * ScrollView content. Applied post-show (the design_bottom_sheet
-     * container only exists once the dialog is showing, same as
-     * {@link #applySheetStyle}); sessions sheet only -- the context
-     * and config-picker sheets keep their default behavior.
+     * Sessions-sheet behavior (#38): fit-to-contents, opened expanded,
+     * draggable left at the Material default (true). Previously the
+     * sheet had no explicit state/peek/fitToContents and its ScrollView
+     * viewport was unbounded (as tall as the whole content), so nested
+     * scrolling had no reliably scrollable child and BottomSheetBehavior
+     * treated vertical drags inside the list as sheet drags --
+     * collapsing or dismissing the sheet mid-scroll. With the bounded
+     * viewport (see {@link #showSessionsSheet}), the ScrollView is a
+     * real nested-scrolling child smaller than its content when the
+     * list is long, so list scrolling wins mid-list in both directions;
+     * the sheet drag only takes over for overscroll the list cannot
+     * consume, preserving handle-drag dismissal past the dismiss
+     * threshold. Dismissal also remains via scrim tap and back
+     * (BottomSheetDialog defaults, untouched). Applied post-show (the
+     * design_bottom_sheet container only exists once the dialog is
+     * showing, same as {@link #applySheetStyle}); sessions sheet only
+     * -- the context and config-picker sheets keep their default
+     * behavior.
      */
     private void configureSessionsSheetBehavior(final BottomSheetDialog dialog) {
         View sheet = dialog.findViewById(
@@ -2732,7 +2732,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private void applySessionsSheetBehavior(View sheet) {
         BottomSheetBehavior<View> behavior = BottomSheetBehavior.from(sheet);
-        behavior.setDraggable(false);
         behavior.setFitToContents(true);
         behavior.setSkipCollapsed(true);
         behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
