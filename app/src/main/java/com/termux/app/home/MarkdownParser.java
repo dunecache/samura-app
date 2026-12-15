@@ -934,21 +934,17 @@ public final class MarkdownParser {
         buffer.setLength(0);
     }
 
-    /** Appends merging into a preceding plain run with identical
-     *  flags, so adjacent same-style text stays a single span. */
+    /** Appends {@code span}, dropping empty runs. Adjacent spans
+     *  with identical flags are deliberately NOT merged (#28 fix
+     *  round 1): merging coalesced neighbouring constructs such as
+     *  {@code **b**__B__} into a single "bB" span, losing the
+     *  per-construct boundaries the span list is meant to expose
+     *  (and making asterisk/underscore forms indistinguishable).
+     *  Adjacent same-style spans render identically, and plain
+     *  runs stay single spans because they accumulate in one
+     *  buffer between constructs (see {@link #flush}). */
     private static void addSpan(List<Span> out, Span span) {
         if (span.text.isEmpty()) return;
-        int lastIndex = out.size() - 1;
-        if (lastIndex >= 0) {
-            Span last = out.get(lastIndex);
-            if (!last.code && !span.code && !last.isLink() && !span.isLink()
-                    && last.bold == span.bold && last.italic == span.italic
-                    && last.strikethrough == span.strikethrough) {
-                out.set(lastIndex, new Span(last.text + span.text, span.bold,
-                        span.italic, span.strikethrough, false, null));
-                return;
-            }
-        }
         out.add(span);
     }
 
