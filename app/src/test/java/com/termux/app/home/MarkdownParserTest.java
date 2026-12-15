@@ -99,6 +99,34 @@ public class MarkdownParserTest {
     }
 
     @Test
+    public void fourTickFenceContainingThreeTickLineStaysOneBlock() {
+        MarkdownParser.Segment segment = only("````\ncode\n```\nstill code\n````");
+        assertEquals(MarkdownParser.SegmentKind.CODE_BLOCK, segment.kind);
+        assertEquals("", segment.language);
+        assertEquals("code\n```\nstill code", segment.text);
+    }
+
+    @Test
+    public void languageTaggedFourTickOpenerClosesOnFourTicks() {
+        MarkdownParser.Segment segment = only("````java\nx\n```\ny\n````");
+        assertEquals(MarkdownParser.SegmentKind.CODE_BLOCK, segment.kind);
+        assertEquals("java", segment.language);
+        assertEquals("x\n```\ny", segment.text);
+    }
+
+    @Test
+    public void closingFenceWithTrailingTextDoesNotClose() {
+        // ```java line is content, not a closer; the bare ``` closes.
+        MarkdownParser.Segment segment = only("```\ncode\n```java\nmore\n```");
+        assertEquals(MarkdownParser.SegmentKind.CODE_BLOCK, segment.kind);
+        assertEquals("code\n```java\nmore", segment.text);
+        // With no later bare closer the block runs to EOF.
+        MarkdownParser.Segment unclosed = only("```\ncode\n``` trailing");
+        assertEquals(MarkdownParser.SegmentKind.CODE_BLOCK, unclosed.kind);
+        assertEquals("code\n``` trailing", unclosed.text);
+    }
+
+    @Test
     public void codeContentIsLiteralNoInlineParsing() {
         MarkdownParser.Segment segment = only("```\n**not bold** and `tick`\n```");
         assertEquals("**not bold** and `tick`", segment.text);
@@ -455,6 +483,41 @@ public class MarkdownParserTest {
     }
 
     // --- Tolerance ---------------------------------------------------------
+
+    @Test
+    public void pathologicalRepeatedUnmatchedDelimitersParseLiterally() {
+        // Repeated openers that never validly close (each candidate
+        // closer is preceded by a space, or no ')' exists): every
+        // opener must stay literal. Correctness only — the memo in
+        // the parser keeps this linear instead of rescanning the
+        // suffix per opener, which the suite timeout would catch.
+        StringBuilder bold = new StringBuilder();
+        for (int i = 0; i < 5000; i++) bold.append("**x ");
+        MarkdownParser.Segment boldSegment = only(bold.toString());
+        assertEquals(MarkdownParser.SegmentKind.PARAGRAPH, boldSegment.kind);
+        assertEquals(bold.toString().trim(), boldSegment.text);
+        for (MarkdownParser.Span span : boldSegment.spans) {
+            assertTrue(span.isPlain());
+        }
+
+        StringBuilder strike = new StringBuilder();
+        for (int i = 0; i < 3000; i++) strike.append("~~x ");
+        List<MarkdownParser.Span> strikeSpans =
+                MarkdownParser.parseInline(strike.toString());
+        assertEquals(strike.toString(), plain(strikeSpans));
+        for (MarkdownParser.Span span : strikeSpans) {
+            assertFalse(span.strikethrough);
+        }
+
+        StringBuilder links = new StringBuilder();
+        for (int i = 0; i < 2000; i++) links.append("[a](x ");
+        List<MarkdownParser.Span> linkSpans =
+                MarkdownParser.parseInline(links.toString());
+        assertEquals(links.toString(), plain(linkSpans));
+        for (MarkdownParser.Span span : linkSpans) {
+            assertNull(span.url);
+        }
+    }
 
     @Test
     public void malformedInputsNeverThrow() {

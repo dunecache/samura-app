@@ -1,7 +1,10 @@
 package com.termux.app.home;
 
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -234,6 +237,43 @@ public final class MarkdownParser {
 
     private static final int MAX_INLINE_DEPTH = 32;
 
+    /** Caps for {@link InlineMemo} maps: past the cap, new entries
+     *  are simply not stored (correctness unaffected). */
+    private static final int MAX_MEMO_ENTRIES = 8192;
+    private static final int MAX_MEMO_SETS = 128;
+
+    /**
+     * Per-parse-call memo for closer searches (#28 fix loop 1).
+     * One instance per {@link #parseInline(String)} call, over that
+     * call's single string, threaded through recursion and discarded
+     * afterwards — no cross-call leakage, no shared state.
+     *
+     * <p>Without it, every unmatched opener rescans to the range end
+     * (repeated {@code **x } in one paragraph is O(m·n) per streaming
+     * chunk). Two sound shortcuts:
+     * <ul>
+     *   <li>exact results per (search kind, marker/run, from, end)
+     *       — the searches are pure functions of those inputs;</li>
+     *   <li>failed-search visited sets: positions a failed scan
+     *       actually visited follow the identical deterministic path
+     *       on a later same-marker/same-end/same-depth search, so if
+     *       that position is a later search's start, it fails too.
+     *       (Keyed without depth for code-close searches, whose
+     *       behaviour is depth-independent.)</li>
+     * </ul>
+     * Link parsing adds two suffix facts: a confirmed no-{@code ]}
+     * tail, and a confirmed no-{@code )} tail (see {@code tryLink}).
+     */
+    private static final class InlineMemo {
+        final Map<String, Integer> closerResults = new HashMap<>();
+        final Map<String, BitSet> failedVisited = new HashMap<>();
+        final Map<String, int[]> linkResults = new HashMap<>();
+        /** end -> smallest index from which no unescaped ')' exists to end. */
+        final Map<Integer, Integer> noParenAfter = new HashMap<>();
+        /** end -> smallest link start confirmed to have no ']' label end before it ends. */
+        final Map<Integer, Integer> noLabelEndFrom = new HashMap<>();
+    }
+
     private MarkdownParser() { }
 
     // --- Block parsing -------------------------------------------------
@@ -260,7 +300,8 @@ public final class MarkdownParser {
                     StringBuilder code = new StringBuilder();
                     i++;
                     boolean firstCodeLine = true;
-                    while (i < lines.length && fenceTickCount(lines[i]) < 3) {
+                    while (i < lines.length
+                            && !isClosingFence(lines[i], fenceTicks)) {
                         if (!firstCodeLine) code.append('\n');
                         firstCodeLine = false;
                         code.append(lines[i]);
@@ -471,6 +512,19 @@ public final class MarkdownParser {
         return count;
     }
 
+    /** A fence closes only on a line whose tick run is at least as
+     *  long as the opener's AND whose remainder after the ticks is
+     *  blank (#28 fix loop 1): a shorter ``` line inside a ````
+     *  block is content, and a ```java line is content, not a closer. */
+    private static boolean isClosingFence(String line, int openingTicks) {
+        if (leadingSpaces(line) > 3) return false;
+        String t = ltrim(line);
+        int ticks = 0;
+        while (ticks < t.length() && t.charAt(ticks) == '`') ticks++;
+        if (ticks < openingTicks) return false;
+        return t.substring(ticks).trim().isEmpty();
+    }
+
     private static String fenceLanguage(String line, int ticks) {
         String rest = ltrim(line).substring(ticks).trim();
         if (rest.isEmpty()) return "";
@@ -607,14 +661,16 @@ public final class MarkdownParser {
     public static List<Span> parseInline(String text) {
         List<Span> out = new ArrayList<>();
         if (text == null || text.isEmpty()) return out;
-        parseInlineRange(text, 0, text.length(), false, false, false, true, 0, out);
+        parseInlineRange(text, 0, text.length(), false, false, false, true, 0,
+                new InlineMemo(), out);
         return out;
     }
 
     private static void parseInlineRange(String s, int start, int end,
                                          boolean bold, boolean italic,
                                          boolean strike, boolean allowLinks,
-                                         int depth, List<Span> out) {
+                                         int depth, InlineMemo memo,
+                                         List<Span> out) {
         StringBuilder buffer = new StringBuilder();
         int i = start;
         while (i < end) {
@@ -629,7 +685,7 @@ public final class MarkdownParser {
 
             if (c == '`') {
                 int run = countRun(s, i, end, '`');
-                int close = findCodeClose(s, i + run, end, run);
+                int close = findCodeClose(s, i + run, end, run, memo);
                 if (close >= 0 && depth <= MAX_INLINE_DEPTH) {
                     flush(buffer, out, bold, italic, strike);
                     String content = s.substring(i + run, close);
@@ -660,12 +716,12 @@ public final class MarkdownParser {
             }
 
             if (c == '[' && allowLinks && depth <= MAX_INLINE_DEPTH) {
-                int[] link = tryLink(s, i, end);
+                int[] link = tryLink(s, i, end, memo);
                 if (link != null) {
                     flush(buffer, out, bold, italic, strike);
                     List<Span> label = new ArrayList<>();
                     parseInlineRange(s, i + 1, link[0], bold, italic, strike,
-                            false, depth + 1, label);
+                            false, depth + 1, memo, label);
                     String url = s.substring(link[1] + 1, link[2]).trim();
                     url = firstToken(url);
                     if (url.startsWith("<") && url.endsWith(">") && url.length() >= 2) {
@@ -684,11 +740,11 @@ public final class MarkdownParser {
             if (c == '~' && i + 1 < end && s.charAt(i + 1) == '~'
                     && depth <= MAX_INLINE_DEPTH) {
                 int close = canOpen(s, i, 2, end)
-                        ? findClosing(s, i + 2, end, "~~", depth) : -1;
+                        ? findClosing(s, i + 2, end, "~~", depth, memo) : -1;
                 if (close >= 0) {
                     flush(buffer, out, bold, italic, strike);
                     parseInlineRange(s, i + 2, close, bold, italic, true,
-                            allowLinks, depth + 1, out);
+                            allowLinks, depth + 1, memo, out);
                     i = close + 2;
                     continue;
                 }
@@ -711,32 +767,32 @@ public final class MarkdownParser {
                 boolean consumed = false;
                 if (run == 3 && canOpen(s, i, 3, end)) {
                     String marker = repeat(c, 3);
-                    int close = findClosing(s, i + 3, end, marker, depth);
+                    int close = findClosing(s, i + 3, end, marker, depth, memo);
                     if (close >= 0) {
                         flush(buffer, out, bold, italic, strike);
                         parseInlineRange(s, i + 3, close, true, true, strike,
-                                allowLinks, depth + 1, out);
+                                allowLinks, depth + 1, memo, out);
                         i = close + 3;
                         consumed = true;
                     }
                 }
                 if (!consumed && run >= 2 && canOpen(s, i, 2, end)) {
                     String marker = repeat(c, 2);
-                    int close = findClosing(s, i + 2, end, marker, depth);
+                    int close = findClosing(s, i + 2, end, marker, depth, memo);
                     if (close >= 0) {
                         flush(buffer, out, bold, italic, strike);
                         parseInlineRange(s, i + 2, close, true, italic, strike,
-                                allowLinks, depth + 1, out);
+                                allowLinks, depth + 1, memo, out);
                         i = close + 2;
                         consumed = true;
                     }
                 }
                 if (!consumed && run == 1 && canOpen(s, i, 1, end)) {
-                    int close = findClosing(s, i + 1, end, repeat(c, 1), depth);
+                    int close = findClosing(s, i + 1, end, repeat(c, 1), depth, memo);
                     if (close >= 0) {
                         flush(buffer, out, bold, italic, strike);
                         parseInlineRange(s, i + 1, close, bold, true, strike,
-                                allowLinks, depth + 1, out);
+                                allowLinks, depth + 1, memo, out);
                         i = close + 1;
                         consumed = true;
                     }
@@ -757,16 +813,36 @@ public final class MarkdownParser {
         flush(buffer, out, bold, italic, strike);
     }
 
-    /** Returns {labelEnd, openParen, closeParen} or null. */
-    private static int[] tryLink(String s, int start, int end) {
+    /** Returns {labelEnd, openParen, closeParen} or null. Results
+     *  (including failures) are memoized per (start, end) for the
+     *  duration of one parse call — see {@link InlineMemo}. */
+    private static int[] tryLink(String s, int start, int end, InlineMemo memo) {
+        String key = start + ":" + end;
+        if (memo != null && memo.linkResults.containsKey(key)) {
+            return memo.linkResults.get(key);
+        }
+        int[] result = tryLinkScan(s, start, end, memo);
+        if (memo != null && memo.linkResults.size() < MAX_MEMO_ENTRIES) {
+            memo.linkResults.put(key, result);
+        }
+        return result;
+    }
+
+    private static int[] tryLinkScan(String s, int start, int end, InlineMemo memo) {
+        if (memo != null) {
+            Integer noLabelFrom = memo.noLabelEndFrom.get(end);
+            if (noLabelFrom != null && start >= noLabelFrom) return null;
+        }
         int labelEnd = -1;
+        boolean sawCodeJump = false;
         for (int i = start + 1; i < end; i++) {
             char c = s.charAt(i);
             if (c == '\\' && i + 1 < end && isEscapable(s.charAt(i + 1))) {
                 i++;
             } else if (c == '`') {
+                sawCodeJump = true;
                 int run = countRun(s, i, end, '`');
-                int close = findCodeClose(s, i + run, end, run);
+                int close = findCodeClose(s, i + run, end, run, memo);
                 i = close >= 0 ? close + run - 1 : i + run - 1;
             } else if (c == ']') {
                 labelEnd = i;
@@ -775,9 +851,28 @@ public final class MarkdownParser {
                 return null; // nested '[' before ']': bail to literal
             }
         }
-        if (labelEnd < 0 || labelEnd + 1 >= end
-                || s.charAt(labelEnd + 1) != '(') {
+        if (labelEnd < 0) {
+            // Reached the end with no ']': every later start in this
+            // range also has no label end (suffix stays ']'-free).
+            // Only recorded when no code-span jump occurred, since a
+            // jump could hide a ']' a later scan would see.
+            if (memo != null && !sawCodeJump) {
+                Integer prev = memo.noLabelEndFrom.get(end);
+                if (prev == null || start < prev) {
+                    memo.noLabelEndFrom.put(end, start);
+                }
+            }
             return null;
+        }
+        if (labelEnd + 1 >= end || s.charAt(labelEnd + 1) != '(') {
+            return null;
+        }
+        if (memo != null) {
+            // A previous scan proved no unescaped ')' exists from
+            // some index to the end; this call's paren scan starts
+            // at or after it, so it cannot succeed either.
+            Integer noParen = memo.noParenAfter.get(end);
+            if (noParen != null && labelEnd + 2 >= noParen) return null;
         }
         int closeParen = -1;
         for (int i = labelEnd + 2; i < end; i++) {
@@ -789,7 +884,21 @@ public final class MarkdownParser {
                 break;
             }
         }
-        if (closeParen < 0) return null;
+        if (closeParen < 0) {
+            // No unescaped ')' from labelEnd+2 to the end. Any later
+            // link whose paren scan starts at/after that index fails
+            // the same way (its scan range is a suffix of this one;
+            // escape alignment holds because its first scanned char
+            // follows the '(' at labelEnd+1, never a backslash).
+            if (memo != null) {
+                Integer prev = memo.noParenAfter.get(end);
+                int bound = labelEnd + 2;
+                if (prev == null || bound < prev) {
+                    memo.noParenAfter.put(end, bound);
+                }
+            }
+            return null;
+        }
         String url = firstToken(s.substring(labelEnd + 2, closeParen).trim());
         if (url.isEmpty() || (url.startsWith("<") && url.endsWith(">") && url.length() < 2)) {
             return null;
@@ -831,13 +940,35 @@ public final class MarkdownParser {
      * escaped characters, code spans and nested emphasis pairs of
      * other lengths (so {@code *it **bold** end*} closes at the
      * final single {@code *}). Returns -1 when unclosed.
+     *
+     * <p>Memoized per parse call (see {@link InlineMemo}): exact
+     * results by (marker, depth, from, end), plus visited-position
+     * sets from failed scans — a later search starting at a visited
+     * position follows the identical path and also fails, which is
+     * what keeps repeated unmatched delimiters linear instead of
+     * rescanning the suffix per opener.
      */
     private static int findClosing(String s, int from, int end,
-                                   String marker, int depth) {
+                                   String marker, int depth, InlineMemo memo) {
         if (depth > MAX_INLINE_DEPTH) return -1;
+        String exactKey = null;
+        String failedKey = null;
+        if (memo != null) {
+            exactKey = "c:" + marker + ':' + depth + ':' + from + ':' + end;
+            Integer cached = memo.closerResults.get(exactKey);
+            if (cached != null) return cached;
+            failedKey = "c:" + marker + ':' + depth + ':' + end;
+            BitSet failed = memo.failedVisited.get(failedKey);
+            if (failed != null && failed.get(from)) {
+                putCloserResult(memo, exactKey, -1);
+                return -1;
+            }
+        }
+        BitSet visited = memo != null ? new BitSet() : null;
         char mc = marker.charAt(0);
         int j = from;
         while (j < end) {
+            if (visited != null) visited.set(j);
             char c = s.charAt(j);
             if (c == '\\' && j + 1 < end && isEscapable(s.charAt(j + 1))) {
                 j += 2;
@@ -845,7 +976,7 @@ public final class MarkdownParser {
             }
             if (c == '`') {
                 int run = countRun(s, j, end, '`');
-                int close = findCodeClose(s, j + run, end, run);
+                int close = findCodeClose(s, j + run, end, run, memo);
                 j = close >= 0 ? close + run : end;
                 continue;
             }
@@ -870,37 +1001,83 @@ public final class MarkdownParser {
                                 && s.charAt(after) != '_');
             }
             if (lengthOk && contentOk && underscoreOk) {
+                if (memo != null) putCloserResult(memo, exactKey, j);
                 return j;
             }
             // Not a closer: skip a nested pair of another length so
             // its delimiters are not mistaken for this marker.
             if (run == 2 && marker.length() == 1 && mc != '~') {
-                int nested = findClosing(s, j + 2, end, repeat(mc, 2), depth + 1);
+                int nested = findClosing(s, j + 2, end, repeat(mc, 2), depth + 1, memo);
                 j = nested >= 0 ? nested + 2 : j + run;
                 continue;
             }
             if (run >= 3 && marker.length() < 3) {
-                int nested = findClosing(s, j + 3, end, repeat(mc, 3), depth + 1);
+                int nested = findClosing(s, j + 3, end, repeat(mc, 3), depth + 1, memo);
                 j = nested >= 0 ? nested + 3 : j + run;
                 continue;
             }
             j += run;
         }
+        if (memo != null) {
+            putCloserResult(memo, exactKey, -1);
+            recordFailedVisited(memo, failedKey, visited);
+        }
         return -1;
     }
 
-    private static int findCodeClose(String s, int from, int end, int runLen) {
+    private static int findCodeClose(String s, int from, int end, int runLen,
+                                     InlineMemo memo) {
+        String exactKey = null;
+        String failedKey = null;
+        if (memo != null) {
+            exactKey = "k:" + runLen + ':' + from + ':' + end;
+            Integer cached = memo.closerResults.get(exactKey);
+            if (cached != null) return cached;
+            failedKey = "k:" + runLen + ':' + end;
+            BitSet failed = memo.failedVisited.get(failedKey);
+            if (failed != null && failed.get(from)) {
+                putCloserResult(memo, exactKey, -1);
+                return -1;
+            }
+        }
+        BitSet visited = memo != null ? new BitSet() : null;
         int j = from;
         while (j < end) {
+            if (visited != null) visited.set(j);
             if (s.charAt(j) == '`') {
                 int run = countRun(s, j, end, '`');
-                if (run == runLen) return j;
+                if (run == runLen) {
+                    if (memo != null) putCloserResult(memo, exactKey, j);
+                    return j;
+                }
                 j += run;
             } else {
                 j++;
             }
         }
+        if (memo != null) {
+            putCloserResult(memo, exactKey, -1);
+            recordFailedVisited(memo, failedKey, visited);
+        }
         return -1;
+    }
+
+    private static void putCloserResult(InlineMemo memo, String key, int result) {
+        if (memo.closerResults.size() < MAX_MEMO_ENTRIES) {
+            memo.closerResults.put(key, result);
+        }
+    }
+
+    private static void recordFailedVisited(InlineMemo memo, String key,
+                                            BitSet visited) {
+        if (visited == null || visited.isEmpty()) return;
+        BitSet existing = memo.failedVisited.get(key);
+        if (existing == null) {
+            if (memo.failedVisited.size() >= MAX_MEMO_SETS) return;
+            existing = new BitSet();
+            memo.failedVisited.put(key, existing);
+        }
+        existing.or(visited);
     }
 
     private static String stripOneSpacePair(String content) {

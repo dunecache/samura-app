@@ -1958,11 +1958,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         boolean hasLink = appendMarkdownSpans(sb, segment.spans);
         if (!prefix.isEmpty()) {
-            // Hanging indent: wrapped lines align under the item
-            // text (past the marker), not under the marker itself.
+            // True hanging indent (#28 fix loop 1): the negative
+            // first-line margin pulls the marker line back to the
+            // text edge while wrapped lines keep the full marker
+            // indent, aligning continuations under the item text.
+            // (Standard(0, markerWidth) indented everything by the
+            // marker width, wraps included, aligning them under
+            // the bullet instead.)
             int markerWidth = Math.round(view.getPaint().measureText(prefix));
             if (markerWidth > 0 && sb.length() > 0) {
-                sb.setSpan(new LeadingMarginSpan.Standard(0, markerWidth),
+                sb.setSpan(new LeadingMarginSpan.Standard(-markerWidth, markerWidth),
                         0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
         }
