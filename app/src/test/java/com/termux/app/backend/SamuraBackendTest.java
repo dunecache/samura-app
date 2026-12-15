@@ -162,6 +162,13 @@ public class SamuraBackendTest {
          *  prompted session's agent-side list entry before completing,
          *  mimicking the agent generating a title after prompting. */
         volatile String promptTitle;
+        /** #40 gate: when non-null, the prompt result is withheld
+         *  until the test releases it (the prompt stays in flight
+         *  while promptTitle is already stamped agent-side), and
+         *  {@link #promptEntered} counts down once the gated prompt
+         *  has been received and held. */
+        volatile CountDownLatch promptGate;
+        volatile CountDownLatch promptEntered;
         volatile boolean setConfigError;
         volatile boolean listError;
         volatile boolean listPage2Error;
@@ -191,7 +198,10 @@ public class SamuraBackendTest {
             t.start();
         }
 
-        private void send(String line) throws Exception {
+        // Synchronized (#40): a gated prompt's result is sent from
+        // its releaser thread while the main loop keeps answering
+        // session/list, so lines must never interleave mid-write.
+        private synchronized void send(String line) throws Exception {
             out.write(line + "\n");
             out.flush();
         }
@@ -413,7 +423,37 @@ public class SamuraBackendTest {
                 }
                 send("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":"
                     + "{\"sessionId\":\"" + sessionId + "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}");
-                if (promptError) {
+                if (promptGate != null) {
+                    // #40: hold the prompt in flight -- return to the
+                    // read loop (so session/list stays answerable)
+                    // and let a releaser thread send the result only
+                    // once the test opens the gate. promptTitle was
+                    // already stamped above, i.e. the title is
+                    // semantic at prompt start, before completion.
+                    if (promptEntered != null) promptEntered.countDown();
+                    final Object promptId = id;
+                    final boolean error = promptError;
+                    final CountDownLatch gate = promptGate;
+                    Thread releaser = new Thread(new Runnable() {
+                        @Override public void run() {
+                            awaitGate(gate);
+                            try {
+                                if (error) {
+                                    send("{\"jsonrpc\":\"2.0\",\"id\":" + promptId
+                                        + ",\"error\":{\"code\":-32003,\"message\":\"quota test error\"}}");
+                                } else {
+                                    send("{\"jsonrpc\":\"2.0\",\"id\":" + promptId
+                                        + ",\"result\":{\"stopReason\":\"end_turn\"}}");
+                                }
+                            } catch (Exception ignored) {
+                                // Backend gone (test teardown): nothing
+                                // to deliver the result to.
+                            }
+                        }
+                    }, "fake-acp-prompt-gate");
+                    releaser.setDaemon(true);
+                    releaser.start();
+                } else if (promptError) {
                     send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                         + ",\"error\":{\"code\":-32003,\"message\":\"quota test error\"}}");
                 } else {
@@ -458,6 +498,9 @@ public class SamuraBackendTest {
         final AtomicInteger counter = new AtomicInteger();
         volatile boolean promptError;
         volatile String promptTitle;
+        /** #40: forwarded to each spawned FakeServer (see there). */
+        volatile CountDownLatch promptGate;
+        volatile CountDownLatch promptEntered;
         volatile boolean initError;
         volatile boolean silentInit;
         volatile boolean spawnThrows;
@@ -484,6 +527,8 @@ public class SamuraBackendTest {
             String sid = "ses_" + counter.incrementAndGet();
             FakeServer server = new FakeServer(serverIn, serverOut, promptError, sid);
             server.promptTitle = promptTitle;
+            server.promptGate = promptGate;
+            server.promptEntered = promptEntered;
             server.initError = initError;
             server.silentInit = silentInit;
             server.listError = listError;
@@ -679,6 +724,69 @@ public class SamuraBackendTest {
                             .filter(i -> sessionId.equals(i.sessionId))
                             .findFirst().get().title);
         } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void promptStartRefreshLandsTitleBeforePromptCompletion() throws Exception {
+        // #40: the fake agent stamps the semantic title as soon as it
+        // receives the prompt but withholds the prompt result behind
+        // a gate, so the prompt is still in flight when the title
+        // becomes available. The during-prompt refresh (scheduled at
+        // prompt start) must land the title in the registry and fire
+        // onAgentSessionsRefreshed BEFORE any prompt-completion
+        // callback -- with the finish-time backstop pushed 60s out,
+        // it cannot be the thing that lands the title here.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptTitle = "Mid generation title";
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        backend.titleRefreshInFlightDelaysMs = new long[]{100L, 500L};
+        backend.titleRefreshDelaysMs = new long[]{60000L};
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            await("initial refresh settled untitled", () ->
+                    backend.getAgentSessions().stream()
+                            .anyMatch(i -> sessionId.equals(i.sessionId))
+                            && registry.get(sessionId) != null
+                            && registry.get(sessionId).title == null);
+            final int refreshedBeforePrompt = listener.agentSessionsRefreshed.size();
+
+            backend.sendPrompt(sessionId, "hi");
+
+            assertTrue("gated prompt received and held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+            await("registry title during generation", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "Mid generation title".equals(info.title);
+            });
+            assertTrue("title landed while the prompt is still in flight: "
+                            + "no prompt-completion callback may have fired yet",
+                    listener.promptFinishedSessions.isEmpty());
+            assertTrue("onAgentSessionsRefreshed must fire before prompt completion",
+                    listener.agentSessionsRefreshed.size() > refreshedBeforePrompt);
+            assertTrue("a during-prompt snapshot must carry the generated title",
+                    listener.agentSessionsRefreshed.stream().anyMatch(s -> {
+                        Integer idx = indexOfSession(s, sessionId);
+                        return idx != null
+                                && "Mid generation title".equals(s.get(idx).title);
+                    }));
+
+            // Releasing the gate lets the prompt finish normally; the
+            // finish-time lifecycle is untouched by the early refresh.
+            factory.promptGate.countDown();
+            await("prompt finished after gate release",
+                    () -> listener.promptFinishedReasons.contains("end_turn"));
+            assertTrue(listener.promptFinishedSessions.contains(sessionId));
+        } finally {
+            factory.promptGate.countDown();
             backend.stop();
         }
     }
