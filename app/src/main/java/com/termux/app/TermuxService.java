@@ -49,6 +49,7 @@ import com.termux.shared.shell.command.ExecutionCommand.ShellCreateMode;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
+import com.termux.app.backend.AgentSessionInfo;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.BinaryProvisioner;
 import com.termux.app.backend.ConfigOptionInfo;
@@ -160,6 +161,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onConfigFailed(sessionId, configId, message);
         }
+
+        @Override public void onAgentSessionsRefreshed(List<AgentSessionInfo> sessions) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onAgentSessionsRefreshed(sessions);
+        }
     };
 
     public SamuraBackend getSamuraBackend() {
@@ -240,6 +246,14 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             ? Collections.<SessionRegistry.SessionInfo>emptyList() : mSamuraBackend.getSessions();
     }
 
+    /** Cached agent {@code session/list} snapshot; empty when no
+     *  backend exists yet or no refresh has succeeded. */
+    public List<AgentSessionInfo> getSamuraAgentSessions() {
+        return mSamuraBackend == null
+            ? Collections.<AgentSessionInfo>emptyList()
+            : mSamuraBackend.getAgentSessions();
+    }
+
     public String getActiveSamuraSessionId() {
         return mSamuraBackend == null ? null : mSamuraBackend.getActiveSessionId();
     }
@@ -257,6 +271,26 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     public void samuraLoadSession(String sessionId) {
         if (mSamuraBackend != null) mSamuraBackend.loadSession(sessionId);
+    }
+
+    public void samuraRefreshSessions() {
+        if (mSamuraBackend != null) {
+            mSamuraBackend.refreshAgentSessions();
+        } else {
+            mBackendListener.onStatus("session/list failed: backend unavailable");
+        }
+    }
+
+    public void samuraDeleteSession(String sessionId) {
+        if (mSamuraBackend != null) {
+            mSamuraBackend.deleteSession(sessionId);
+            return;
+        }
+        // No backend: surface the same readable failure shape the
+        // backend emits instead of silently dropping the delete.
+        String sid = sessionId == null ? "" : sessionId;
+        mBackendListener.onStatus(
+                "session/delete failed [" + sid + "]: backend unavailable");
     }
 
     public void samuraSendPrompt(String sessionId, String text) {

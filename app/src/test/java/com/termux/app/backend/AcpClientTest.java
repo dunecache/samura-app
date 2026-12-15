@@ -45,6 +45,8 @@ public class AcpClientTest {
                                               java.util.List<ConfigOptionInfo> options) { }
         @Override public void onConfigFailed(String sessionId, String configId,
                                              String message) { }
+        @Override public void onAgentSessionsRefreshed(
+                java.util.List<AgentSessionInfo> sessions) { }
     }
 
     /** Scripted fake ACP server on the other end of the pipes. */

@@ -3,6 +3,8 @@ package com.termux.app.backend;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -160,6 +162,64 @@ public final class AcpClient {
         } catch (Exception ignored) {
         }
         transport.sendRequest("session/set_config_option", params, onOk, onErr,
+                requestTimeoutMs);
+    }
+
+    /** Full {@code session/list} page outcome: entries plus the opaque
+     *  {@code nextCursor} ({@code null} on the last page). */
+    public static final class ListSessionsResult {
+        public final List<AgentSessionInfo> sessions;
+        public final String nextCursor;
+
+        ListSessionsResult(List<AgentSessionInfo> sessions, String nextCursor) {
+            this.sessions = sessions == null
+                    ? Collections.<AgentSessionInfo>emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(sessions));
+            this.nextCursor = nextCursor == null || nextCursor.isEmpty()
+                    ? null : nextCursor;
+        }
+    }
+
+    /**
+     * {@code session/list {}} for the first page, or
+     * {@code {cursor}} (the previous page's opaque {@code nextCursor})
+     * for following pages (spike #18 §4; the cursor param name is
+     * schema-inferred, so callers must tolerate a failed follow-up
+     * page). Timed like new/load (30s default).
+     */
+    public void listSessions(String cursor, final Consumer<ListSessionsResult> onOk,
+                             final Consumer<JSONObject> onErr) {
+        JSONObject params = new JSONObject();
+        try {
+            if (cursor != null && !cursor.isEmpty()) params.put("cursor", cursor);
+        } catch (Exception ignored) {
+        }
+        transport.sendRequest("session/list", params, new Consumer<JSONObject>() {
+            @Override
+            public void accept(JSONObject result) {
+                if (onOk != null) {
+                    onOk.accept(new ListSessionsResult(
+                            AgentSessionInfo.parseResult(result),
+                            AgentSessionInfo.parseNextCursor(result)));
+                }
+            }
+        }, onErr, requestTimeoutMs);
+    }
+
+    /**
+     * {@code session/delete {sessionId}} (spike #18 §5: result
+     * {@code {}}; the id is gone from {@code session/list} afterwards
+     * and {@code session/load} fails {@code -32602}). Timed like
+     * new/load (30s default).
+     */
+    public void deleteSession(String sessionId,
+                              Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        JSONObject params = new JSONObject();
+        try {
+            params.put("sessionId", sessionId == null ? "" : sessionId);
+        } catch (Exception ignored) {
+        }
+        transport.sendRequest("session/delete", params, onOk, onErr,
                 requestTimeoutMs);
     }
 
