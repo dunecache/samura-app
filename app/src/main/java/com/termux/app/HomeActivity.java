@@ -67,6 +67,7 @@ import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TimelineReducer;
 import com.termux.app.home.TokenCounts;
+import com.termux.app.home.WriteCollapse;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
 
@@ -162,7 +163,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         String markdownText;
         List<MarkdownParser.Segment> markdownSegments;
         final List<MarkdownChild> markdownChildren = new ArrayList<>();
-        // THOUGHT / shell fold.
+        // THOUGHT / shell fold / collapsed write summary (#29).
         TextView labelView;
         TextView chevronView;
         TextView bodyView;
@@ -174,6 +175,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView detailView;
         LinearLayout contentView;
         View actionRowView;
+        // Collapsed-write summary row (#29): its label/chevron reuse
+        // the fields above; writeSummaryText caches the last plain
+        // summary rendered so unchanged binds skip the span rebuild.
+        View writeSummaryRow;
+        String writeSummaryText;
     }
 
     private static final class EarlierFoldHolder {
@@ -220,6 +226,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private String mPollSuccessToast;
     private final Set<String> mHiddenActionRows = new HashSet<>();
     private final Set<String> mExpandedShells = new HashSet<>();
+    // Manually expanded successful writes (#29); absent = collapsed
+    // by default. Same semantics as mExpandedThoughts/mExpandedShells.
+    private final Set<String> mExpandedWrites = new HashSet<>();
     private View mKeysExtra;
 
     // Incremental rendering (#21): one recycled holder per slot key, so
@@ -2252,8 +2261,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         content.setPadding(0, 0, 0, dp(22));
         holder.contentView = content;
 
-        // Fixed child order (title, elapsed, body, detail, actions);
-        // optional rows start GONE and are shown/hidden by bind.
+        // Fixed child order (title, elapsed, write summary, body,
+        // detail, actions); optional rows start GONE and are
+        // shown/hidden by bind.
         holder.titleView = makeText("", 15f, mInkColor);
         holder.titleView.setTypeface(MEDIUM);
         holder.titleView.setLayoutParams(new LinearLayout.LayoutParams(
@@ -2267,6 +2277,57 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.elapsedView.setLayoutParams(elapsedParams);
         holder.elapsedView.setVisibility(View.GONE);
         content.addView(holder.elapsedView);
+
+        // Collapsed-write summary row (#29): shown only for successful
+        // writes (WriteCollapse), replacing body/detail until the
+        // user taps it open. Mirrors the thought/shell summary rows.
+        LinearLayout writeSummary = new LinearLayout(this);
+        writeSummary.setOrientation(LinearLayout.HORIZONTAL);
+        writeSummary.setGravity(Gravity.CENTER_VERTICAL);
+        writeSummary.setMinimumHeight(dp(44));
+        writeSummary.setClickable(true);
+        writeSummary.setFocusable(true);
+        writeSummary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        holder.writeSummaryRow = writeSummary;
+
+        holder.labelView = makeText("", 14f, mInkColor);
+        holder.labelView.setMaxLines(1);
+        holder.labelView.setEllipsize(TextUtils.TruncateAt.END);
+        holder.labelView.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        writeSummary.addView(holder.labelView);
+
+        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
+        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView.setMinimumWidth(dp(44));
+        holder.chevronView.setMinimumHeight(dp(44));
+        writeSummary.addView(holder.chevronView);
+
+        writeSummary.setVisibility(View.GONE);
+        content.addView(writeSummary);
+
+        writeSummary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                TimelineReducer.Item current = holder.item;
+                if (current == null || !WriteCollapse.collapsesByDefault(current)) return;
+                String key = actionRowKey(current);
+                boolean nowExpanded = !mExpandedWrites.contains(key);
+                if (nowExpanded) {
+                    mExpandedWrites.add(key);
+                } else {
+                    mExpandedWrites.remove(key);
+                }
+                // Instant flip only: no render and no scroll (the
+                // expanded content was already bound; BottomStick
+                // owns following). Body-tap toggling is #30, not here.
+                holder.bodyView.setVisibility(nowExpanded
+                    && !nullToEmpty(current.body).isEmpty() ? View.VISIBLE : View.GONE);
+                holder.detailView.setVisibility(nowExpanded
+                    && !nullToEmpty(current.detail).isEmpty() ? View.VISIBLE : View.GONE);
+                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
+            }
+        });
 
         holder.bodyView = makeText("", 13.5f, mMuteColor);
         LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
@@ -2312,7 +2373,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
         String body = nullToEmpty(item.body);
         setTextIfChanged(holder.bodyView, body);
-        holder.bodyView.setVisibility(body.isEmpty() ? View.GONE : View.VISIBLE);
 
         // Tool detail stays plain monospace (#28): it is structured
         // command/cwd/path text, not prose markdown — its raised
@@ -2320,7 +2380,27 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // would strip legitimate shell asterisks/backticks.
         String detail = nullToEmpty(item.detail);
         setTextIfChanged(holder.detailView, detail);
-        holder.detailView.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
+
+        // Successful writes start collapsed (#29): the summary row
+        // stands in for body/detail until manually expanded.
+        // Running/failed writes and non-writes render exactly as
+        // before. Visibility is re-derived from the item outcome on
+        // every bind, so rebinds, later streaming items and replay
+        // cannot re-expand an untouched row; a manual expand sticks
+        // via mExpandedWrites (thought/shell-set semantics).
+        boolean collapsible = WriteCollapse.collapsesByDefault(item);
+        boolean expanded = WriteCollapse.isExpanded(collapsible,
+            mExpandedWrites.contains(actionRowKey(item)));
+        holder.bodyView.setVisibility(expanded && !body.isEmpty()
+            ? View.VISIBLE : View.GONE);
+        holder.detailView.setVisibility(expanded && !detail.isEmpty()
+            ? View.VISIBLE : View.GONE);
+        if (collapsible) {
+            bindWriteSummary(holder, item, expanded);
+            holder.writeSummaryRow.setVisibility(View.VISIBLE);
+        } else {
+            holder.writeSummaryRow.setVisibility(View.GONE);
+        }
 
         boolean showActions = item.status == TimelineReducer.Status.RUNNING
             && mInFlight && !mStopped
@@ -2332,6 +2412,29 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             detachView(holder.actionRowView);
             holder.actionRowView = null;
         }
+    }
+
+    /** Collapsed-write summary label (#29): basename in ink, then the
+     *  "+N lines · dir/" detail muted. Rebuilt only when the plain
+     *  summary changed, so ordinary rebinds never touch the row. */
+    private void bindWriteSummary(ItemViewHolder holder, TimelineReducer.Item item,
+                                  boolean expanded) {
+        WriteCollapse.Summary summary = WriteCollapse.summary(item);
+        String plain = summary.detail.isEmpty() ? summary.basename
+            : summary.basename + " \u00b7 " + summary.detail;
+        if (holder.writeSummaryText == null
+                || !plain.equals(holder.writeSummaryText)) {
+            SpannableStringBuilder sb = new SpannableStringBuilder(summary.basename);
+            if (!summary.detail.isEmpty()) {
+                int start = sb.length();
+                sb.append(" \u00b7 ").append(summary.detail);
+                sb.setSpan(new ForegroundColorSpan(mMuteColor), start, sb.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            holder.labelView.setText(sb);
+            holder.writeSummaryText = plain;
+        }
+        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
     }
 
     /** Elapsed label for a tool row: ticking while pending/running,
@@ -3042,6 +3145,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mExpandedThoughts.clear();
         mHiddenActionRows.clear();
         mExpandedShells.clear();
+        mExpandedWrites.clear();
         mEarlierExpanded = false;
         mStopped = false;
         // A session transition abandons any in-flight config switch and
