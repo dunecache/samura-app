@@ -72,6 +72,27 @@ public final class TimelineReducer {
          *  background shell) and never cleared, so later updates that
          *  omit name/kind/rawInput cannot un-classify the card. */
         public boolean task;
+        /** Sticky {@code rawInput.background==true} latch (#35 round 2):
+         *  set when any update for this toolCallId carries the flag
+         *  (in_progress proven; later updates omit rawInput). Never
+         *  cleared by a later rawInput without the flag. */
+        public boolean background;
+        /** Subagent description label (#35 round 2): latest non-empty
+         *  {@code rawInput.description}; also the child-session _meta
+         *  title used for routing fallback. Empty for non-subagents. */
+        public String taskDescription;
+        /** Child session id for subagent cards (#35 round 2): from the
+         *  launch ack's {@code rawOutput.metadata.sessionID}; routes
+         *  forwarded child updates into this card. Empty otherwise. */
+        public String childSessionId;
+        /** Routed child-session output (#35 round 2): child tool lines
+         *  and child chunk text appended by the reducer. Rendered
+         *  after {@code body} in the expanded subagent card; never a
+         *  parent transcript item. */
+        public String childBody;
+        /** Last child-tool line appended (consecutive-duplicate guard
+         *  for repeated child in_progress updates). */
+        String lastChildLine;
         /** Streaming-polish timing (0 = unset). {@code startedMs} is the
          *  first-chunk / first-sight time; {@code endedMs} freezes the
          *  duration for thoughts (last chunk) and tools (terminal
@@ -96,6 +117,10 @@ public final class TimelineReducer {
             this.toolKind = "";
             this.path = "";
             this.writeContent = "";
+            this.taskDescription = "";
+            this.childSessionId = "";
+            this.childBody = "";
+            this.lastChildLine = "";
         }
 
         /** Elapsed/duration in ms: frozen at {@code endedMs} once set,
@@ -118,6 +143,11 @@ public final class TimelineReducer {
     private String boundSessionId;
     private final Map<String, Item> chunksByKey = new HashMap<>();
     private final Map<String, Item> toolsById = new HashMap<>();
+    /** Child session id -> parent subagent card (#35 round 2). */
+    private final Map<String, Item> subagentByChildSession = new HashMap<>();
+    /** Message key -> subagent card for a routed {@code <subagent>}
+     *  completion message stream (best-effort; shape unproven). */
+    private final Map<String, Item> subagentChunksByKey = new HashMap<>();
     private final List<String> availableCommands = new ArrayList<>();
     private long usageUsed;
     private long usageSize;
@@ -155,11 +185,12 @@ public final class TimelineReducer {
         try {
             // Session isolation: once bound, drops updates belonging to
             // any other session (stale streams after a switch/new
-            // session). This also drops subagent child-session streams
-            // (#35): no in-repo shape links a child sessionId to a
-            // parent task card, so nothing is attributable safely —
-            // see TaskCard's routing decision. Unbound, or a params
-            // payload without a sessionId, applies as before.
+            // session). Forwarded subagent child updates are NOT
+            // foreign-session traffic: they arrive on the parent
+            // sessionId with _meta.opencode/child-session and are
+            // routed into their subagent card below (#35 round 2,
+            // proven by live capture). Unbound, or a params payload
+            // without a sessionId, applies as before.
             String paramsSessionId = updateParams.optString("sessionId", "");
             if (boundSessionId != null && !boundSessionId.isEmpty()
                     && !paramsSessionId.isEmpty()
@@ -168,19 +199,47 @@ public final class TimelineReducer {
             }
             JSONObject update = updateParams.optJSONObject("update");
             if (update == null) return;
+            // Forwarded child-session updates (#35 round 2, proven):
+            // they arrive on the PARENT sessionId carrying
+            // _meta.opencode/child-session. Route them into the
+            // matching subagent card — never into parent items.
+            JSONObject childMeta = childSessionMeta(update);
+            if (childMeta != null) {
+                handleChildUpdate(update, childMeta);
+                return;
+            }
             String kind = update.optString("sessionUpdate", "");
             if ("user_message_chunk".equals(kind)) {
                 handleUserChunk(update);
             } else if ("agent_message_chunk".equals(kind)) {
-                Item item = findOrCreateChunk(Kind.AGENT, update.optString("messageId", ""));
-                item.body = nullToEmpty(item.body) + chunkText(update);
-                noteChunk(item);
+                // Best-effort <subagent> completion routing (#35
+                // round 2; delivery shape NOT captured — see
+                // subagentCompletionCard): a parent chunk naming a
+                // registered child session completes that card
+                // instead of becoming a parent message.
+                Item routed = subagentCompletionCard(update);
+                if (routed != null) {
+                    appendChildText(routed, chunkText(update));
+                } else {
+                    Item item = findOrCreateChunk(Kind.AGENT, update.optString("messageId", ""));
+                    item.body = nullToEmpty(item.body) + chunkText(update);
+                    noteChunk(item);
+                }
             } else if ("agent_thought_chunk".equals(kind)) {
                 Item item = findOrCreateChunk(Kind.THOUGHT, update.optString("messageId", ""));
                 item.body = nullToEmpty(item.body) + chunkText(update);
                 noteChunk(item);
             } else if ("tool_call".equals(kind) || "tool_call_update".equals(kind)) {
-                handleTool(update);
+                // Belt-and-braces child routing (#35 round 2): a
+                // "<childSid>:call_…" toolCallId whose prefix is a
+                // registered child session routes into its card even
+                // if _meta was stripped upstream.
+                Item card = cardForChildToolCall(update.optString("toolCallId", ""));
+                if (card != null) {
+                    routeChildTool(card, update);
+                } else {
+                    handleTool(update);
+                }
             } else if ("usage_update".equals(kind)) {
                 // Absolute snapshot, never accumulated: a repeated or
                 // post-compact update replaces the prior values, so
@@ -234,6 +293,8 @@ public final class TimelineReducer {
         boundSessionId = null;
         chunksByKey.clear();
         toolsById.clear();
+        subagentByChildSession.clear();
+        subagentChunksByKey.clear();
         availableCommands.clear();
         usageUsed = 0;
         usageSize = 0;
@@ -522,9 +583,47 @@ public final class TimelineReducer {
         } else if (item.title == null || item.title.isEmpty()) {
             item.title = name;
         }
+        // Live task-card signals (#35 round 2, proven shapes — see
+        // TaskCard): sticky background latch, subagent description,
+        // classification, and the launch-ack child-session link.
+        // Evaluated against the item's stored name/title (updates
+        // routinely omit them) plus this update's rawInput/rawOutput.
+        JSONObject rawInput = update.optJSONObject("rawInput");
+        JSONObject rawOutput = update.optJSONObject("rawOutput");
+        JSONObject outMeta = rawOutput == null ? null
+            : rawOutput.optJSONObject("metadata");
+        if (rawInput != null && rawInput.optBoolean("background", false)) {
+            item.background = true;
+        }
+        if (rawInput != null) {
+            String description = rawInput.optString("description", "");
+            if (!description.isEmpty()) item.taskDescription = description;
+        }
+        if (!item.task && TaskCard.classify(item.toolName, item.title,
+                item.background, hasSubagentInput(rawInput))) {
+            item.task = true;
+        }
+        if (item.task && outMeta != null) {
+            String childSid = outMeta.optString("sessionID", "");
+            if (!childSid.isEmpty()) {
+                item.childSessionId = childSid;
+                subagentByChildSession.put(childSid, item);
+            }
+        }
         if (update.has("status")) {
             Status previous = item.status;
             Status mapped = mapStatus(update.optString("status", ""));
+            // Launch/backgrounding ack (#35 round 2, proven): a
+            // completed update whose rawOutput.metadata.status is
+            // "running" means the work is still running — the
+            // subagent launch ack and the background-shell ack both
+            // take this shape. Effective status stays RUNNING (no
+            // terminal freeze); elapsed continues. Only task cards
+            // get this reading — plain tools keep wire semantics.
+            boolean runningAck = item.task && mapped == Status.DONE
+                && outMeta != null && "running".equalsIgnoreCase(
+                    outMeta.optString("status", "").trim());
+            if (runningAck) mapped = Status.RUNNING;
             // Terminal statuses are sticky (#35): an out-of-order or
             // duplicated in_progress/pending after completed/failed
             // must not resurrect the card, and a completed<->failed
@@ -573,18 +672,162 @@ public final class TimelineReducer {
         if (!path.isEmpty()) item.path = path;
         String written = toolWriteContent(update);
         if (!written.isEmpty()) item.writeContent = written;
-        // Live task-card classification (#35): latched once matched
-        // (see TaskCard for the heuristic and its fail-safe limits).
-        // Uses the item's stored name/kind — completion updates often
-        // omit both — plus this update's rawInput.background flag.
-        if (!item.task) {
-            JSONObject rawInput = update.optJSONObject("rawInput");
-            boolean background = rawInput != null
-                && rawInput.optBoolean("background", false);
-            if (TaskCard.classify(item.toolName, item.toolKind, background)) {
-                item.task = true;
+    }
+
+    /** True when rawInput carries a non-empty subagent prompt signal
+     *  ({@code description}/{@code prompt}/{@code agent} — the proven
+     *  in_progress shape; the initial tool_call carries none). */
+    private static boolean hasSubagentInput(JSONObject rawInput) {
+        if (rawInput == null) return false;
+        return !rawInput.optString("description", "").isEmpty()
+            || !rawInput.optString("prompt", "").isEmpty()
+            || !rawInput.optString("agent", "").isEmpty();
+    }
+
+    /** The {@code _meta["opencode/child-session"]} object of an update,
+     *  or null for parent-originated updates (the discriminator). */
+    private static JSONObject childSessionMeta(JSONObject update) {
+        JSONObject meta = update.optJSONObject("_meta");
+        return meta == null ? null : meta.optJSONObject("opencode/child-session");
+    }
+
+    /** Card for a forwarded child update, or null when unresolvable
+     *  (the update is then dropped — never leaked as a parent item).
+     *  Primary link: child session id registered at launch ack.
+     *  Fallback: _meta title matches a card's captured description
+     *  (the proven equal strings), registering the id for later. */
+    private Item resolveSubagentCard(String childId, String metaTitle) {
+        if (childId != null && !childId.isEmpty()) {
+            Item known = subagentByChildSession.get(childId);
+            if (known != null) return known;
+        }
+        String wanted = metaTitle == null ? "" : metaTitle.trim();
+        if (!wanted.isEmpty()) {
+            Item found = findCardByDescription(wanted);
+            if (found != null) {
+                if (childId != null && !childId.isEmpty()) {
+                    subagentByChildSession.put(childId, found);
+                }
+                return found;
             }
         }
+        return null;
+    }
+
+    private Item findCardByDescription(String description) {
+        Item inItems = findCardByDescriptionIn(items, description);
+        return inItems != null ? inItems
+            : findCardByDescriptionIn(earlierItems, description);
+    }
+
+    private Item findCardByDescriptionIn(List<Item> list, String description) {
+        for (Item item : list) {
+            if (TaskCard.isSubagent(item)
+                    && description.equalsIgnoreCase(
+                        nullToEmpty(item.taskDescription).trim())) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    /** Routes one forwarded child update into its card. Tool kinds
+     *  append a deduped status line plus any content text; message
+     *  chunks append streaming text; everything else (usage,
+     *  commands, user chunks) is ignored so child traffic can never
+     *  move the parent ring or transcript. */
+    private void handleChildUpdate(JSONObject update, JSONObject meta) {
+        Item card = resolveSubagentCard(meta.optString("id", ""),
+            meta.optString("title", ""));
+        if (card == null) return;
+        String kind = update.optString("sessionUpdate", "");
+        if ("tool_call".equals(kind) || "tool_call_update".equals(kind)) {
+            routeChildTool(card, update);
+        } else if ("agent_message_chunk".equals(kind)
+                || "agent_thought_chunk".equals(kind)) {
+            appendChildText(card, chunkText(update));
+        }
+    }
+
+    /** Card registered for a {@code "<childSid>:call_…"} toolCallId. */
+    private Item cardForChildToolCall(String toolCallId) {
+        if (toolCallId == null) return null;
+        int separator = toolCallId.indexOf(':');
+        if (separator <= 0) return null;
+        return subagentByChildSession.get(toolCallId.substring(0, separator));
+    }
+
+    /** Appends one child tool event to the card: a deduped
+     *  {@code "▸ title (status)"} line, then any content text the
+     *  update carried (once — repeated updates must not duplicate). */
+    private void routeChildTool(Item card, JSONObject update) {
+        String title = update.optString("title", "").trim();
+        if (title.isEmpty()) title = update.optString("name", "").trim();
+        if (title.isEmpty()) {
+            title = update.optString("toolCallId", "");
+        }
+        String status = update.optString("status", "").trim();
+        String line = status.isEmpty() ? "\u25b8 " + title
+            : "\u25b8 " + title + " (" + status + ")";
+        appendChildLine(card, line);
+        String content = toolContentText(update);
+        if (!content.isEmpty()
+                && !nullToEmpty(card.childBody).endsWith(content)) {
+            appendChildText(card, content);
+        }
+    }
+
+    private void appendChildLine(Item card, String line) {
+        if (line.equals(card.lastChildLine)) return;
+        card.lastChildLine = line;
+        String body = nullToEmpty(card.childBody);
+        if (!body.isEmpty() && !body.endsWith("\n")) body += "\n";
+        card.childBody = body + line + "\n";
+    }
+
+    private void appendChildText(Item card, String text) {
+        if (text == null || text.isEmpty()) return;
+        card.childBody = nullToEmpty(card.childBody) + text;
+    }
+
+    /** Best-effort {@code <subagent>} completion detection (#35 round
+     * 2) — the delivery shape was NOT captured (child still running
+     *  at 180s), so this is deliberately narrow: a parent agent chunk
+     *  whose text contains {@code <subagent} <em>and</em> a registered
+     *  child session id completes that running card (status DONE,
+     *  duration frozen); the chunk text appends to the card instead
+     *  of the parent transcript. Later chunks of the same messageId
+     *  keep routing via {@link #subagentChunksByKey}. Anything else
+     *  (quoted tag, unknown session) stays a normal parent chunk. */
+    private Item subagentCompletionCard(JSONObject update) {
+        String messageId = update.optString("messageId", "");
+        String key = messageId.isEmpty() ? null : chunkKey(Kind.AGENT, messageId);
+        if (key != null) {
+            Item known = subagentChunksByKey.get(key);
+            if (known != null) return known;
+        }
+        String text = chunkText(update);
+        if (!text.contains("<subagent")) return null;
+        for (Map.Entry<String, Item> entry : subagentByChildSession.entrySet()) {
+            Item card = entry.getValue();
+            String childSid = entry.getKey();
+            if (card == null || childSid.isEmpty()
+                    || !text.contains(childSid)) {
+                continue;
+            }
+            if (card.status != Status.RUNNING
+                    && card.status != Status.PENDING) {
+                continue;
+            }
+            if (key != null) subagentChunksByKey.put(key, card);
+            if (!loadMode && card.endedMs <= 0) {
+                card.endedMs = nowMs();
+            }
+            card.status = Status.DONE;
+            card.streaming = false;
+            return card;
+        }
+        return null;
     }
 
     /** Primary file path named by this update: first ACP location,
