@@ -66,6 +66,8 @@ public final class SamuraBackend {
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
         @Override public void onConfigChanged(String sessionId,
                                               List<ConfigOptionInfo> options) { }
+        @Override public void onConfigFailed(String sessionId, String configId,
+                                             String message) { }
     };
 
     private final Runnable startupSweep;
@@ -274,36 +276,67 @@ public final class SamuraBackend {
                                 final String value) {
         final AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
-            listener.onStatus("acp not running");
+            failConfigSet(sessionId, configId, "acp not running");
             return;
         }
         if (sessionId == null || sessionId.isEmpty()
                 || configId == null || configId.isEmpty()
                 || value == null || value.isEmpty()) {
-            listener.onStatus("session/set_config_option failed: invalid arguments");
+            failConfigSet(sessionId, configId, "invalid arguments");
             return;
         }
         h.client().setConfigOption(sessionId, configId, value,
                 new Consumer<JSONObject>() {
                     @Override public void accept(JSONObject r) {
                         List<ConfigOptionInfo> stored;
+                        boolean stale;
                         synchronized (lock) {
-                            if (handle != h) return;
-                            stored = storeConfigOptionsLocked(sessionId,
+                            stale = handle != h;
+                            stored = stale ? null : storeConfigOptionsLocked(sessionId,
                                     ConfigOptionInfo.parseResult(r));
                         }
-                        if (stored != null) listener.onConfigChanged(sessionId, stored);
+                        if (stale) {
+                            failConfigSet(sessionId, configId,
+                                    "connection changed before agent confirmed");
+                        } else if (stored != null) {
+                            listener.onConfigChanged(sessionId, stored);
+                        } else {
+                            failConfigSet(sessionId, configId,
+                                    "empty configOptions in response");
+                        }
                     }
                 }, new Consumer<JSONObject>() {
                     @Override public void accept(JSONObject error) {
+                        boolean stale;
                         synchronized (lock) {
-                            if (handle != h) return;
+                            stale = handle != h;
                         }
                         String message = error == null ? "unknown error"
                                 : error.optString("message", error.toString());
-                        listener.onStatus("session/set_config_option failed: " + message);
+                        if (stale) {
+                            failConfigSet(sessionId, configId,
+                                    "connection changed before agent confirmed");
+                        } else {
+                            failConfigSet(sessionId, configId, message);
+                        }
                     }
                 });
+    }
+
+    /**
+     * Single failure exit for {@link #setConfigOption}: readable status in
+     * the exact {@code session/set_config_option failed [<sessionId>]: ...}
+     * shape drivers match on, plus the correlated
+     * {@link BackendListener#onConfigFailed} callback. Stored state is
+     * never touched here, so a failed switch cannot silently diverge from
+     * (or wedge) the driver's pending latch.
+     */
+    private void failConfigSet(String sessionId, String configId, String message) {
+        String sid = sessionId == null ? "" : sessionId;
+        String cid = configId == null ? "" : configId;
+        String msg = message == null || message.isEmpty() ? "unknown error" : message;
+        listener.onStatus("session/set_config_option failed [" + sid + "]: " + msg);
+        listener.onConfigFailed(sid, cid, msg);
     }
 
     /** Caller holds {@code lock}. Returns the stored snapshot to notify with,

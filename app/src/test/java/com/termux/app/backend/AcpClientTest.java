@@ -43,6 +43,8 @@ public class AcpClientTest {
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
         @Override public void onConfigChanged(String sessionId,
                                               java.util.List<ConfigOptionInfo> options) { }
+        @Override public void onConfigFailed(String sessionId, String configId,
+                                             String message) { }
     }
 
     /** Scripted fake ACP server on the other end of the pipes. */

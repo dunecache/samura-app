@@ -126,12 +126,22 @@ public class SamuraBackendTest {
             configChangedSessions.add(sessionId);
             configChangedOptions.add(options);
         }
+        final List<String> configFailedSessions = new CopyOnWriteArrayList<>();
+        final List<String> configFailedIds = new CopyOnWriteArrayList<>();
+        final List<String> configFailedMessages = new CopyOnWriteArrayList<>();
+        @Override public void onConfigFailed(String sessionId, String configId,
+                                             String message) {
+            configFailedSessions.add(sessionId);
+            configFailedIds.add(configId);
+            configFailedMessages.add(message);
+        }
     }
 
     static final class FakeServer implements Runnable {
         final BufferedReader in;
         final Writer out;
         final List<String> methods = new CopyOnWriteArrayList<>();
+        final List<JSONObject> setConfigParams = new CopyOnWriteArrayList<>();
         final boolean promptError;
         final String sessionId;
         volatile boolean initError;
@@ -241,6 +251,13 @@ public class SamuraBackendTest {
                 send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                     + ",\"result\":{\"configOptions\":" + configOptionsJson() + "}}");
             } else if ("session/set_config_option".equals(method)) {
+                JSONObject recorded = msg.optJSONObject("params");
+                if (recorded != null) {
+                    try {
+                        setConfigParams.add(new JSONObject(recorded.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
                 if (setConfigError) {
                     send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                         + ",\"error\":{\"code\":-32000,\"message\":\"set_config boom\"}}");
@@ -1165,6 +1182,11 @@ public class SamuraBackendTest {
                             listener.configChangedOptions
                                 .get(listener.configChangedOptions.size() - 1), "mode")));
             assertTrue(factory.server(0).methods.contains("session/set_config_option"));
+            assertEquals(1, factory.server(0).setConfigParams.size());
+            JSONObject forwarded = factory.server(0).setConfigParams.get(0);
+            assertEquals(sid, forwarded.optString("sessionId", ""));
+            assertEquals("mode", forwarded.optString("configId", ""));
+            assertEquals("plan", forwarded.optString("value", ""));
             assertEquals("plan", currentValueOf(backend.getConfigOptions(sid), "mode"));
             assertEquals("Plan", ConfigOptionInfo.findById(
                     backend.getConfigOptions(sid), "mode").labelForCurrent());
@@ -1191,8 +1213,13 @@ public class SamuraBackendTest {
             final int before = listener.configChangedSessions.size();
             backend.setConfigOption(sid, "mode", "plan");
             await("set error surfaces as status", () -> listener.statuses.stream()
-                    .anyMatch(s -> s.contains("session/set_config_option failed")
+                    .anyMatch(s -> s.contains("session/set_config_option failed [")
+                            && s.contains(sid)
                             && s.contains("set_config boom")));
+            await("set error fires correlated failure callback", () ->
+                    listener.configFailedSessions.contains(sid)
+                            && listener.configFailedIds.contains("mode")
+                            && listener.configFailedMessages.contains("set_config boom"));
             Thread.sleep(250);
             assertEquals("state must not change on error (no silent divergence)",
                     before, listener.configChangedSessions.size());
@@ -1200,6 +1227,62 @@ public class SamuraBackendTest {
         } finally {
             backend.stop();
         }
+    }
+
+    @Test
+    public void setConfigOptionForwardsModelAndEffortParams() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial config changed callback",
+                    () -> listener.configChangedSessions.contains(sid));
+
+            backend.setConfigOption(sid, "model", "google/gemini-2.5-flash-lite");
+            await("model switch confirmed", () ->
+                    "google/gemini-2.5-flash-lite".equals(
+                            currentValueOf(backend.getConfigOptions(sid), "model")));
+            backend.setConfigOption(sid, "effort", "high");
+            await("effort switch confirmed", () ->
+                    "high".equals(
+                            currentValueOf(backend.getConfigOptions(sid), "effort")));
+
+            List<JSONObject> sent = factory.server(0).setConfigParams;
+            assertEquals(2, sent.size());
+            assertEquals(sid, sent.get(0).optString("sessionId", ""));
+            assertEquals("model", sent.get(0).optString("configId", ""));
+            assertEquals("google/gemini-2.5-flash-lite",
+                    sent.get(0).optString("value", ""));
+            assertEquals(sid, sent.get(1).optString("sessionId", ""));
+            assertEquals("effort", sent.get(1).optString("configId", ""));
+            assertEquals("high", sent.get(1).optString("value", ""));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void setConfigOptionWhenAcpNotRunningFiresConfigFailed() throws Exception {
+        // Dead-handle path: must emit the correlated failure (status prefix
+        // + callback) so the driver's latch can never wedge.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        backend.setConfigOption("ses_dead", "mode", "plan");
+        assertTrue(listener.statuses.stream()
+                .anyMatch(s -> s.contains(
+                        "session/set_config_option failed [ses_dead]: acp not running")));
+        assertTrue(listener.configFailedSessions.contains("ses_dead"));
+        assertTrue(listener.configFailedIds.contains("mode"));
+        assertTrue(listener.configFailedMessages.contains("acp not running"));
+        assertTrue(backend.getConfigOptions("ses_dead").isEmpty());
     }
 
     @Test

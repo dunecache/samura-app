@@ -29,6 +29,8 @@ import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.termux.R;
@@ -197,10 +199,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private TextView mModelChip;
     private TextView mEffortChip;
     // Agent-confirmed config options for the active session (#19), plus the
-    // single in-flight set_config_option latch: chip labels change only in
-    // onConfigChanged, never optimistically.
+    // single in-flight set_config_option latch (null = idle): chip labels
+    // change only in onConfigChanged, never optimistically, and the latch
+    // clears only on the matching completion/failure for its session.
     private List<ConfigOptionInfo> mActiveConfigOptions;
-    private boolean mConfigInFlight;
+    private ConfigChips.PendingSwitch mPendingConfig;
+    private BottomSheetDialog mConfigPickerDialog;
     private ViewGroup mScrollContent;
     private TextView mSessionHeading;
     private TextView mSessionSub;
@@ -297,14 +301,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         @Override public void onStatus(final String status) {
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
-                    mLastStatus = status == null ? "" : status;
-                    if (status != null
-                            && status.startsWith("session/set_config_option failed")) {
-                        // Failed switch: backend state is unchanged, so the
-                        // chips keep (revert to) the last confirmed labels;
-                        // the status line above carries the readable error.
-                        mConfigInFlight = false;
-                        updateConfigChips();
+                    // A config failure carries its session id; a late one
+                    // for a previous session must neither overwrite this
+                    // session's status nor clear a newer pending latch
+                    // (the correlated onConfigFailed clears only its own).
+                    String failedSession = ConfigChips.failedSessionId(status);
+                    boolean staleConfigFailure = failedSession != null
+                            && mActiveSessionId != null
+                            && !failedSession.equals(mActiveSessionId);
+                    if (!staleConfigFailure) {
+                        mLastStatus = status == null ? "" : status;
                     }
                     updateStatusSubline();
                 }
@@ -355,11 +361,34 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             || !configSessionId.equals(mActiveSessionId)) return;
                     mActiveConfigOptions = options == null ? null
                             : new ArrayList<>(options);
-                    mConfigInFlight = false;
-                    if (mLastStatus != null && mLastStatus.startsWith(
-                            "session/set_config_option failed")) {
-                        mLastStatus = "";
+                    // Only the pending switch's own confirmation (same
+                    // session + config now at the requested value) clears
+                    // the latch and any failure text it owns; unrelated
+                    // load/new captures leave both untouched.
+                    if (ConfigChips.completesPending(
+                            mPendingConfig, configSessionId, options)) {
+                        mPendingConfig = null;
+                        if (mLastStatus != null && mLastStatus.startsWith(
+                                ConfigChips.CONFIG_FAILURE_PREFIX)) {
+                            mLastStatus = "";
+                        }
                     }
+                    updateConfigChips();
+                    updateStatusSubline();
+                }
+            });
+        }
+
+        @Override public void onConfigFailed(final String failedSessionId,
+                                             final String configId, String message) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Correlated latch release: only the pending switch's
+                    // own failure clears it. The readable text arrives on
+                    // the preceding onStatus (same queue order).
+                    if (!ConfigChips.matchesPendingFailure(
+                            mPendingConfig, failedSessionId, configId)) return;
+                    mPendingConfig = null;
                     updateConfigChips();
                     updateStatusSubline();
                 }
@@ -520,6 +549,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
             mServiceBindRequested = false;
         }
+        dismissConfigPicker();
         mContextDialog = null;
         mContextHeading = null;
         mContextBar = null;
@@ -695,7 +725,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         setTextIfChanged(mEffortChip, effortText);
 
         boolean hasSession = mActiveSessionId != null && mService != null;
-        boolean idle = hasSession && !mConfigInFlight;
+        boolean idle = hasSession && mPendingConfig == null;
         ConfigOptionInfo mode = ConfigChips.findById(options, ConfigChips.ID_MODE);
         ConfigOptionInfo model = ConfigChips.findById(options, ConfigChips.ID_MODEL);
         ConfigOptionInfo effort = ConfigChips.findById(options, ConfigChips.ID_EFFORT);
@@ -720,7 +750,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      *  here; it changes only when the agent confirms (onConfigChanged),
      *  and stays on the old value while the request is in flight. */
     private void onModeChipClicked() {
-        if (mService == null || mActiveSessionId == null || mConfigInFlight) return;
+        if (mService == null || mActiveSessionId == null || mPendingConfig != null) return;
         refreshConfigOptionsFromService();
         String target = ConfigChips.nextModeValue(
                 ConfigChips.findById(mActiveConfigOptions, ConfigChips.ID_MODE));
@@ -728,30 +758,56 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         requestConfigChange(ConfigChips.ID_MODE, target);
     }
 
-    /** Sends one confirmed-only switch; disables the chips until the
-     *  callback (success) or the set_config_option status (failure). */
+    /** Sends one confirmed-only switch for the active session; disables
+     *  the chips until its correlated confirmation (value now current) or
+     *  its correlated failure callback. */
     private void requestConfigChange(String configId, String value) {
-        if (mService == null || mActiveSessionId == null || mConfigInFlight) return;
+        if (mService == null || mActiveSessionId == null || mPendingConfig != null) return;
         if (value == null || value.isEmpty()) return;
-        mConfigInFlight = true;
+        String sessionId = mActiveSessionId;
+        mPendingConfig = new ConfigChips.PendingSwitch(sessionId, configId, value);
         updateConfigChips();
-        mService.samuraSetConfigOption(mActiveSessionId, configId, value);
+        mService.samuraSetConfigOption(sessionId, configId, value);
+    }
+
+    private void dismissConfigPicker() {
+        BottomSheetDialog dialog = mConfigPickerDialog;
+        mConfigPickerDialog = null;
+        if (dialog != null) {
+            try {
+                dialog.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     /** Bottom-sheet picker for model/effort, reusing the sessions-sheet
      *  styling (sheet background, heading, 58dp rows with a status dot,
-     *  raised background + leaf dot for the current value). Selecting the
-     *  current value just dismisses; any other row requests the switch. */
+     *  raised background + leaf dot for the current value). Rows are
+     *  lazy-bound through a RecyclerView (material transitively provides
+     *  it; no new dependency), so ~387 models inflate only visible rows.
+     *  The session is captured at show time and re-checked on click: a
+     *  stale picker can never switch the now-active session. Selecting
+     *  the current value just dismisses. */
     private void showConfigPicker(final String configId) {
-        if (mService == null || mActiveSessionId == null || mConfigInFlight) return;
+        if (mService == null || mActiveSessionId == null || mPendingConfig != null) return;
+        final String pickerSessionId = mActiveSessionId;
         refreshConfigOptionsFromService();
         final ConfigOptionInfo option = ConfigChips.findById(
                 mActiveConfigOptions, configId);
         if (option == null || option.options.isEmpty()) return;
 
         final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        mConfigPickerDialog = dialog;
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface dismissed) {
+                if (mConfigPickerDialog == dialog) mConfigPickerDialog = null;
+            }
+        });
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
+        content.setBackground(
+            ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
 
         String headingText = option.name != null && !option.name.isEmpty()
@@ -765,59 +821,122 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         heading.setLayoutParams(headingParams);
         content.addView(heading);
 
-        for (final ConfigOptionInfo.ConfigOptionValue valueOption : option.options) {
-            final boolean current = valueOption.value.equals(option.currentValue);
-            LinearLayout row = new LinearLayout(this);
+        RecyclerView list = new RecyclerView(this);
+        LinearLayoutManager layoutManager = new LinearLayoutManager(this);
+        list.setLayoutManager(layoutManager);
+        list.setHasFixedSize(true);
+        list.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        list.setAdapter(new ConfigPickerAdapter(
+                dialog, pickerSessionId, configId, option));
+        int currentIndex = ConfigChips.indexOfCurrent(option);
+        if (currentIndex >= 0) layoutManager.scrollToPosition(currentIndex);
+        content.addView(list);
+
+        dialog.setContentView(content);
+        dialog.show();
+    }
+
+    /** Lazy row binding for the config picker: identical row visuals and
+     *  click behavior to the former eager inflation, one recycled holder
+     *  per visible position. */
+    private final class ConfigPickerAdapter
+            extends RecyclerView.Adapter<ConfigPickerAdapter.Holder> {
+
+        private final BottomSheetDialog dialog;
+        private final String sessionId;
+        private final String configId;
+        private final List<ConfigOptionInfo.ConfigOptionValue> values;
+        private final String currentValue;
+
+        ConfigPickerAdapter(BottomSheetDialog dialog, String sessionId, String configId,
+                            ConfigOptionInfo option) {
+            this.dialog = dialog;
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.configId = configId == null ? "" : configId;
+            this.values = new ArrayList<>(option.options);
+            this.currentValue = option.currentValue == null ? "" : option.currentValue;
+        }
+
+        @Override public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
+            LinearLayout row = new LinearLayout(HomeActivity.this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setMinimumHeight(dp(58));
             row.setPadding(dp(12), dp(8), dp(12), dp(8));
             row.setClickable(true);
             row.setFocusable(true);
-            if (current) {
-                row.setBackground(
-                    ContextCompat.getDrawable(this, R.drawable.home_raised_radius16));
-            }
-            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rowParams.setMargins(0, 0, 0, dp(4));
+            RecyclerView.LayoutParams rowParams = new RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.bottomMargin = dp(4);
             row.setLayoutParams(rowParams);
 
-            View dot = new View(this);
-            dot.setBackground(circleDrawable(current ? mLeafColor : mLineColor));
+            View dot = new View(HomeActivity.this);
             LinearLayout.LayoutParams dotParams =
                 new LinearLayout.LayoutParams(dp(8), dp(8));
             dotParams.setMargins(0, 0, dp(12), 0);
             dot.setLayoutParams(dotParams);
             row.addView(dot);
 
-            LinearLayout texts = new LinearLayout(this);
+            LinearLayout texts = new LinearLayout(HomeActivity.this);
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView label = makeText(valueOption.label, 15f, mInkColor);
-            if (current) label.setTypeface(MEDIUM);
+            TextView label = makeText("", 15f, mInkColor);
             texts.addView(label);
-            if (!valueOption.label.equals(valueOption.value)) {
-                texts.addView(makeText(valueOption.value, 12f, mMuteColor));
-            }
+            TextView valueView = makeText("", 12f, mMuteColor);
+            valueView.setVisibility(View.GONE);
+            texts.addView(valueView);
             row.addView(texts);
+            return new Holder(row, dot, label, valueView);
+        }
 
-            row.setOnClickListener(new View.OnClickListener() {
+        @Override public void onBindViewHolder(Holder holder, int position) {
+            final ConfigOptionInfo.ConfigOptionValue valueOption = values.get(position);
+            final boolean current = valueOption.value.equals(currentValue);
+            holder.label.setText(valueOption.label);
+            holder.label.setTypeface(current ? MEDIUM : Typeface.DEFAULT);
+            if (!valueOption.label.equals(valueOption.value)) {
+                holder.valueView.setText(valueOption.value);
+                holder.valueView.setVisibility(View.VISIBLE);
+            } else {
+                holder.valueView.setVisibility(View.GONE);
+            }
+            holder.dot.setBackground(circleDrawable(current ? mLeafColor : mLineColor));
+            holder.row.setBackground(current
+                    ? ContextCompat.getDrawable(
+                            HomeActivity.this, R.drawable.home_raised_radius16)
+                    : null);
+            holder.row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     dialog.dismiss();
+                    // Stale-picker guard: never switch a different session
+                    // than the one this picker was shown for.
+                    if (!sessionId.equals(mActiveSessionId)) return;
                     if (!current) requestConfigChange(configId, valueOption.value);
                 }
             });
-            content.addView(row);
         }
 
-        ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackground(
-            ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
-        scrollView.addView(content);
-        dialog.setContentView(scrollView);
-        dialog.show();
+        @Override public int getItemCount() {
+            return values.size();
+        }
+
+        final class Holder extends RecyclerView.ViewHolder {
+            final LinearLayout row;
+            final View dot;
+            final TextView label;
+            final TextView valueView;
+
+            Holder(LinearLayout row, View dot, TextView label, TextView valueView) {
+                super(row);
+                this.row = row;
+                this.dot = dot;
+                this.label = label;
+                this.valueView = valueView;
+            }
+        }
     }
 
     private String currentStatusText() {
@@ -1973,10 +2092,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mEarlierExpanded = false;
         mStopped = false;
         // A session transition abandons any in-flight config switch and
-        // the previous session's confirmed options; the caller re-renders
-        // chips for the new active session right after.
-        mConfigInFlight = false;
+        // the previous session's confirmed options (and its picker); the
+        // caller re-renders chips for the new active session right after.
+        mPendingConfig = null;
         mActiveConfigOptions = null;
+        dismissConfigPicker();
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         mInFlight = false;
         renderTimeline();

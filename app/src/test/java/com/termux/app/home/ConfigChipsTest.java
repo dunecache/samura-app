@@ -14,10 +14,11 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
 /**
- * {@link ConfigChips}: pure chip label/selection mapping for #19. The
- * Activity wiring (sheet, disabled-while-in-flight, confirmed-only label
- * updates) is exercised only manually; these helpers carry every decision
- * that can be made without a view.
+ * {@link ConfigChips}: pure chip label/selection mapping for #19,
+ * including the pending-switch latch rules (success completes only when
+ * the confirmed value matches; failures match only their own session).
+ * The sheet rendering itself is Activity wiring; every decision it
+ * delegates to is covered here.
  */
 @RunWith(RobolectricTestRunner.class)
 public class ConfigChipsTest {
@@ -59,19 +60,24 @@ public class ConfigChipsTest {
 
     @Test
     public void labelForFallsBackWhenOptionMissingOrCurrentEmpty() {
-        // Effort is model-dependent and may be absent entirely (spike #18).
+        // No confirmed option => honest unknown for every chip, never a
+        // placebo default presented as agent state. (Effort is also
+        // model-dependent and may be absent entirely, spike #18.)
         List<ConfigOptionInfo> noEffort = Collections.singletonList(
             option("mode", "build", new String[][]{{"build", "Build"}}));
         assertEquals("\u2014", ConfigChips.effortLabel(noEffort));
-        assertEquals("Default model", ConfigChips.modelLabel(noEffort));
+        assertEquals("\u2014", ConfigChips.modelLabel(noEffort));
         assertEquals("Build", ConfigChips.modeLabel(noEffort));
-        assertEquals("Build", ConfigChips.modeLabel(null));
-        assertEquals("Default model", ConfigChips.modelLabel(Collections.emptyList()));
+        assertEquals("\u2014", ConfigChips.modeLabel(null));
+        assertEquals("\u2014", ConfigChips.modelLabel(Collections.emptyList()));
         assertEquals("\u2014", ConfigChips.effortLabel(null));
-        // Present but no value reported yet: still the fallback, never blank.
+        // Present but no value reported yet: still unknown, never blank.
         List<ConfigOptionInfo> emptyCurrent = Collections.singletonList(
             option("model", "", new String[][]{{"google/x", "google/X"}}));
-        assertEquals("Default model", ConfigChips.modelLabel(emptyCurrent));
+        assertEquals("\u2014", ConfigChips.modelLabel(emptyCurrent));
+        assertEquals("\u2014", ConfigChips.FALLBACK_MODE);
+        assertEquals("\u2014", ConfigChips.FALLBACK_MODEL);
+        assertEquals("\u2014", ConfigChips.FALLBACK_EFFORT);
     }
 
     @Test
@@ -91,6 +97,51 @@ public class ConfigChipsTest {
             option("mode", "build", new String[][]{})));
         assertNull(ConfigChips.nextModeValue(
             option("mode", "build", new String[][]{{"build", "Build"}})));
+    }
+
+    @Test
+    public void pendingSwitchCompletesOnlyOnMatchingConfirmedValue() {
+        // Latch release on success requires the pending session's config
+        // to be confirmed at the requested value.
+        ConfigChips.PendingSwitch pending =
+                new ConfigChips.PendingSwitch("ses_a", "mode", "plan");
+        List<ConfigOptionInfo> planNow = Collections.singletonList(
+            option("mode", "plan", new String[][]{{"build", "Build"}, {"plan", "Plan"}}));
+        List<ConfigOptionInfo> stillBuild = Collections.singletonList(
+            option("mode", "build", new String[][]{{"build", "Build"}, {"plan", "Plan"}}));
+        assertEquals(true, ConfigChips.completesPending(pending, "ses_a", planNow));
+        // Load/new capture showing the old value must not clear the latch.
+        assertEquals(false, ConfigChips.completesPending(pending, "ses_a", stillBuild));
+        // After a session switch, another session's confirmation is inert.
+        assertEquals(false, ConfigChips.completesPending(pending, "ses_b", planNow));
+        assertEquals(false, ConfigChips.completesPending(null, "ses_a", planNow));
+        assertEquals(false, ConfigChips.completesPending(pending, "ses_a", null));
+    }
+
+    @Test
+    public void pendingSwitchFailureMatchingIgnoresOtherSession() {
+        // Error-revert correlation: only the pending switch's own failure
+        // (same session, same config) may release the latch.
+        ConfigChips.PendingSwitch pending =
+                new ConfigChips.PendingSwitch("ses_b", "model", "google/x");
+        assertEquals(true, ConfigChips.matchesPendingFailure(pending, "ses_b", "model"));
+        assertEquals(true, ConfigChips.matchesPendingFailure(pending, "ses_b", ""));
+        assertEquals(false, ConfigChips.matchesPendingFailure(pending, "ses_a", "model"));
+        assertEquals(false, ConfigChips.matchesPendingFailure(pending, "ses_b", "effort"));
+        assertEquals(false, ConfigChips.matchesPendingFailure(null, "ses_b", "model"));
+        assertEquals(false, ConfigChips.matchesPendingFailure(pending, null, "model"));
+    }
+
+    @Test
+    public void failedStatusSessionParsing() {
+        assertEquals("ses_a", ConfigChips.failedSessionId(
+                "session/set_config_option failed [ses_a]: set_config boom"));
+        assertEquals("ses_dead", ConfigChips.failedSessionId(
+                "session/set_config_option failed [ses_dead]: acp not running"));
+        assertNull(ConfigChips.failedSessionId("acp not running"));
+        assertNull(ConfigChips.failedSessionId(
+                "session/set_config_option failed: no session bracket"));
+        assertNull(ConfigChips.failedSessionId(null));
     }
 
     @Test

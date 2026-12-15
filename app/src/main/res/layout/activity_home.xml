@@ -259,7 +259,7 @@
                     android:minHeight="44dp"
                     android:paddingStart="9dp"
                     android:paddingEnd="9dp"
-                    android:text="@string/home_mode_build"
+                    android:text="—"
                     android:textColor="@color/samura_leaf"
                     android:textSize="12.5sp"
                     android:textStyle="bold" />
@@ -275,7 +275,7 @@
                     android:minHeight="44dp"
                     android:paddingStart="9dp"
                     android:paddingEnd="9dp"
-                    android:text="@string/home_model_default"
+                    android:text="—"
                     android:textColor="@color/samura_mute"
                     android:textSize="12.5sp" />
 
@@ -289,7 +289,7 @@
                     android:minHeight="44dp"
                     android:paddingStart="9dp"
                     android:paddingEnd="9dp"
-                    android:text="@string/home_effort_max"
+                    android:text="—"
                     android:textColor="@color/samura_clay"
                     android:textSize="12.5sp"
                     android:textStyle="bold" />
