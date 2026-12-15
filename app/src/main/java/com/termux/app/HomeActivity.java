@@ -65,6 +65,7 @@ import com.termux.app.home.RingView;
 import com.termux.app.home.SessionTitle;
 import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
+import com.termux.app.home.TaskCard;
 import com.termux.app.home.TimelineReducer;
 import com.termux.app.home.TokenCounts;
 import com.termux.app.home.WriteCollapse;
@@ -180,6 +181,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // summary rendered so unchanged binds skip the span rebuild.
         View writeSummaryRow;
         String writeSummaryText;
+        // Live task-card summary row (#35): one-line collapsed chrome
+        // for task items while pending/running/done. Own label/
+        // chevron (the write row's are occupied by #29 state);
+        // taskSummaryText caches the last plain summary like
+        // writeSummaryText. markdownOwner tracks which item the
+        // pooled markdown children belong to (tool holders reuse
+        // the agent markdown fields above for subagent output).
+        View taskSummaryRow;
+        TextView taskLabelView;
+        TextView taskChevronView;
+        String taskSummaryText;
+        TimelineReducer.Item markdownOwner;
     }
 
     private static final class EarlierFoldHolder {
@@ -229,6 +242,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // Manually expanded successful writes (#29); absent = collapsed
     // by default. Same semantics as mExpandedThoughts/mExpandedShells.
     private final Set<String> mExpandedWrites = new HashSet<>();
+    // Manually expanded task cards (#35); absent = collapsed by
+    // default while pending/running/done. Same latch semantics.
+    private final Set<String> mExpandedTasks = new HashSet<>();
     private View mKeysExtra;
 
     // Incremental rendering (#21): one recycled holder per slot key, so
@@ -1553,7 +1569,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private boolean isShellItem(TimelineReducer.Item item) {
-        return item.kind == TimelineReducer.Kind.TOOL
+        // Task cards (#35) never fold into the shell-activity run:
+        // concurrent tasks render as independent cards.
+        return item.kind == TimelineReducer.Kind.TOOL && !item.task
             && ("execute".equals(item.toolKind) || "shell".equals(item.toolName));
     }
 
@@ -2329,6 +2347,56 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
         });
 
+        // Live task-card summary row (#35): shown only for task items
+        // while pending/running/done (TaskCard), replacing the
+        // title/elapsed lines with the one-line live summary.
+        // Mirrors the write-summary row (#29) above.
+        LinearLayout taskSummary = new LinearLayout(this);
+        taskSummary.setOrientation(LinearLayout.HORIZONTAL);
+        taskSummary.setGravity(Gravity.CENTER_VERTICAL);
+        taskSummary.setMinimumHeight(dp(44));
+        taskSummary.setClickable(true);
+        taskSummary.setFocusable(true);
+        taskSummary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        holder.taskSummaryRow = taskSummary;
+
+        holder.taskLabelView = makeText("", 14f, mInkColor);
+        holder.taskLabelView.setMaxLines(1);
+        holder.taskLabelView.setEllipsize(TextUtils.TruncateAt.END);
+        holder.taskLabelView.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        taskSummary.addView(holder.taskLabelView);
+
+        holder.taskChevronView = makeText("\u203a", 18f, mMuteColor);
+        holder.taskChevronView.setGravity(Gravity.CENTER);
+        holder.taskChevronView.setMinimumWidth(dp(44));
+        holder.taskChevronView.setMinimumHeight(dp(44));
+        taskSummary.addView(holder.taskChevronView);
+
+        taskSummary.setVisibility(View.GONE);
+        content.addView(taskSummary);
+
+        taskSummary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                TimelineReducer.Item current = holder.item;
+                if (current == null || !TaskCard.collapsesByDefault(current)) return;
+                String key = actionRowKey(current);
+                boolean nowExpanded = !mExpandedTasks.contains(key);
+                if (nowExpanded) {
+                    mExpandedTasks.add(key);
+                } else {
+                    mExpandedTasks.remove(key);
+                }
+                // Instant flip only: no render and no scroll (the
+                // #29 write-toggle precedent; BottomStick owns
+                // following, so a tap never force-scrolls).
+                applyTaskExpandedVisibility(holder, current, nowExpanded);
+                setTextIfChanged(holder.taskChevronView,
+                    nowExpanded ? "\u2304" : "\u203a");
+            }
+        });
+
         holder.bodyView = makeText("", 13.5f, mMuteColor);
         LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2336,6 +2404,19 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.bodyView.setLayoutParams(bodyParams);
         holder.bodyView.setVisibility(View.GONE);
         content.addView(holder.bodyView);
+
+        // Expanded subagent-task output (#35) renders markdown into
+        // this pooled column (the #28 agent-row machinery); shell
+        // tasks and non-tasks keep the plain bodyView above.
+        holder.markdownView = new LinearLayout(this);
+        holder.markdownView.setOrientation(LinearLayout.VERTICAL);
+        holder.markdownView.setClipChildren(false);
+        LinearLayout.LayoutParams markdownParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        markdownParams.setMargins(0, dp(2), 0, 0);
+        holder.markdownView.setLayoutParams(markdownParams);
+        holder.markdownView.setVisibility(View.GONE);
+        content.addView(holder.markdownView);
 
         holder.detailView = makeText("", 12f, mInkColor);
         holder.detailView.setTypeface(Typeface.MONOSPACE);
@@ -2389,12 +2470,27 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // cannot re-expand an untouched row; a manual expand sticks
         // via mExpandedWrites (thought/shell-set semantics).
         boolean collapsible = WriteCollapse.collapsesByDefault(item);
-        boolean expanded = WriteCollapse.isExpanded(collapsible,
+        boolean writeExpanded = WriteCollapse.isExpanded(collapsible,
             mExpandedWrites.contains(actionRowKey(item)));
-        holder.bodyView.setVisibility(expanded && !body.isEmpty()
-            ? View.VISIBLE : View.GONE);
-        holder.detailView.setVisibility(expanded && !detail.isEmpty()
-            ? View.VISIBLE : View.GONE);
+        // Task cards (#35) layer their own outcome-driven expansion
+        // on the same holder; a task item is never a collapsible
+        // write, so the two paths never both apply.
+        boolean taskItem = TaskCard.isTask(item);
+        boolean taskCollapsible = TaskCard.collapsesByDefault(item);
+        boolean taskExpanded = TaskCard.isExpanded(item,
+            mExpandedTasks.contains(actionRowKey(item)));
+        boolean expanded = taskItem ? taskExpanded : writeExpanded;
+        if (taskItem) {
+            applyTaskExpandedVisibility(holder, item, expanded);
+        } else {
+            holder.bodyView.setVisibility(expanded && !body.isEmpty()
+                ? View.VISIBLE : View.GONE);
+            if (holder.markdownView != null) {
+                holder.markdownView.setVisibility(View.GONE);
+            }
+            holder.detailView.setVisibility(expanded && !detail.isEmpty()
+                ? View.VISIBLE : View.GONE);
+        }
         if (collapsible) {
             bindWriteSummary(holder, item, expanded);
             holder.writeSummaryRow.setVisibility(View.VISIBLE);
@@ -2402,8 +2498,30 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             holder.writeSummaryRow.setVisibility(View.GONE);
         }
 
+        if (taskItem) {
+            // Background-shell output renders mono when expanded
+            // (subagent output goes through the markdown column).
+            if (TaskCard.isBackgroundShell(item)
+                    && holder.bodyView.getTypeface() != Typeface.MONOSPACE) {
+                holder.bodyView.setTypeface(Typeface.MONOSPACE);
+            }
+            if (taskCollapsible) {
+                holder.taskSummaryRow.setVisibility(View.VISIBLE);
+                bindTaskChrome(holder, item, System.currentTimeMillis());
+            } else {
+                // Failed task: the summary retires and the loud
+                // rendering takes over — title + elapsed (bound
+                // above) + expanded output, never auto-collapsed.
+                holder.taskSummaryRow.setVisibility(View.GONE);
+                holder.titleView.setVisibility(View.VISIBLE);
+            }
+        } else {
+            holder.taskSummaryRow.setVisibility(View.GONE);
+        }
+
         boolean showActions = item.status == TimelineReducer.Status.RUNNING
             && mInFlight && !mStopped
+            && (!taskItem || taskExpanded)
             && !mHiddenActionRows.contains(actionRowKey(item));
         if (showActions && holder.actionRowView == null) {
             holder.actionRowView = buildActionRow(item);
@@ -2435,6 +2553,108 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             holder.writeSummaryText = plain;
         }
         setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+    }
+
+    /** Expanded-body visibility for a task card (#35): shell tasks
+     *  show mono output in bodyView, subagent tasks show markdown
+     *  (#28 machinery) in the pooled column; detail (command/cwd)
+     *  follows the same expanded state. Shared by bind and the
+     *  summary tap handler so both flips agree. */
+    private void applyTaskExpandedVisibility(ItemViewHolder holder,
+                                             TimelineReducer.Item item,
+                                             boolean expanded) {
+        String body = nullToEmpty(item.body);
+        String detail = nullToEmpty(item.detail);
+        if (TaskCard.isBackgroundShell(item)) {
+            if (holder.markdownView != null) {
+                holder.markdownView.setVisibility(View.GONE);
+            }
+            holder.bodyView.setVisibility(expanded && !body.isEmpty()
+                ? View.VISIBLE : View.GONE);
+        } else {
+            holder.bodyView.setVisibility(View.GONE);
+            if (holder.markdownView != null) {
+                holder.markdownView.setVisibility(expanded && !body.isEmpty()
+                    ? View.VISIBLE : View.GONE);
+                if (expanded && !body.isEmpty()) {
+                    bindTaskMarkdown(holder, item, body);
+                }
+            }
+        }
+        holder.detailView.setVisibility(expanded && !detail.isEmpty()
+            ? View.VISIBLE : View.GONE);
+    }
+
+    /** Renders expanded subagent-task output through the pooled
+     *  markdown column (same segment reconciliation as agent rows);
+     *  unchanged text skips the rebuild, collapsed binds never
+     *  parse. A holder changing items clears the pooled children. */
+    private void bindTaskMarkdown(ItemViewHolder holder,
+                                  TimelineReducer.Item item, String text) {
+        if (holder.markdownOwner != item) {
+            holder.markdownOwner = item;
+            if (holder.markdownView != null) {
+                holder.markdownView.removeAllViews();
+            }
+            holder.markdownChildren.clear();
+            holder.markdownSegments = null;
+            holder.markdownText = null;
+        }
+        if (holder.markdownText != null
+                && (text == holder.markdownText
+                    || text.contentEquals(holder.markdownText))) {
+            return;
+        }
+        List<MarkdownParser.Segment> segments = MarkdownParser.parse(text);
+        renderMarkdownSegments(holder, segments);
+        holder.markdownText = text;
+        holder.markdownSegments = segments;
+    }
+
+    /** Collapsed task-card chrome (#35): the one-line summary row
+     *  replaces the title/elapsed lines (its detail carries live
+     *  elapsed or frozen duration). Called from bind and from the
+     *  elapsed ticker, which owns re-hiding elapsedView too. */
+    private void bindTaskChrome(ItemViewHolder holder,
+                                TimelineReducer.Item item, long nowMs) {
+        holder.titleView.setVisibility(View.GONE);
+        holder.elapsedView.setVisibility(View.GONE);
+        bindTaskSummary(holder, item, nowMs);
+    }
+
+    /** Task summary label (#35): task label in ink, muted
+     *  status/duration after it. Rebuilt only when the plain
+     *  summary changed (a running card's duration changes it once
+     *  per ticker second); the content description names the state
+     *  and the tap action for accessibility. */
+    private void bindTaskSummary(ItemViewHolder holder,
+                                 TimelineReducer.Item item, long nowMs) {
+        TaskCard.Summary summary = TaskCard.summary(item, nowMs);
+        String plain = summary.detail.isEmpty() ? summary.label
+            : summary.label + " \u00b7 " + summary.detail;
+        if (holder.taskSummaryText == null
+                || !plain.equals(holder.taskSummaryText)) {
+            SpannableStringBuilder sb = new SpannableStringBuilder(summary.label);
+            if (!summary.detail.isEmpty()) {
+                int start = sb.length();
+                sb.append(" \u00b7 ").append(summary.detail);
+                sb.setSpan(new ForegroundColorSpan(mMuteColor), start, sb.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            holder.taskLabelView.setText(sb);
+            holder.taskSummaryText = plain;
+        }
+        boolean expanded = TaskCard.isExpanded(item,
+            mExpandedTasks.contains(actionRowKey(item)));
+        setTextIfChanged(holder.taskChevronView, expanded ? "\u2304" : "\u203a");
+        String description = plain + (expanded
+            ? ". Expanded. Tap to collapse." : ". Tap to expand.");
+        CharSequence currentDescription =
+            holder.taskSummaryRow.getContentDescription();
+        if (currentDescription == null
+                || !description.contentEquals(currentDescription)) {
+            holder.taskSummaryRow.setContentDescription(description);
+        }
     }
 
     /** Elapsed label for a tool row: ticking while pending/running,
@@ -3123,6 +3343,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             } else if (item.kind == TimelineReducer.Kind.TOOL
                     && holder.elapsedView != null) {
                 bindElapsed(holder.elapsedView, item, now);
+                // Collapsed task cards carry their elapsed in the
+                // one-line summary (#35); tick that too (and re-hide
+                // the elapsed line bindElapsed just re-showed).
+                if (TaskCard.isTask(item)
+                        && item.status != TimelineReducer.Status.FAILED
+                        && holder.taskSummaryRow != null
+                        && holder.taskSummaryRow.getVisibility() == View.VISIBLE) {
+                    bindTaskChrome(holder, item, now);
+                }
             }
         }
     }
@@ -3146,6 +3375,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mHiddenActionRows.clear();
         mExpandedShells.clear();
         mExpandedWrites.clear();
+        mExpandedTasks.clear();
         mEarlierExpanded = false;
         mStopped = false;
         // A session transition abandons any in-flight config switch and
