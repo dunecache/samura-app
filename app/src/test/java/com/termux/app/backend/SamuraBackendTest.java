@@ -154,8 +154,23 @@ public class SamuraBackendTest {
         public void run() {
             alive = true;
             try {
-                String line;
-                while ((line = in.readLine()) != null) {
+                while (true) {
+                    String line;
+                    try {
+                        line = in.readLine();
+                    } catch (Throwable t) {
+                        // Includes "Write end dead"/"Pipe closed" once
+                        // the writer side is gone: record and stop —
+                        // retrying a dead pipe would just spin.
+                        death = t;
+                        System.err.println("FakeServer died: " + t);
+                        t.printStackTrace();
+                        break;
+                    }
+                    if (line == null) {
+                        death = new EOFException("FakeServer readLine returned null (EOF)");
+                        break;
+                    }
                     try {
                         handleLine(line);
                     } catch (Throwable t) {
@@ -167,11 +182,6 @@ public class SamuraBackendTest {
                         t.printStackTrace();
                     }
                 }
-                death = new EOFException("FakeServer readLine returned null (EOF)");
-            } catch (Throwable t) {
-                death = t;
-                System.err.println("FakeServer died: " + t);
-                t.printStackTrace();
             } finally {
                 alive = false;
             }
@@ -674,7 +684,22 @@ public class SamuraBackendTest {
             provisioner, factory, new SessionRegistry(new MemStore()),
             () -> { }, () -> { }, () -> { },
             new File("/tmp/sam-bt-home"), listener, 50, 50, state);
-        Thread starter = new Thread(() -> backend.start(), "samura-test-start");
+        // backend.start() spawns the fake pipes on this thread, which
+        // java.io pipes register as the writer thread for both
+        // directions; it must stay alive for the whole test or reads
+        // fail "Write end dead" once a buffer drains. Parked after
+        // start() returns (holding no backend locks: start() has
+        // returned and the watcher is a separate thread), released in
+        // finally after backend.stop().
+        CountDownLatch keepAlive = new CountDownLatch(1);
+        Thread starter = new Thread(() -> {
+            backend.start();
+            try {
+                keepAlive.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "samura-test-start");
         starter.start();
         try {
             assertTrue("blocking ensureInstalled entered within 30s",
@@ -731,6 +756,7 @@ public class SamuraBackendTest {
         } finally {
             provisioner.release.countDown();
             backend.stop();
+            keepAlive.countDown();
             starter.join(5000);
         }
     }
