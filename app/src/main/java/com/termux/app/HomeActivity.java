@@ -41,8 +41,9 @@ import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.ConfigChips;
-import com.termux.app.home.RingView;
 import com.termux.app.home.PendingPermissions;
+import com.termux.app.home.RingView;
+import com.termux.app.home.SessionTitle;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TimelineReducer;
 import com.termux.shared.logger.Logger;
@@ -1093,7 +1094,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         int total = mReducer.getItems().size() + mReducer.getEarlierItems().size();
         boolean show = title != null && total > 0;
         mSessionHeading.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) mSessionHeading.setText(title);
+        // Placeholder titles ("New session - <ISO>") show as the short
+        // "New session" label here (#24) so the heading never wraps the
+        // timestamp across two lines; semantic titles render verbatim.
+        if (show) mSessionHeading.setText(SessionTitle.displayTitle(title));
         String sub = mStopped ? "Stopped" : mLastStatus;
         boolean showSub = show && !sub.isEmpty();
         mSessionSub.setVisibility(showSub ? View.VISIBLE : View.GONE);
@@ -1115,7 +1119,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private String nameForSession(String sessionId) {
         String title = registryTitle(sessionId);
-        if (title != null) return title;
+        // Placeholder -> short "New session" for the header (#24);
+        // semantic titles verbatim; no title keeps the short-id fallback.
+        if (title != null) return SessionTitle.displayTitle(title);
         return sessionId == null ? "Session" : shortSessionId(sessionId);
     }
 
@@ -2179,6 +2185,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            // Sheet rows keep the FULL placeholder title verbatim
+            // (#24): with several untitled sessions open, identical
+            // "New session" rows would be indistinguishable — the ISO
+            // suffix is the only differentiator here. Header/heading
+            // map it to the short label instead (SessionTitle).
             final String name = info.title != null && !info.title.isEmpty()
                 ? info.title : shortSessionId(info.sessionId == null ? "" : info.sessionId);
             texts.addView(makeText(name, 15f, mInkColor));
