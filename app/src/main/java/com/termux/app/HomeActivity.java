@@ -9,13 +9,26 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.text.Editable;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.method.LinkMovementMethod;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.ClickableSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.LeadingMarginSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StrikethroughSpan;
+import android.text.style.StyleSpan;
+import android.text.style.TypefaceSpan;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -44,6 +57,7 @@ import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BottomStick;
 import com.termux.app.home.ConfigChips;
+import com.termux.app.home.MarkdownParser;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.RingView;
 import com.termux.app.home.SessionTitle;
@@ -78,6 +92,11 @@ import java.util.Set;
  * restarts per token); the live item shows a cursor, thoughts show
  * their duration, and running steps tick elapsed seconds.
  *
+ * <p>Markdown (#28): agent message rows render through
+ * {@link MarkdownParser} segments (pooled child views per segment,
+ * layout preserved per chunk); user echoes, thoughts, tool rows and
+ * shell folds keep their existing plain rendering.
+ *
  * <p>Config chips (#19): mode/model/effort reflect the backend's
  * agent-confirmed options for the active session. Taps go through
  * {@code session/set_config_option}; labels update only on the confirmed
@@ -107,13 +126,39 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         PendingPermission(String requestId) { this.requestId = requestId; }
     }
 
+    // Markdown child view types for agent rows (#28): pooled per
+    // segment index inside the agent column, reused across renders
+    // of the same item when the segment kind at that index is
+    // unchanged, replaced (never left stale) when it differs.
+    private static final int MD_TEXT = 0;
+    private static final int MD_CODE = 1;
+    private static final int MD_TABLE = 2;
+    private static final int MD_QUOTE = 3;
+    private static final int MD_RULE = 4;
+
+    private static final class MarkdownChild {
+        int type;
+        View root;
+        TextView textView;
+    }
+
     /** Recycled row views for one timeline slot (single item or a
      *  shell-activity fold), bound in place on every render. */
     private static final class ItemViewHolder {
         View root;
         TimelineReducer.Item item;
-        // USER / AGENT: root text itself or its bubble.
+        // USER: root text itself or its bubble. AGENT rows render
+        // markdown into markdownView instead (textView stays null).
         TextView textView;
+        // AGENT markdown (#28): column of pooled segment children,
+        // plus the last source/segments rendered into it, so an
+        // unchanged rebind (including a per-chunk rebind whose text
+        // did not reach this row) skips the rebuild entirely and a
+        // changed text reuses unchanged prefix segment views.
+        LinearLayout markdownView;
+        String markdownText;
+        List<MarkdownParser.Segment> markdownSegments;
+        final List<MarkdownChild> markdownChildren = new ArrayList<>();
         // THOUGHT / shell fold.
         TextView labelView;
         TextView chevronView;
@@ -1609,8 +1654,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 setTextIfChanged(holder.textView, nullToEmpty(item.body));
                 break;
             case AGENT:
-                holder.item = item;
-                setTextIfChanged(holder.textView, mReducer.displayBody(item));
+                bindAgentHolder(holder, item);
                 break;
             case THOUGHT:
                 bindThoughtHolder(holder, item);
@@ -1646,13 +1690,431 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private ItemViewHolder createAgentHolder() {
+        // Agent rows (#28) are a vertical column of pooled markdown
+        // segment children (prose TextViews interleaved with code /
+        // table scroll blocks, rule views and quote rows). The
+        // column carries the old single-TextView padding (2dp top,
+        // 14dp bottom) so mixed messages keep the same outer rhythm.
         ItemViewHolder holder = new ItemViewHolder();
-        holder.textView = makeText("", 15f, mInkColor);
-        holder.textView.setLayoutParams(new LinearLayout.LayoutParams(
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        holder.textView.setPadding(0, dp(2), 0, dp(14));
-        holder.root = holder.textView;
+        column.setPadding(0, dp(2), 0, dp(14));
+        holder.root = column;
+        holder.markdownView = column;
         return holder;
+    }
+
+    /**
+     * Binds one agent message through {@link MarkdownParser} (#28).
+     * Unchanged source text (the common case for every other row on
+     * a per-chunk render) returns without touching any child view.
+     * A different item landing in this holder resets all rich
+     * content first, so no stale segment view/span/link can survive.
+     */
+    private void bindAgentHolder(ItemViewHolder holder, TimelineReducer.Item item) {
+        String text = mReducer.displayBody(item);
+        if (holder.item != item) {
+            holder.item = item;
+            if (holder.markdownView != null) {
+                holder.markdownView.removeAllViews();
+            }
+            holder.markdownChildren.clear();
+            holder.markdownSegments = null;
+            holder.markdownText = null;
+        }
+        if (holder.markdownText != null
+                && (text == holder.markdownText
+                        || text.contentEquals(holder.markdownText))) {
+            return;
+        }
+        List<MarkdownParser.Segment> segments = MarkdownParser.parse(text);
+        renderMarkdownSegments(holder, segments);
+        holder.markdownText = text;
+        holder.markdownSegments = segments;
+    }
+
+    /**
+     * Reconciles parsed segments into the agent column: the child
+     * at each index is reused when its type still matches, replaced
+     * (removed and re-inserted at the same index) when it does not,
+     * trimmed when the message shrank, and only re-bound when its
+     * segment value actually changed — during streaming appends the
+     * settled prefix segments keep their existing views/spans.
+     */
+    private void renderMarkdownSegments(ItemViewHolder holder,
+                                        List<MarkdownParser.Segment> segments) {
+        LinearLayout container = holder.markdownView;
+        List<MarkdownParser.Segment> previous = holder.markdownSegments;
+        while (holder.markdownChildren.size() > segments.size()) {
+            MarkdownChild extra = holder.markdownChildren.remove(
+                    holder.markdownChildren.size() - 1);
+            detachView(extra.root);
+        }
+        for (int idx = 0; idx < segments.size(); idx++) {
+            MarkdownParser.Segment segment = segments.get(idx);
+            int type = markdownChildType(segment);
+            MarkdownChild child;
+            if (idx < holder.markdownChildren.size()
+                    && holder.markdownChildren.get(idx).type == type) {
+                child = holder.markdownChildren.get(idx);
+            } else {
+                child = createMarkdownChild(type);
+                if (idx < holder.markdownChildren.size()) {
+                    MarkdownChild stale = holder.markdownChildren.set(idx, child);
+                    detachView(stale.root);
+                    container.addView(child.root, Math.min(idx, container.getChildCount()));
+                } else {
+                    holder.markdownChildren.add(child);
+                    container.addView(child.root);
+                }
+            }
+            MarkdownParser.Segment prevSegment = previous != null
+                    && idx < previous.size() ? previous.get(idx) : null;
+            if (!segment.equals(prevSegment)) {
+                bindMarkdownChild(child, segment);
+            }
+        }
+    }
+
+    private static int markdownChildType(MarkdownParser.Segment segment) {
+        switch (segment.kind) {
+            case CODE_BLOCK:
+                return MD_CODE;
+            case TABLE:
+                return MD_TABLE;
+            case BLOCKQUOTE:
+                return MD_QUOTE;
+            case HORIZONTAL_RULE:
+                return MD_RULE;
+            default:
+                return MD_TEXT;
+        }
+    }
+
+    private MarkdownChild createMarkdownChild(int type) {
+        MarkdownChild child = new MarkdownChild();
+        child.type = type;
+        switch (type) {
+            case MD_QUOTE: {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                View bar = new View(this);
+                bar.setBackgroundColor(mMuteColor);
+                LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(
+                    dp(3), ViewGroup.LayoutParams.MATCH_PARENT);
+                barParams.setMargins(0, dp(2), dp(10), dp(2));
+                bar.setLayoutParams(barParams);
+                row.addView(bar);
+                TextView quote = makeText("", 15f, mMuteColor);
+                quote.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                row.addView(quote);
+                child.root = row;
+                child.textView = quote;
+                break;
+            }
+            case MD_CODE:
+            case MD_TABLE: {
+                HorizontalScrollView scroll = new HorizontalScrollView(this);
+                scroll.setHorizontalScrollBarEnabled(false);
+                scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                TextView block = makeText("", 12.5f, mInkColor);
+                block.setTypeface(Typeface.MONOSPACE);
+                block.setBackground(ContextCompat.getDrawable(this,
+                    R.drawable.home_detail_background));
+                block.setPadding(dp(12), dp(12), dp(12), dp(12));
+                block.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                scroll.addView(block);
+                child.root = scroll;
+                child.textView = block;
+                break;
+            }
+            case MD_RULE: {
+                View rule = new View(this);
+                rule.setBackgroundColor(mLineColor);
+                rule.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                child.root = rule;
+                break;
+            }
+            case MD_TEXT:
+            default: {
+                TextView text = makeText("", 15f, mInkColor);
+                text.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+                child.root = text;
+                child.textView = text;
+                break;
+            }
+        }
+        return child;
+    }
+
+    private void bindMarkdownChild(MarkdownChild child,
+                                   MarkdownParser.Segment segment) {
+        ViewGroup.MarginLayoutParams params =
+            (ViewGroup.MarginLayoutParams) child.root.getLayoutParams();
+        int top = 0;
+        int bottom = dp(8);
+        switch (segment.kind) {
+            case HEADING:
+                top = dp(segment.headingLevel <= 2 ? 10 : 8);
+                bottom = dp(4);
+                break;
+            case LIST_ITEM:
+                bottom = dp(2);
+                break;
+            case BLOCKQUOTE:
+                top = dp(2);
+                break;
+            case CODE_BLOCK:
+            case TABLE:
+                top = dp(6);
+                bottom = dp(8);
+                break;
+            case HORIZONTAL_RULE:
+                top = dp(10);
+                bottom = dp(10);
+                break;
+            default:
+                break;
+        }
+        if (params != null) {
+            params.topMargin = top;
+            params.bottomMargin = bottom;
+            child.root.setLayoutParams(params);
+        }
+        switch (segment.kind) {
+            case HORIZONTAL_RULE:
+                break;
+            case CODE_BLOCK: {
+                TextView block = child.textView;
+                resetMarkdownTextView(block, 12.5f, Typeface.MONOSPACE, mInkColor);
+                block.setBackground(ContextCompat.getDrawable(this,
+                    R.drawable.home_detail_background));
+                block.setPadding(dp(12), dp(12), dp(12), dp(12));
+                block.setText(segment.text);
+                break;
+            }
+            case TABLE:
+                bindMarkdownTable(child.textView, segment);
+                break;
+            default:
+                bindMarkdownInline(child.textView, segment);
+                break;
+        }
+    }
+
+    /** Full per-bind reset of a markdown TextView: size, typeface,
+     *  color, background, movement and selection are all re-applied
+     *  so a pooled view reused for a different segment kind can
+     *  never leak the previous kind's styling or link handling.
+     *  Text stays selectable throughout (long-press copy exposes
+     *  the rendered spannable text). */
+    private void resetMarkdownTextView(TextView view, float textSizeSp,
+                                       Typeface typeface, int color) {
+        view.setTextSize(textSizeSp);
+        view.setTypeface(typeface);
+        view.setTextColor(color);
+        view.setBackground(null);
+        view.setPadding(0, 0, 0, 0);
+        view.setMovementMethod(null);
+        view.setSingleLine(false);
+        view.setHorizontallyScrolling(false);
+        view.setTextIsSelectable(true);
+    }
+
+    private void bindMarkdownInline(TextView view, MarkdownParser.Segment segment) {
+        boolean heading = segment.kind == MarkdownParser.SegmentKind.HEADING;
+        boolean quote = segment.kind == MarkdownParser.SegmentKind.BLOCKQUOTE;
+        resetMarkdownTextView(view,
+                heading ? headingTextSize(segment.headingLevel) : 15f,
+                heading ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT,
+                quote ? mMuteColor : mInkColor);
+
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        String prefix = "";
+        if (segment.kind == MarkdownParser.SegmentKind.LIST_ITEM) {
+            prefix = segment.task
+                    ? (segment.checked ? "\u2611  " : "\u2610  ")
+                    : segment.ordered
+                            ? segment.number + ".  "
+                            : "\u2022  ";
+            int markerStart = sb.length();
+            sb.append(prefix);
+            sb.setSpan(new ForegroundColorSpan(
+                            segment.task && segment.checked ? mLeafColor : mMuteColor),
+                    markerStart, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        boolean hasLink = appendMarkdownSpans(sb, segment.spans);
+        if (!prefix.isEmpty()) {
+            // Hanging indent: wrapped lines align under the item
+            // text (past the marker), not under the marker itself.
+            int markerWidth = Math.round(view.getPaint().measureText(prefix));
+            if (markerWidth > 0 && sb.length() > 0) {
+                sb.setSpan(new LeadingMarginSpan.Standard(0, markerWidth),
+                        0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        view.setText(sb);
+        if (hasLink) {
+            view.setMovementMethod(LinkMovementMethod.getInstance());
+        }
+    }
+
+    private static float headingTextSize(int level) {
+        switch (level) {
+            case 1: return 21f;
+            case 2: return 19f;
+            case 3: return 17f;
+            case 4: return 16f;
+            case 5: return 15f;
+            default: return 14f;
+        }
+    }
+
+    /**
+     * Appends inline span data to {@code sb} applying Quiet Terminal
+     * styling; returns true when any link span was emitted (the
+     * caller then installs the link movement method). Code spans
+     * are monospace on the raised block color; emphasis flags stack
+     * (bold code stays bold).
+     */
+    private boolean appendMarkdownSpans(SpannableStringBuilder sb,
+                                        List<MarkdownParser.Span> spans) {
+        boolean hasLink = false;
+        for (MarkdownParser.Span span : spans) {
+            int start = sb.length();
+            sb.append(span.text);
+            int end = sb.length();
+            if (end <= start) continue;
+            if (span.code) {
+                sb.setSpan(new TypefaceSpan("monospace"), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new BackgroundColorSpan(mRaisedColor), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new ForegroundColorSpan(mClayColor), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new RelativeSizeSpan(0.92f), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (span.bold) {
+                sb.setSpan(new StyleSpan(Typeface.BOLD), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (span.italic) {
+                sb.setSpan(new StyleSpan(Typeface.ITALIC), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (span.strikethrough) {
+                sb.setSpan(new StrikethroughSpan(), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (span.isLink()) {
+                hasLink = true;
+                final String url = span.url;
+                sb.setSpan(new ForegroundColorSpan(mLeafColor), start, end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new ClickableSpan() {
+                    @Override public void onClick(View widget) {
+                        openMarkdownLink(url);
+                    }
+
+                    @Override public void updateDrawState(TextPaint ds) {
+                        ds.setColor(mLeafColor);
+                        ds.setUnderlineText(true);
+                    }
+                }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        return hasLink;
+    }
+
+    private void openMarkdownLink(String url) {
+        if (url == null || url.isEmpty()) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception ignored) {
+            // No browser / malformed URL: a tap must never crash the row.
+        }
+    }
+
+    /**
+     * Tables render as padded monospace lines inside their
+     * horizontal scroll block: each column is padded to its widest
+     * cell so columns align, the header row is bolded and a dashed
+     * separator row follows it. Cell inline spans are preserved.
+     */
+    private void bindMarkdownTable(TextView view, MarkdownParser.Segment segment) {
+        resetMarkdownTextView(view, 12f, Typeface.MONOSPACE, mInkColor);
+        view.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_detail_background));
+        view.setPadding(dp(12), dp(12), dp(12), dp(12));
+
+        int cols = segment.headerCells.size();
+        int[] widths = new int[cols];
+        for (int c = 0; c < cols; c++) {
+            widths[c] = MarkdownParser.Segment.plainOf(
+                    segment.headerCells.get(c)).length();
+        }
+        for (List<List<MarkdownParser.Span>> row : segment.rows) {
+            for (int c = 0; c < Math.min(cols, row.size()); c++) {
+                widths[c] = Math.max(widths[c],
+                        MarkdownParser.Segment.plainOf(row.get(c)).length());
+            }
+        }
+
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        boolean hasLink = appendTableRow(sb, segment.headerCells, widths);
+        int headerEnd = sb.length();
+        if (headerEnd > 0) {
+            sb.setSpan(new StyleSpan(Typeface.BOLD), 0, headerEnd,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        sb.append('\n');
+        int separatorStart = sb.length();
+        for (int c = 0; c < cols; c++) {
+            if (c > 0) sb.append("  ");
+            for (int k = 0; k < widths[c]; k++) sb.append('-');
+        }
+        sb.setSpan(new ForegroundColorSpan(mMuteColor), separatorStart,
+                sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        for (List<List<MarkdownParser.Span>> row : segment.rows) {
+            sb.append('\n');
+            hasLink |= appendTableRow(sb, row, widths);
+        }
+        view.setText(sb);
+        if (hasLink) {
+            view.setMovementMethod(LinkMovementMethod.getInstance());
+        }
+    }
+
+    private boolean appendTableRow(SpannableStringBuilder sb,
+                                   List<List<MarkdownParser.Span>> cells,
+                                   int[] widths) {
+        boolean hasLink = false;
+        for (int c = 0; c < widths.length; c++) {
+            if (c > 0) sb.append("  ");
+            List<MarkdownParser.Span> cell = c < cells.size()
+                    ? cells.get(c) : null;
+            int plainLength = 0;
+            if (cell != null) {
+                hasLink |= appendMarkdownSpans(sb, cell);
+                plainLength = MarkdownParser.Segment.plainOf(cell).length();
+            }
+            for (int pad = plainLength; pad < widths[c]; pad++) sb.append(' ');
+        }
+        return hasLink;
     }
 
     private ItemViewHolder createThoughtHolder(TimelineReducer.Item item) {
@@ -1841,6 +2303,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         setTextIfChanged(holder.bodyView, body);
         holder.bodyView.setVisibility(body.isEmpty() ? View.GONE : View.VISIBLE);
 
+        // Tool detail stays plain monospace (#28): it is structured
+        // command/cwd/path text, not prose markdown — its raised
+        // mono block is already the code rendering, and parsing it
+        // would strip legitimate shell asterisks/backticks.
         String detail = nullToEmpty(item.detail);
         setTextIfChanged(holder.detailView, detail);
         holder.detailView.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
