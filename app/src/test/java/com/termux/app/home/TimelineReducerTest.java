@@ -687,4 +687,293 @@ public class TimelineReducerTest {
         assertEquals(0, reducer.getUsageSize());
         assertTrue(reducer.getAvailableCommands().isEmpty());
     }
+
+    // --- Live task cards (#35) ---
+
+    @Test
+    public void taskLifecyclePendingRunningCompletedSingleCard() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.onPromptStarted();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_t\""
+                + ",\"name\":\"task\",\"title\":\"Research the spike\""
+                + ",\"kind\":\"other\",\"status\":\"pending\""
+                + ",\"rawInput\":{\"description\":\"Research the spike\"}}"));
+        assertEquals(1, reducer.getItems().size());
+        TimelineReducer.Item task = reducer.getItems().get(0);
+        assertTrue("subagent invocation classifies as a task card", task.task);
+        assertEquals(TimelineReducer.Status.PENDING, task.status);
+        assertTrue("running tasks collapse to the one-line summary",
+            TaskCard.collapsesByDefault(task));
+
+        clock.now = 4000;
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"in_progress\""
+                + ",\"content\":[{\"type\":\"content\",\"content\""
+                + ":{\"type\":\"text\",\"text\":\"reading fixtures\"}}]}"));
+        assertEquals("updates patch the same card", 1, reducer.getItems().size());
+        assertEquals(TimelineReducer.Status.RUNNING, task.status);
+        assertEquals(3000, task.durationMs(clock.now));
+
+        clock.now = 7000;
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"completed\""
+                + ",\"content\":[{\"type\":\"content\",\"content\""
+                + ":{\"type\":\"text\",\"text\":\"done: no task fixture\"}}]}"));
+        assertEquals(1, reducer.getItems().size());
+        assertEquals(TimelineReducer.Status.DONE, task.status);
+        assertEquals(6000, task.durationMs(clock.now));
+        clock.now = 60000;
+        assertEquals("duration freezes at completion",
+            6000, task.durationMs(clock.now));
+        assertEquals("done: no task fixture", task.body);
+        assertTrue("successful tasks auto-collapse",
+            TaskCard.collapsesByDefault(task));
+    }
+
+    @Test
+    public void backgroundFlaggedShellIsTaskPlainShellIsNot() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_bg\""
+                + ",\"name\":\"shell\",\"title\":\"shell\",\"kind\":\"execute\""
+                + ",\"status\":\"pending\""
+                + ",\"rawInput\":{\"command\":\"sleep 30\",\"cwd\":\"/work\""
+                + ",\"background\":true}}"));
+        TimelineReducer.Item flagged = reducer.getItems().get(0);
+        assertTrue(flagged.task);
+        assertTrue(TaskCard.isBackgroundShell(flagged));
+
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_plain\""
+                + ",\"name\":\"shell\",\"title\":\"echo hi\",\"kind\":\"execute\""
+                + ",\"status\":\"pending\""
+                + ",\"rawInput\":{\"command\":\"echo hi\",\"cwd\":\"/work\"}}"));
+        assertFalse("unflagged shell executions keep the fold behaviour",
+            reducer.getItems().get(1).task);
+    }
+
+    @Test
+    public void taskFailureStaysFailedAndExpanded() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_t\""
+                + ",\"name\":\"task\",\"title\":\"Research the spike\""
+                + ",\"kind\":\"other\",\"status\":\"in_progress\"}"));
+        TimelineReducer.Item task = reducer.getItems().get(0);
+        assertTrue(task.task);
+
+        clock.now = 3000;
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"failed\""
+                + ",\"content\":[{\"type\":\"content\",\"content\""
+                + ":{\"type\":\"text\",\"text\":\"boom\"}}]}"));
+        assertEquals(TimelineReducer.Status.FAILED, task.status);
+        assertFalse("failed tasks never auto-collapse",
+            TaskCard.collapsesByDefault(task));
+        assertTrue("failed tasks stay expanded and loud",
+            TaskCard.isExpanded(task, false));
+        assertEquals("boom", task.body);
+        assertEquals(2000, task.durationMs(clock.now));
+    }
+
+    @Test
+    public void duplicateTaskUpdatesDoNotDuplicateOrExtend() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        String start = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_t\""
+            + ",\"name\":\"task\",\"title\":\"Research the spike\""
+            + ",\"kind\":\"other\",\"status\":\"pending\"}";
+        reducer.apply(params(start));
+        reducer.apply(params(start));
+        String running = "{\"sessionUpdate\":\"tool_call_update\""
+            + ",\"toolCallId\":\"call_t\",\"status\":\"in_progress\"}";
+        clock.now = 2000;
+        reducer.apply(params(running));
+        reducer.apply(params(running));
+        String done = "{\"sessionUpdate\":\"tool_call_update\""
+            + ",\"toolCallId\":\"call_t\",\"status\":\"completed\"}";
+        clock.now = 5000;
+        reducer.apply(params(done));
+        long firstEnd = reducer.getItems().get(0).endedMs;
+        assertEquals(1, reducer.getItems().size());
+        assertEquals(5000, firstEnd);
+
+        clock.now = 9000;
+        reducer.apply(params(done));
+        assertEquals("duplicate completion must not extend the duration",
+            1, reducer.getItems().size());
+        assertEquals(firstEnd, reducer.getItems().get(0).endedMs);
+        assertEquals(4000, reducer.getItems().get(0).durationMs(clock.now));
+    }
+
+    @Test
+    public void outOfOrderRunningAfterCompletedDoesNotResurrect() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_t\""
+                + ",\"name\":\"task\",\"title\":\"Research the spike\""
+                + ",\"kind\":\"other\",\"status\":\"in_progress\"}"));
+        TimelineReducer.Item task = reducer.getItems().get(0);
+
+        clock.now = 4000;
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"completed\"}"));
+        assertEquals(TimelineReducer.Status.DONE, task.status);
+        assertEquals(4000, task.endedMs);
+
+        // Late/out-of-order non-terminal updates must not resurrect
+        // the card or restart its timer.
+        clock.now = 8000;
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"in_progress\"}"));
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"pending\"}"));
+        assertEquals("terminal status sticks", TimelineReducer.Status.DONE, task.status);
+        assertEquals(4000, task.endedMs);
+        assertEquals(3000, task.durationMs(clock.now));
+        assertEquals(1, reducer.getItems().size());
+    }
+
+    @Test
+    public void firstTerminalOutcomeWinsOverLaterFlip() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_t\""
+                + ",\"name\":\"task\",\"title\":\"Research the spike\""
+                + ",\"kind\":\"other\",\"status\":\"failed\"}"));
+        TimelineReducer.Item task = reducer.getItems().get(0);
+        assertEquals(TimelineReducer.Status.FAILED, task.status);
+
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"completed\"}"));
+        assertEquals("a late completed must not flip a failed card",
+            TimelineReducer.Status.FAILED, task.status);
+    }
+
+    @Test
+    public void terminalStickinessAppliesToPlainToolsToo() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\""
+                + ",\"name\":\"shell\",\"title\":\"echo hi\",\"kind\":\"execute\""
+                + ",\"status\":\"completed\"}"));
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\""
+                + ",\"status\":\"in_progress\"}"));
+        assertEquals(TimelineReducer.Status.DONE, reducer.getItems().get(0).status);
+    }
+
+    @Test
+    public void concurrentTasksAreIndependentCards() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_a\""
+                + ",\"name\":\"task\",\"title\":\"Task A\",\"kind\":\"other\""
+                + ",\"status\":\"pending\"}"));
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_b\""
+                + ",\"name\":\"shell\",\"title\":\"shell\",\"kind\":\"execute\""
+                + ",\"status\":\"pending\""
+                + ",\"rawInput\":{\"command\":\"sleep 5\",\"background\":true}}"));
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_a\""
+                + ",\"status\":\"completed\""
+                + ",\"content\":[{\"type\":\"content\",\"content\""
+                + ":{\"type\":\"text\",\"text\":\"A done\"}}]}"));
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_b\""
+                + ",\"status\":\"in_progress\"}"));
+        assertEquals(2, reducer.getItems().size());
+        TimelineReducer.Item a = reducer.getItems().get(0);
+        TimelineReducer.Item b = reducer.getItems().get(1);
+        assertTrue(a.task && b.task);
+        assertEquals(TimelineReducer.Status.DONE, a.status);
+        assertEquals(TimelineReducer.Status.RUNNING, b.status);
+        assertEquals("A done", a.body);
+        assertEquals("", b.body);
+    }
+
+    @Test
+    public void childSessionUpdatesNeverLeakIntoParentTaskCard() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.setSessionId("ses_parent");
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_parent\",\"update\":"
+            + "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_t\""
+            + ",\"name\":\"task\",\"title\":\"Research the spike\""
+            + ",\"kind\":\"other\",\"status\":\"in_progress\""
+            + ",\"content\":[{\"type\":\"content\",\"content\""
+            + ":{\"type\":\"text\",\"text\":\"parent work\"}}]}}"));
+        TimelineReducer.Item task = reducer.getItems().get(0);
+        assertTrue(task.task);
+
+        // Child-session stream (different sessionId): message chunks
+        // and even a same-toolCallId completion must not touch the
+        // parent transcript or card — no in-repo shape links the
+        // child session to this card (see TaskCard).
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_child\",\"update\":"
+            + "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\""
+            + ",\"content\":{\"type\":\"text\",\"text\":\"child output\"}}}"));
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_child\",\"update\":"
+            + "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+            + ",\"status\":\"completed\""
+            + ",\"content\":[{\"type\":\"content\",\"content\""
+            + ":{\"type\":\"text\",\"text\":\"child output\"}}]}}"));
+
+        assertEquals("no child items appended", 1, reducer.getItems().size());
+        assertEquals("parent card status untouched by child stream",
+            TimelineReducer.Status.RUNNING, task.status);
+        assertEquals("parent card body untouched", "parent work", task.body);
+    }
+
+    @Test
+    public void taskClassificationSurvivesCompletionWithoutKind() throws Exception {
+        // The fixture completion shape (see
+        // crossversion_musl_load.json) omits name/kind/title and
+        // carries rawOutput instead; the latched classification and
+        // title must survive it.
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_t\""
+                + ",\"name\":\"task\",\"title\":\"Research the spike\""
+                + ",\"kind\":\"other\",\"status\":\"pending\"}"));
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_t\""
+                + ",\"status\":\"completed\""
+                + ",\"content\":[{\"type\":\"content\",\"content\""
+                + ":{\"type\":\"text\",\"text\":\"finished\"}}]"
+                + ",\"rawOutput\":{\"metadata\":{\"status\":\"completed\"}}}"));
+        TimelineReducer.Item task = reducer.getItems().get(0);
+        assertTrue(task.task);
+        assertEquals(TimelineReducer.Status.DONE, task.status);
+        assertEquals("Research the spike", task.title);
+        assertEquals("finished", task.body);
+    }
+
+    @Test
+    public void completionOnlyFirstSeenUpdateDoesNotClassify() throws Exception {
+        // Fail-safe: a first-seen completion carrying no name/kind/
+        // rawInput has no classification signal and stays a plain
+        // action row.
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_x\""
+                + ",\"status\":\"completed\""
+                + ",\"content\":[{\"type\":\"content\",\"content\""
+                + ":{\"type\":\"text\",\"text\":\"hi\"}}]"
+                + ",\"rawOutput\":{\"metadata\":{\"exit\":0}}}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertFalse(item.task);
+        assertEquals(TimelineReducer.Status.DONE, item.status);
+    }
 }

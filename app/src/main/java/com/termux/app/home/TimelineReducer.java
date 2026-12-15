@@ -67,6 +67,11 @@ public final class TimelineReducer {
          *  is unchanged; the collapsed summary only counts its lines.
          *  Empty when no written text was reported. */
         public String writeContent;
+        /** Live task-card latch (#35): set once {@link TaskCard#classify}
+         *  matched this toolCallId (subagent invocation or flagged
+         *  background shell) and never cleared, so later updates that
+         *  omit name/kind/rawInput cannot un-classify the card. */
+        public boolean task;
         /** Streaming-polish timing (0 = unset). {@code startedMs} is the
          *  first-chunk / first-sight time; {@code endedMs} freezes the
          *  duration for thoughts (last chunk) and tools (terminal
@@ -150,8 +155,11 @@ public final class TimelineReducer {
         try {
             // Session isolation: once bound, drops updates belonging to
             // any other session (stale streams after a switch/new
-            // session). Unbound, or a params payload without a
-            // sessionId, applies as before.
+            // session). This also drops subagent child-session streams
+            // (#35): no in-repo shape links a child sessionId to a
+            // parent task card, so nothing is attributable safely —
+            // see TaskCard's routing decision. Unbound, or a params
+            // payload without a sessionId, applies as before.
             String paramsSessionId = updateParams.optString("sessionId", "");
             if (boundSessionId != null && !boundSessionId.isEmpty()
                     && !paramsSessionId.isEmpty()
@@ -516,8 +524,26 @@ public final class TimelineReducer {
         }
         if (update.has("status")) {
             Status previous = item.status;
-            item.status = mapStatus(update.optString("status", ""));
-            if (!loadMode) {
+            Status mapped = mapStatus(update.optString("status", ""));
+            // Terminal statuses are sticky (#35): an out-of-order or
+            // duplicated in_progress/pending after completed/failed
+            // must not resurrect the card, and a completed<->failed
+            // flip keeps the first terminal outcome. Content/title
+            // updates below still apply (late output is tolerated);
+            // only the status (and its frozen duration) sticks. A
+            // cancel/prompt-finish freeze is not terminal — the
+            // status stays RUNNING/PENDING there — so the resume
+            // path below is unaffected.
+            boolean terminalBefore = previous == Status.DONE
+                || previous == Status.FAILED;
+            boolean regression = terminalBefore
+                && (mapped == Status.PENDING || mapped == Status.RUNNING);
+            boolean terminalFlip = terminalBefore && mapped != previous
+                && (mapped == Status.DONE || mapped == Status.FAILED);
+            if (!regression && !terminalFlip) {
+                item.status = mapped;
+            }
+            if (!loadMode && item.status == mapped) {
                 if (item.startedMs <= 0) item.startedMs = nowMs();
                 if ((item.status == Status.DONE || item.status == Status.FAILED)
                         && item.endedMs <= 0) {
@@ -547,6 +573,18 @@ public final class TimelineReducer {
         if (!path.isEmpty()) item.path = path;
         String written = toolWriteContent(update);
         if (!written.isEmpty()) item.writeContent = written;
+        // Live task-card classification (#35): latched once matched
+        // (see TaskCard for the heuristic and its fail-safe limits).
+        // Uses the item's stored name/kind — completion updates often
+        // omit both — plus this update's rawInput.background flag.
+        if (!item.task) {
+            JSONObject rawInput = update.optJSONObject("rawInput");
+            boolean background = rawInput != null
+                && rawInput.optBoolean("background", false);
+            if (TaskCard.classify(item.toolName, item.toolKind, background)) {
+                item.task = true;
+            }
+        }
     }
 
     /** Primary file path named by this update: first ACP location,
