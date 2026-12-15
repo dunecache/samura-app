@@ -161,13 +161,18 @@ public final class TimelineReducer {
             } else if ("tool_call".equals(kind) || "tool_call_update".equals(kind)) {
                 handleTool(update);
             } else if ("usage_update".equals(kind)) {
+                // Absolute snapshot, never accumulated: a repeated or
+                // post-compact update replaces the prior values, so
+                // duplicates are idempotent. Negative values are
+                // malformed token counts; clamp them to the honest
+                // zero/unknown floor instead of storing them.
                 if (update.has("used")) {
-                    usageUsed = update.optLong("used", usageUsed);
+                    usageUsed = Math.max(0, update.optLong("used", usageUsed));
                 } else if (update.has("totalTokens")) {
-                    usageUsed = update.optLong("totalTokens", usageUsed);
+                    usageUsed = Math.max(0, update.optLong("totalTokens", usageUsed));
                 }
                 if (update.has("size")) {
-                    usageSize = update.optLong("size", usageSize);
+                    usageSize = Math.max(0, update.optLong("size", usageSize));
                 }
             } else if ("available_commands_update".equals(kind)) {
                 JSONArray arr = update.optJSONArray("availableCommands");
@@ -367,8 +372,24 @@ public final class TimelineReducer {
 
     /** Binds the reducer to one session: updates whose params carry a
      *  different sessionId are dropped. Null/empty unbinds. Cleared by
-     *  {@link #reset()}. */
+     *  {@link #reset()}.
+     *
+     *  <p>Binding to a <em>different</em> session also clears any usage
+     *  reported for the previous binding (#22): the ring goes unknown
+     *  until the newly bound session reports its own usage, never
+     *  carrying one session's tokens over to another. Re-binding the
+     *  same id is a no-op for usage, so an idempotent re-bind cannot
+     *  wipe live values. Callers that {@link #reset()} before binding
+     *  (poll-success adoption, session switch) are unaffected — the
+     *  usage is already zero there. */
     public synchronized void setSessionId(String sessionId) {
+        boolean changed = boundSessionId == null
+            ? sessionId != null
+            : !boundSessionId.equals(sessionId);
+        if (changed) {
+            usageUsed = 0;
+            usageSize = 0;
+        }
         boundSessionId = sessionId;
     }
 
@@ -388,6 +409,10 @@ public final class TimelineReducer {
         return usageSize;
     }
 
+    /** True when a context percentage is computable, i.e. the bound
+     *  session has reported a positive {@code size}. A reported
+     *  {@code used} without a size is still exposed via
+     *  {@link #getUsageUsed()} but yields no honest percentage. */
     public synchronized boolean hasUsage() {
         return usageSize > 0;
     }
