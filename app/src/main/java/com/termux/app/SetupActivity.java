@@ -394,7 +394,7 @@ public final class SetupActivity extends AppCompatActivity implements ServiceCon
 
     private ProvisioningState.Snapshot localFailedSnapshot(String detail) {
         return new ProvisioningState.Snapshot(ProvisioningState.Phase.FAILED,
-                -1, -1, false, detail, true);
+                -1, -1, false, detail, true, ProvisioningState.Phase.BOOTSTRAP);
     }
 
     private void onRetryClicked() {
@@ -421,15 +421,14 @@ public final class SetupActivity extends AppCompatActivity implements ServiceCon
     }
 
     /**
-     * Bootstrap failures carry the installer's raw (markdown/stacktrace)
-     * detail, unlike the backend's short human FAILED lines; the activity's
-     * installer-failure flag covers the common case and the detail shape
-     * covers recreation into an already-published bootstrap FAILED state.
+     * Bootstrap-vs-backend routing uses the snapshot's structured failed
+     * origin, never the human-readable detail string: bootstrap failures
+     * are published with {@code failedPhase == BOOTSTRAP} (including the
+     * local snapshot rendered before the service is bound), backend
+     * failures clear it.
      */
     private boolean isBootstrapFailure(ProvisioningState.Snapshot snapshot) {
-        if (mBootstrapFailed) return true;
-        String detail = snapshot.detail;
-        return detail != null && (detail.contains("\n") || detail.length() > 160);
+        return ProvisioningState.isBootstrapFailure(snapshot);
     }
 
     /** Single host-opening intent site for the setup flow. */

@@ -60,7 +60,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private static final String LOG_TAG = "HomeActivity";
     private static final int POLL_INTERVAL_MS = 300;
-    private static final int POLL_MAX_ATTEMPTS = 50; // ~15 s
+    private static final int POLL_MAX_ATTEMPTS = 50; // ~15 s fast window
+    private static final int POLL_SLOW_INTERVAL_MS = 2000;
     private static final Typeface MEDIUM =
         Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
@@ -89,7 +90,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private String mPollPreviousId;
     private int mPollAttempts;
     private String mLastStatus = "";
-    private boolean mModePlan;
     private boolean mEarlierExpanded;
     private boolean mStopped;
     private String mPollSuccessToast;
@@ -153,6 +153,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
             mPollAttempts++;
             if (mPollAttempts >= POLL_MAX_ATTEMPTS) {
+                if (mActiveSessionId == null) {
+                    // Fast window exhausted with no session adopted: do
+                    // not wedge the composer forever. The backend is the
+                    // sole session creator (loadOrNew on every initialize/
+                    // respawn), so keep discovering at a slow cadence
+                    // until it creates/loads a session this poll can
+                    // adopt (success path above clears mPolling). Pure
+                    // discovery avoids racing a duplicate session/new
+                    // against the backend's in-flight loadOrNew.
+                    mMainHandler.postDelayed(this, POLL_SLOW_INTERVAL_MS);
+                    return;
+                }
                 mPolling = false;
                 mPollSuccessToast = null;
                 updateComposerState();
@@ -296,9 +308,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSendClicked(); }
         });
-        mModeChip.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { toggleMode(); }
-        });
+        // Mode chip is a static label only: Build/Plan is not wired to
+        // the backend via config options yet, so it must carry no toggle,
+        // click, focus, or button semantics (a user must not believe
+        // "Plan" makes the agent read-only while it executes writes).
+        mModeChip.setClickable(false);
+        mModeChip.setFocusable(false);
+        mModeChip.setOnClickListener(null);
         mInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
@@ -408,7 +424,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      * the poll can tell the new session apart.
      */
     private void handleSessionOnConnect() {
-        if (mSessionInitDone || mService == null) return;
+        if (mService == null) return;
+        if (mSessionInitDone) {
+            // Reconnect after a disconnect stopped the poll (the poll
+            // runnable clears mPolling when the service vanished) while
+            // still no session was adopted: resume discovery against the
+            // originally captured previous id instead of staying wedged.
+            if (mActiveSessionId == null && !mPolling) {
+                startPollForNewSession(mPollPreviousId);
+            }
+            return;
+        }
         mSessionInitDone = true;
         String previous = mService.getActiveSamuraSessionId();
         mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
@@ -451,13 +477,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateStatusSubline();
         mInput.setText("");
         mService.samuraSendPrompt(mActiveSessionId, text);
-    }
-
-    private void toggleMode() {
-        mModePlan = !mModePlan;
-        mModeChip.setText(mModePlan
-            ? getString(R.string.home_mode_plan) : getString(R.string.home_mode_build));
-        mModeChip.setContentDescription(mModePlan ? "Mode: Plan" : "Mode: Build");
     }
 
     private void updateComposerState() {

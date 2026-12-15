@@ -45,6 +45,7 @@ public class SamuraBackendTest {
         final File prevBinary = new File(runtimeRoot, "versions/2.3.1/bin/opencode");
         volatile boolean ready = true;
         volatile boolean previous = false;
+        volatile boolean throwOnEnsure = false;
         volatile BinaryProvisioner.Result.FailureKind failureKind =
                 BinaryProvisioner.Result.FailureKind.DOWNLOAD;
         final AtomicInteger ensureCalls = new AtomicInteger();
@@ -53,6 +54,9 @@ public class SamuraBackendTest {
         @Override public BinaryProvisioner.Result ensureInstalled() {
             ensureCalls.incrementAndGet();
             events.add("provision");
+            if (throwOnEnsure) {
+                throw new RuntimeException("provision boom");
+            }
             if (!ready) {
                 return new BinaryProvisioner.Result(
                     BinaryProvisioner.Outcome.FAILED, null, null, "no binary", failureKind);
@@ -122,6 +126,7 @@ public class SamuraBackendTest {
         final boolean promptError;
         final String sessionId;
         volatile boolean initError;
+        volatile boolean silentInit;
 
         FakeServer(PipedInputStream in, PipedOutputStream out, boolean promptError, String sessionId) {
             this.in = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
@@ -152,7 +157,9 @@ public class SamuraBackendTest {
                     methods.add(method);
                     Object id = msg.get("id");
                     if ("initialize".equals(method)) {
-                        if (initError) {
+                        if (silentInit) {
+                            // Wedged-but-alive: record the method, never reply.
+                        } else if (initError) {
                             send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                                 + ",\"error\":{\"code\":-32000,\"message\":\"init boom\"}}");
                         } else {
@@ -201,6 +208,9 @@ public class SamuraBackendTest {
         final AtomicInteger counter = new AtomicInteger();
         volatile boolean promptError;
         volatile boolean initError;
+        volatile boolean silentInit;
+        volatile boolean spawnThrows;
+        volatile long requestTimeoutMs = AcpClient.DEFAULT_REQUEST_TIMEOUT_MS;
 
         FakeFactory(List<String> events) { this.events = events; }
 
@@ -209,6 +219,9 @@ public class SamuraBackendTest {
                 throws Exception {
             events.add("spawn");
             binaries.add(binary);
+            if (spawnThrows) {
+                throw new Exception("spawn boom");
+            }
             PipedInputStream clientIn = new PipedInputStream();
             PipedOutputStream serverOut = new PipedOutputStream(clientIn);
             PipedOutputStream clientOut = new PipedOutputStream();
@@ -216,9 +229,10 @@ public class SamuraBackendTest {
             String sid = "ses_" + counter.incrementAndGet();
             FakeServer server = new FakeServer(serverIn, serverOut, promptError, sid);
             server.initError = initError;
+            server.silentInit = silentInit;
             server.start();
             AcpTransport transport = new AcpTransport(clientIn, clientOut);
-            AcpClient client = new AcpClient(transport, listener);
+            AcpClient client = new AcpClient(transport, listener, requestTimeoutMs);
             transport.start();
             FakeHandle h = new FakeHandle(client, server);
             handles.add(h);
@@ -766,6 +780,176 @@ public class SamuraBackendTest {
             for (File kid : kids) deleteRecursive(kid);
         }
         f.delete();
+    }
+
+    @Test
+    public void provisionRuntimeExceptionPausesThenSuccessBecomesReady() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        // Wide retry window so the paused state is observable before any retry.
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener, 500);
+        lastProvisioner.throwOnEnsure = true;
+        try {
+            backend.start();
+            await("paused download state after provisioner RuntimeException", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.OPENCODE_DOWNLOAD
+                        && s.paused
+                        && "Waiting for connection…".equals(s.detail);
+            });
+            assertTrue(listener.statuses.stream()
+                .anyMatch(s -> s.contains("opencode provisioning failed")
+                        && s.contains("provision boom")));
+            assertTrue(factory.handles.isEmpty());
+            lastProvisioner.throwOnEnsure = false;
+            await("READY after provisioner stops throwing",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void provisionRuntimeExceptionsHaltAfterThreeUntilRetryProvisioning() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        lastProvisioner.throwOnEnsure = true;
+        try {
+            backend.start();
+            await("FAILED after three provisioner RuntimeExceptions", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.FAILED
+                        && s.retryable
+                        && "OpenCode download keeps failing".equals(s.detail)
+                        && s.failedPhase == null;
+            });
+            assertEquals(3, lastProvisioner.ensureCalls.get());
+            Thread.sleep(400);
+            assertEquals("halted backend must not provision again",
+                    3, lastProvisioner.ensureCalls.get());
+            assertTrue(factory.handles.isEmpty());
+            lastProvisioner.throwOnEnsure = false;
+            backend.retryProvisioning();
+            await("READY after retryProvisioning",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            assertTrue(lastProvisioner.ensureCalls.get() >= 4);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void terminalFailureHaltsImmediatelyUntilRetryProvisioning() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        lastProvisioner.ready = false;
+        lastProvisioner.failureKind = BinaryProvisioner.Result.FailureKind.TERMINAL;
+        try {
+            backend.start();
+            await("FAILED immediately on TERMINAL failure", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.FAILED
+                        && s.retryable
+                        && "no binary".equals(s.detail);
+            });
+            assertEquals(1, lastProvisioner.ensureCalls.get());
+            Thread.sleep(400);
+            assertEquals("halted backend must not provision again",
+                    1, lastProvisioner.ensureCalls.get());
+            assertTrue(factory.handles.isEmpty());
+            lastProvisioner.ready = true;
+            backend.retryProvisioning();
+            await("READY after retryProvisioning",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            assertTrue(lastProvisioner.ensureCalls.get() >= 2);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void extractFailurePausesThenSuccessBecomesReady() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        lastProvisioner.ready = false;
+        lastProvisioner.failureKind = BinaryProvisioner.Result.FailureKind.EXTRACT;
+        try {
+            backend.start();
+            await("paused download state on EXTRACT failure", () -> {
+                ProvisioningState.Snapshot s = lastState.snapshot();
+                return s.phase == ProvisioningState.Phase.OPENCODE_DOWNLOAD
+                        && s.paused
+                        && "no binary".equals(s.detail);
+            });
+            assertTrue(factory.handles.isEmpty());
+            lastProvisioner.ready = true;
+            await("READY after successful spawn/initialize",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void spawnFailureCountsAndRecoversWhenSpawnSucceeds() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.spawnThrows = true;
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("repeated spawn failures surface as status", () ->
+                    listener.statuses.stream()
+                        .filter(s -> s.contains("acp spawn failed")
+                                && s.contains("spawn boom")).count() >= 2);
+            assertEquals(ProvisioningState.Phase.PREPARING,
+                    lastState.snapshot().phase);
+            assertTrue(factory.handles.isEmpty());
+            factory.spawnThrows = false;
+            await("READY after spawn succeeds",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void initializeTimeoutFiresErrorAndCountsAsInitFailure() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        // Wedged-but-alive server: never answers initialize.
+        factory.silentInit = true;
+        factory.requestTimeoutMs = 200;
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+            new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("initialize timeout error callback fires", () ->
+                    listener.statuses.stream().anyMatch(s ->
+                        s.contains("acp initialize failed") && s.contains("timed out")));
+            // Init-failure counting proceeds: the watcher respawns.
+            await("second spawn after initialize timeout",
+                    () -> factory.handles.size() >= 2);
+            factory.silentInit = false;
+            await("READY after server answers initialize again",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+        } finally {
+            backend.stop();
+        }
     }
 
     @Test

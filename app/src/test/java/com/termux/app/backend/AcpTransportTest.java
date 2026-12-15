@@ -13,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -109,6 +110,45 @@ public class AcpTransportTest {
         org.json.JSONObject msg = new org.json.JSONObject(line);
         assertEquals(99, msg.getInt("id"));
         assertEquals(-32601, msg.getJSONObject("error").getInt("code"));
+    }
+
+    @Test
+    public void timedRequestExpiresWithTimeoutErrorAndLateResponseIgnored() throws Exception {
+        Pipe pipe = new Pipe();
+        AcpTransport t = pipe.transport;
+        CountDownLatch errLatch = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean okCalled =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicReference<JSONObject> errRef = new AtomicReference<>();
+        // Server never answers: the timed request must expire on its own.
+        t.sendRequest("initialize", new JSONObject(),
+            r -> okCalled.set(true),
+            e -> { errRef.set(e); errLatch.countDown(); }, 100);
+        assertTrue("timeout error callback must fire", errLatch.await(5, TimeUnit.SECONDS));
+        assertNotNull(errRef.get());
+        assertTrue(errRef.get().getString("message").contains("timed out"));
+        assertTrue(errRef.get().getString("message").contains("initialize"));
+        // Late response for the expired id must not fire the ok callback.
+        pipe.serverWrites("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":1}}");
+        Thread.sleep(300);
+        assertFalse(okCalled.get());
+        t.close();
+    }
+
+    @Test
+    public void untimedRequestDoesNotExpireAndCloseFailsIt() throws Exception {
+        Pipe pipe = new Pipe();
+        AcpTransport t = pipe.transport;
+        CountDownLatch errLatch = new CountDownLatch(1);
+        AtomicReference<JSONObject> errRef = new AtomicReference<>();
+        // Default (prompt-style) request: no timeout, stays pending.
+        t.sendRequest("session/prompt", new JSONObject(), r -> fail("unexpected ok"),
+            e -> { errRef.set(e); errLatch.countDown(); });
+        Thread.sleep(300);
+        assertEquals(1, errLatch.getCount());
+        t.close();
+        assertTrue(errLatch.await(5, TimeUnit.SECONDS));
+        assertNotNull(errRef.get());
     }
 
     @Test

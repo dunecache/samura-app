@@ -10,6 +10,10 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -28,10 +32,13 @@ public final class AcpTransport {
     }
 
     private static final class Pending {
+        final String method;
         final Consumer<JSONObject> onOk;
         final Consumer<JSONObject> onErr;
+        ScheduledFuture<?> timeoutFuture;
 
-        Pending(Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        Pending(String method, Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+            this.method = method;
             this.onOk = onOk;
             this.onErr = onErr;
         }
@@ -47,10 +54,20 @@ public final class AcpTransport {
     private volatile Runnable closeListener;
     private volatile boolean closed;
     private Thread reader;
+    // Single daemon thread expiring timed requests; created eagerly but
+    // the thread only starts on first use, and cancelled futures are
+    // dropped promptly (removeOnCancelPolicy). Shut down on close/EOF.
+    private final ScheduledThreadPoolExecutor timeoutScheduler;
 
     public AcpTransport(InputStream in, OutputStream out) {
         this.in = in;
         this.out = out;
+        this.timeoutScheduler = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread t = new Thread(runnable, "samura-acp-timeouts");
+            t.setDaemon(true);
+            return t;
+        });
+        this.timeoutScheduler.setRemoveOnCancelPolicy(true);
     }
 
     public void setNotificationHandler(NotificationHandler handler) {
@@ -73,14 +90,43 @@ public final class AcpTransport {
         reader.start();
     }
 
+    /** Unbounded request (used for {@code session/prompt}). */
     public void sendRequest(String method, JSONObject params,
                             Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        sendRequest(method, params, onOk, onErr, 0L);
+    }
+
+    /**
+     * Request with a timeout: if no matching response arrives within
+     * {@code timeoutMs} (<= 0 means unbounded), the pending entry is
+     * removed and {@code onErr} fires with a timeout error, exactly as
+     * if the peer had returned an error. A late response is then ignored
+     * (the pending entry is already gone).
+     */
+    public void sendRequest(final String method, JSONObject params,
+                            Consumer<JSONObject> onOk, Consumer<JSONObject> onErr,
+                            long timeoutMs) {
         if (closed) {
             if (onErr != null) onErr.accept(errorObject(-32000, "transport closed"));
             return;
         }
-        long id = nextId.incrementAndGet();
-        pending.put(id, new Pending(onOk, onErr));
+        final long id = nextId.incrementAndGet();
+        Pending p = new Pending(method, onOk, onErr);
+        pending.put(id, p);
+        if (timeoutMs > 0) {
+            try {
+                p.timeoutFuture = timeoutScheduler.schedule(new Runnable() {
+                    @Override public void run() {
+                        expirePending(id);
+                    }
+                }, timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                // Scheduler shut down concurrently with close(): fail now
+                // rather than leak a never-expiring pending entry.
+                expirePending(id);
+                return;
+            }
+        }
         JSONObject msg = base();
         try {
             msg.put("id", id);
@@ -88,9 +134,28 @@ public final class AcpTransport {
             msg.put("params", params == null ? new JSONObject() : params);
             sendRaw(msg);
         } catch (Exception e) {
-            pending.remove(id);
-            if (onErr != null) onErr.accept(errorObject(-32000, String.valueOf(e.getMessage())));
+            // Only the remover of the pending entry invokes a callback, so
+            // a timeout that already fired cannot double-report here.
+            if (pending.remove(id, p)) {
+                cancelTimeout(p);
+                if (onErr != null) onErr.accept(errorObject(-32000, String.valueOf(e.getMessage())));
+            }
         }
+    }
+
+    private void expirePending(long id) {
+        Pending p = pending.remove(id);
+        if (p == null || p.onErr == null) return;
+        try {
+            p.onErr.accept(errorObject(-32000, "request timed out: " + p.method));
+        } catch (RuntimeException ignored) {
+            // A throwing error callback must never kill the scheduler thread.
+        }
+    }
+
+    private static void cancelTimeout(Pending p) {
+        ScheduledFuture<?> f = p.timeoutFuture;
+        if (f != null) f.cancel(false);
     }
 
     public void sendNotification(String method, JSONObject params) {
@@ -218,6 +283,7 @@ public final class AcpTransport {
             long id = parseId(msg.opt("id"));
             Pending p = pending.remove(id);
             if (p == null) return;
+            cancelTimeout(p);
             JSONObject error = msg.optJSONObject("error");
             try {
                 if (error != null) {
@@ -234,10 +300,17 @@ public final class AcpTransport {
     private void failAllPending(String reason) {
         for (Map.Entry<Long, Pending> e : pending.entrySet()) {
             pending.remove(e.getKey());
+            cancelTimeout(e.getValue());
             if (e.getValue().onErr != null) {
-                e.getValue().onErr.accept(errorObject(-32000, reason));
+                try {
+                    e.getValue().onErr.accept(errorObject(-32000, reason));
+                } catch (RuntimeException ignored) {
+                }
             }
         }
+        // Transport is dead (close() or reader EOF — the only callers);
+        // release the timeout thread instead of leaking it per respawn.
+        timeoutScheduler.shutdown();
     }
 
     /** Error callbacks always receive the JSON-RPC error object itself ({code,message}). */

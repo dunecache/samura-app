@@ -180,7 +180,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     public void publishBootstrapFailed(String detail) {
         synchronized (mProvisioningState) {
             if (isBootstrapPublishablePhase()) {
-                mProvisioningState.failed(detail, true);
+                mProvisioningState.bootstrapFailed(detail, true);
             }
         }
     }
@@ -204,14 +204,18 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     }
 
     /**
-     * Bootstrap publishes may move BOOTSTRAP or a prior FAILED back into a
-     * bootstrap state (bootstrap retry), but must never regress
-     * OPENCODE_DOWNLOAD, PREPARING, or READY. Callers hold the state monitor.
+     * Bootstrap publishes may move BOOTSTRAP or a bootstrap-origin FAILED
+     * back into a bootstrap state (bootstrap retry), but must never regress
+     * OPENCODE_DOWNLOAD, PREPARING, READY, or a backend-origin FAILED
+     * (a halted backend FAILED must not be moved to PREPARING, where no
+     * respawn would ever happen and "Try again" would disappear).
+     * Callers hold the state monitor.
      */
     private boolean isBootstrapPublishablePhase() {
-        ProvisioningState.Phase phase = mProvisioningState.snapshot().phase;
-        return phase == ProvisioningState.Phase.BOOTSTRAP
-                || phase == ProvisioningState.Phase.FAILED;
+        ProvisioningState.Snapshot snapshot = mProvisioningState.snapshot();
+        return snapshot.phase == ProvisioningState.Phase.BOOTSTRAP
+                || (snapshot.phase == ProvisioningState.Phase.FAILED
+                        && snapshot.failedPhase == ProvisioningState.Phase.BOOTSTRAP);
     }
 
     public void setSamuraBackendListener(BackendListener listener) {

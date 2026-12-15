@@ -156,6 +156,42 @@ public class ProvisioningStateTest {
     }
 
     @Test
+    public void bootstrapFailedSetsFailedPhaseAndBackendFailedClearsIt() {
+        AtomicLong clock = new AtomicLong(0);
+        ProvisioningState state = new ProvisioningState(clock::get);
+
+        state.bootstrapFailed("extraction blew up\nstacktrace", true);
+        ProvisioningState.Snapshot snapshot = state.snapshot();
+        assertEquals(ProvisioningState.Phase.FAILED, snapshot.phase);
+        assertEquals(ProvisioningState.Phase.BOOTSTRAP, snapshot.failedPhase);
+        assertTrue(ProvisioningState.isBootstrapFailure(snapshot));
+
+        // Backend failed() clears the bootstrap origin.
+        state.failed("OpenCode keeps failing to start", true);
+        snapshot = state.snapshot();
+        assertEquals(ProvisioningState.Phase.FAILED, snapshot.phase);
+        assertEquals(null, snapshot.failedPhase);
+        assertFalse(ProvisioningState.isBootstrapFailure(snapshot));
+
+        // Leaving FAILED clears the origin as well.
+        state.bootstrapFailed("again", true);
+        assertEquals(ProvisioningState.Phase.BOOTSTRAP, state.snapshot().failedPhase);
+        state.beginDownload();
+        assertEquals(null, state.snapshot().failedPhase);
+        assertFalse(ProvisioningState.isBootstrapFailure(state.snapshot()));
+    }
+
+    @Test
+    public void sixArgSnapshotDefaultsFailedPhaseToNull() {
+        ProvisioningState.Snapshot snapshot =
+                new ProvisioningState.Snapshot(ProvisioningState.Phase.FAILED,
+                        -1, -1, false, "backend detail\nwith newline", true);
+        assertEquals(null, snapshot.failedPhase);
+        // Detail shape must no longer classify a failure as bootstrap.
+        assertFalse(ProvisioningState.isBootstrapFailure(snapshot));
+    }
+
+    @Test
     public void shouldEnterSetupFalseOnlyWhenReady() {
         assertTrue(ProvisioningState.shouldEnterSetup(null));
         for (ProvisioningState.Phase phase : ProvisioningState.Phase.values()) {

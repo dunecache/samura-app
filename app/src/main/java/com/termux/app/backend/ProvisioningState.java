@@ -32,15 +32,30 @@ public final class ProvisioningState {
         public final String detail;
         /** FAILED only: show a retry action. */
         public final boolean retryable;
+        /**
+         * FAILED only: the phase that produced the failure, or null when
+         * the failure came from the backend (not bootstrap). Lets the UI
+         * route "Try again" (re-run extraction vs. retry provisioning)
+         * and lets bootstrap publishes be gated without sniffing the
+         * human-readable {@link #detail} string.
+         */
+        public final Phase failedPhase;
 
         public Snapshot(Phase phase, long bytesDownloaded, long totalBytes,
                         boolean paused, String detail, boolean retryable) {
+            this(phase, bytesDownloaded, totalBytes, paused, detail, retryable, null);
+        }
+
+        public Snapshot(Phase phase, long bytesDownloaded, long totalBytes,
+                        boolean paused, String detail, boolean retryable,
+                        Phase failedPhase) {
             this.phase = phase;
             this.bytesDownloaded = bytesDownloaded;
             this.totalBytes = totalBytes;
             this.paused = paused;
             this.detail = detail;
             this.retryable = retryable;
+            this.failedPhase = failedPhase;
         }
 
         @Override
@@ -57,12 +72,14 @@ public final class ProvisioningState {
                     && totalBytes == other.totalBytes
                     && paused == other.paused
                     && Objects.equals(detail, other.detail)
-                    && retryable == other.retryable;
+                    && retryable == other.retryable
+                    && failedPhase == other.failedPhase;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(phase, bytesDownloaded, totalBytes, paused, detail, retryable);
+            return Objects.hash(phase, bytesDownloaded, totalBytes, paused, detail, retryable,
+                    failedPhase);
         }
 
         @Override
@@ -72,7 +89,8 @@ public final class ProvisioningState {
                     + ", totalBytes=" + totalBytes
                     + ", paused=" + paused
                     + ", detail=" + detail
-                    + ", retryable=" + retryable + "}";
+                    + ", retryable=" + retryable
+                    + ", failedPhase=" + failedPhase + "}";
         }
     }
 
@@ -93,6 +111,8 @@ public final class ProvisioningState {
     private boolean paused;
     private String detail;
     private boolean retryable;
+    /** Origin of the current FAILED state; null for backend failures. */
+    private Phase failedPhase;
 
     private long lastProgressEmitMs;
     private boolean hasProgressEmit;
@@ -148,6 +168,7 @@ public final class ProvisioningState {
             paused = false;
             detail = null;
             retryable = false;
+            failedPhase = null;
             snapshot = snapshotLocked();
             copy = copyListenersLocked();
         }
@@ -165,6 +186,7 @@ public final class ProvisioningState {
             paused = false;
             detail = String.valueOf(entriesExtracted);
             retryable = false;
+            failedPhase = null;
             snapshot = snapshotLocked();
             copy = copyListenersLocked();
         }
@@ -181,6 +203,7 @@ public final class ProvisioningState {
             paused = false;
             detail = null;
             retryable = false;
+            failedPhase = null;
             hasProgressEmit = false;
             lastEmittedBytes = -1;
             lastEmittedTotal = -1;
@@ -211,6 +234,7 @@ public final class ProvisioningState {
             bytesDownloaded = downloaded;
             totalBytes = total;
             retryable = false;
+            failedPhase = null;
 
             long now = clockMillis.getAsLong();
             boolean byteChanged = downloaded != lastEmittedBytes || total != lastEmittedTotal;
@@ -260,6 +284,7 @@ public final class ProvisioningState {
             paused = false;
             this.detail = detail;
             retryable = false;
+            failedPhase = null;
             snapshot = snapshotLocked();
             copy = copyListenersLocked();
         }
@@ -276,12 +301,14 @@ public final class ProvisioningState {
             paused = false;
             detail = null;
             retryable = false;
+            failedPhase = null;
             snapshot = snapshotLocked();
             copy = copyListenersLocked();
         }
         notifyAll(copy, snapshot);
     }
 
+    /** Backend failure: clears any bootstrap failed origin. */
     public void failed(String detail, boolean retryable) {
         Snapshot snapshot;
         List<Listener> copy;
@@ -292,10 +319,34 @@ public final class ProvisioningState {
             paused = false;
             this.detail = detail;
             this.retryable = retryable;
+            failedPhase = null;
             snapshot = snapshotLocked();
             copy = copyListenersLocked();
         }
         notifyAll(copy, snapshot);
+    }
+
+    /** Bootstrap (installer) failure: records BOOTSTRAP as the failed origin. */
+    public void bootstrapFailed(String detail, boolean retryable) {
+        Snapshot snapshot;
+        List<Listener> copy;
+        synchronized (this) {
+            phase = Phase.FAILED;
+            bytesDownloaded = -1;
+            totalBytes = -1;
+            paused = false;
+            this.detail = detail;
+            this.retryable = retryable;
+            failedPhase = Phase.BOOTSTRAP;
+            snapshot = snapshotLocked();
+            copy = copyListenersLocked();
+        }
+        notifyAll(copy, snapshot);
+    }
+
+    /** True when {@code s} is a FAILED snapshot originating from bootstrap. */
+    public static boolean isBootstrapFailure(Snapshot s) {
+        return s != null && s.phase == Phase.FAILED && s.failedPhase == Phase.BOOTSTRAP;
     }
 
     /** Routing predicate: enter the setup sequence unless provably READY. */
@@ -304,7 +355,9 @@ public final class ProvisioningState {
     }
 
     private Snapshot snapshotLocked() {
-        return new Snapshot(phase, bytesDownloaded, totalBytes, paused, detail, retryable);
+        // failedPhase is meaningful only in FAILED; never leak a stale origin.
+        return new Snapshot(phase, bytesDownloaded, totalBytes, paused, detail, retryable,
+                phase == Phase.FAILED ? failedPhase : null);
     }
 
     private List<Listener> copyListenersLocked() {

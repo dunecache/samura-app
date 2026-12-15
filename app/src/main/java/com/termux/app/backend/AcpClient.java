@@ -17,6 +17,9 @@ public final class AcpClient {
 
     public static final int PROTOCOL_VERSION = 1;
 
+    /** initialize/session-new/session-load timeout; prompt stays unbounded. */
+    public static final long DEFAULT_REQUEST_TIMEOUT_MS = 30_000L;
+
     private static final class PendingPermission {
         final Object rawId;
         final JSONObject raw;
@@ -29,11 +32,18 @@ public final class AcpClient {
 
     private final AcpTransport transport;
     private final BackendListener listener;
+    private final long requestTimeoutMs;
     private final Map<String, PendingPermission> pendingPermissions = new ConcurrentHashMap<>();
 
-    public AcpClient(AcpTransport transport, final BackendListener listener) {
+    public AcpClient(AcpTransport transport, BackendListener listener) {
+        this(transport, listener, DEFAULT_REQUEST_TIMEOUT_MS);
+    }
+
+    public AcpClient(AcpTransport transport, final BackendListener listener,
+                     long requestTimeoutMs) {
         this.transport = transport;
         this.listener = listener;
+        this.requestTimeoutMs = requestTimeoutMs;
         transport.setNotificationHandler(new AcpTransport.NotificationHandler() {
             @Override
             public void onNotification(JSONObject params) {
@@ -77,7 +87,7 @@ public final class AcpClient {
             params.put("clientInfo", info);
         } catch (Exception ignored) {
         }
-        transport.sendRequest("initialize", params, onOk, onErr);
+        transport.sendRequest("initialize", params, onOk, onErr, requestTimeoutMs);
     }
 
     public void newSession(String cwd, final Consumer<String> onSessionId,
@@ -93,12 +103,13 @@ public final class AcpClient {
                     onSessionId.accept(id);
                 }
             }
-        }, onErr);
+        }, onErr, requestTimeoutMs);
     }
 
     public void loadSession(String sessionId, String cwd,
                             Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
-        transport.sendRequest("session/load", sessionParams(sessionId, cwd), onOk, onErr);
+        transport.sendRequest("session/load", sessionParams(sessionId, cwd), onOk, onErr,
+                requestTimeoutMs);
     }
 
     public void prompt(String sessionId, String text,

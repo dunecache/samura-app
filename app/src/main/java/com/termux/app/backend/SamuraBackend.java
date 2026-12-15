@@ -28,6 +28,9 @@ public final class SamuraBackend {
     /** Consecutive checksum failures before provisioning halts (spec §4). */
     private static final int MAX_CONSECUTIVE_CHECKSUM_FAILURES = 3;
 
+    /** Consecutive provisioner RuntimeException failures before halting. */
+    private static final int MAX_CONSECUTIVE_PROVISION_RUNTIME_FAILURES = 3;
+
     /** Consecutive spawn/initialize failures before provisioning halts (§4). */
     private static final int MAX_CONSECUTIVE_INIT_FAILURES = 5;
 
@@ -75,6 +78,7 @@ public final class SamuraBackend {
     private volatile boolean provisioningHalted;
     // Both guarded by {@code lock}.
     private int consecutiveChecksumFailures;
+    private int consecutiveProvisionRuntimeFailures;
     private int consecutiveInitFailures;
     private long restartDelayMs;
     private Thread watcher;
@@ -204,6 +208,7 @@ public final class SamuraBackend {
     public void retryProvisioning() {
         synchronized (lock) {
             consecutiveChecksumFailures = 0;
+            consecutiveProvisionRuntimeFailures = 0;
             consecutiveInitFailures = 0;
             provisioningHalted = false;
             nextRetryAtMs = 0;
@@ -314,8 +319,7 @@ public final class SamuraBackend {
             provisioned = provisioner.ensureInstalled();
         } catch (RuntimeException e) {
             listener.onStatus("opencode provisioning failed: " + e.getMessage());
-            publishPausedDownload("Waiting for connection…");
-            scheduleProvisionRetry();
+            handleProvisionRuntimeFailure();
             return;
         }
         if (provisioned == null || !provisioned.isReady()) {
@@ -324,9 +328,11 @@ public final class SamuraBackend {
             handleProvisionFailure(provisioned);
             return;
         }
-        // Any READY* outcome resets the consecutive checksum counter.
+        // Any READY* outcome resets the consecutive checksum and
+        // provisioner-RuntimeException counters.
         synchronized (lock) {
             consecutiveChecksumFailures = 0;
+            consecutiveProvisionRuntimeFailures = 0;
         }
         // Verified but not yet spawned/initialized.
         provisioningState.preparing("Preparing OpenCode…");
@@ -351,6 +357,7 @@ public final class SamuraBackend {
                     restartDelayMs = pollIntervalMs;
                     nextRetryAtMs = 0;
                     consecutiveChecksumFailures = 0;
+                    consecutiveProvisionRuntimeFailures = 0;
                     consecutiveInitFailures = 0;
                 }
                 loadOrNew(h);
@@ -388,6 +395,28 @@ public final class SamuraBackend {
             provisioningState.beginDownload();
         }
         provisioningState.setPaused(true, detail);
+    }
+
+    /**
+     * Counts a provisioner RuntimeException like a checksum failure: the
+     * first failures publish a paused download and retry on the 60 s
+     * floor, but the streak is bounded — at the bound auto-retries halt
+     * (same shape as the checksum bound) instead of retrying forever.
+     */
+    private void handleProvisionRuntimeFailure() {
+        boolean halted;
+        synchronized (lock) {
+            consecutiveProvisionRuntimeFailures++;
+            halted = consecutiveProvisionRuntimeFailures
+                    >= MAX_CONSECUTIVE_PROVISION_RUNTIME_FAILURES;
+            if (halted) provisioningHalted = true;
+        }
+        if (halted) {
+            provisioningState.failed("OpenCode download keeps failing", true);
+        } else {
+            publishPausedDownload("Waiting for connection…");
+            scheduleProvisionRetry();
+        }
     }
 
     /**
