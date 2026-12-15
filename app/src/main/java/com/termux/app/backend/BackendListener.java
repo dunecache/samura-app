@@ -3,6 +3,8 @@ package com.termux.app.backend;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.List;
+
 /** Callbacks from the backend (ACP client) to whoever drives the app. */
 public interface BackendListener {
     void onStatus(String status);
@@ -19,4 +21,12 @@ public interface BackendListener {
      * error message on failure.
      */
     void onPromptFinished(String sessionId, String stopReasonOrError);
+
+    /**
+     * Agent-confirmed config options for {@code sessionId} (captured from a
+     * {@code session/new}, {@code session/load}, or successful
+     * {@code session/set_config_option} result). Fired only when a non-empty
+     * refreshed list was stored; {@code options} is an immutable snapshot.
+     */
+    void onConfigChanged(String sessionId, List<ConfigOptionInfo> options);
 }

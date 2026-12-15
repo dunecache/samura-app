@@ -3,6 +3,7 @@ package com.termux.app.backend;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
@@ -90,17 +91,47 @@ public final class AcpClient {
         transport.sendRequest("initialize", params, onOk, onErr, requestTimeoutMs);
     }
 
-    public void newSession(String cwd, final Consumer<String> onSessionId,
+    /** Full {@code session/new} outcome: id plus the result's configOptions. */
+    public static final class NewSessionResult {
+        public final String sessionId;
+        public final List<ConfigOptionInfo> configOptions;
+        public final JSONObject rawResult;
+
+        NewSessionResult(String sessionId, List<ConfigOptionInfo> configOptions,
+                         JSONObject rawResult) {
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.configOptions = configOptions;
+            this.rawResult = rawResult;
+        }
+    }
+
+    public void newSession(final String cwd, final Consumer<String> onSessionId,
                            final Consumer<JSONObject> onErr) {
+        newSessionFull(cwd, new Consumer<NewSessionResult>() {
+            @Override public void accept(NewSessionResult result) {
+                if (onSessionId != null) onSessionId.accept(result.sessionId);
+            }
+        }, onErr);
+    }
+
+    /**
+     * {@code session/new} delivering the full result. A separate name (not an
+     * overload) because {@code Consumer<String>} and
+     * {@code Consumer<JSONObject>} erase to the same signature; the existing
+     * {@link #newSession} keeps its exact contract for current callers.
+     */
+    public void newSessionFull(String cwd, final Consumer<NewSessionResult> onOk,
+                               final Consumer<JSONObject> onErr) {
         JSONObject params = sessionParams(null, cwd);
         transport.sendRequest("session/new", params, new Consumer<JSONObject>() {
             @Override
             public void accept(JSONObject result) {
-                String id = result.optString("sessionId", "");
+                String id = result == null ? "" : result.optString("sessionId", "");
                 if (id.isEmpty()) {
                     if (onErr != null) onErr.accept(AcpTransport.errorObject(-32000, "session/new returned no sessionId"));
-                } else if (onSessionId != null) {
-                    onSessionId.accept(id);
+                } else if (onOk != null) {
+                    onOk.accept(new NewSessionResult(id,
+                            ConfigOptionInfo.parseResult(result), result));
                 }
             }
         }, onErr, requestTimeoutMs);
@@ -109,6 +140,26 @@ public final class AcpClient {
     public void loadSession(String sessionId, String cwd,
                             Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
         transport.sendRequest("session/load", sessionParams(sessionId, cwd), onOk, onErr,
+                requestTimeoutMs);
+    }
+
+    /**
+     * {@code session/set_config_option {sessionId, configId, value}} (spike
+     * #18: same call for model/effort/mode). Success result is
+     * {@code {configOptions:[...]}} with currentValues already refreshed;
+     * parse it with {@link ConfigOptionInfo#parseResult}. Timed like
+     * new/load (30s default), unlike the unbounded prompt.
+     */
+    public void setConfigOption(String sessionId, String configId, String value,
+                                Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        JSONObject params = new JSONObject();
+        try {
+            params.put("sessionId", sessionId == null ? "" : sessionId);
+            params.put("configId", configId == null ? "" : configId);
+            params.put("value", value == null ? "" : value);
+        } catch (Exception ignored) {
+        }
+        transport.sendRequest("session/set_config_option", params, onOk, onErr,
                 requestTimeoutMs);
     }
 

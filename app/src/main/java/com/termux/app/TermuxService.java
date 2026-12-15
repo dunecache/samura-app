@@ -51,6 +51,7 @@ import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.BinaryProvisioner;
+import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.EnvBuilder;
 import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SamuraBackend;
@@ -146,6 +147,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onPromptFinished(sessionId, stopReasonOrError);
+        }
+
+        @Override public void onConfigChanged(String sessionId,
+                                              List<ConfigOptionInfo> options) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onConfigChanged(sessionId, options);
         }
     };
 
@@ -256,6 +263,17 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     public void samuraAnswerPermission(String requestId, String optionId) {
         if (mSamuraBackend != null) mSamuraBackend.answerPermission(requestId, optionId);
+    }
+
+    /** Agent-confirmed config options for a session; empty when unknown. */
+    public List<ConfigOptionInfo> getSamuraConfigOptions(String sessionId) {
+        return mSamuraBackend == null
+            ? Collections.<ConfigOptionInfo>emptyList()
+            : mSamuraBackend.getConfigOptions(sessionId);
+    }
+
+    public void samuraSetConfigOption(String sessionId, String configId, String value) {
+        if (mSamuraBackend != null) mSamuraBackend.setConfigOption(sessionId, configId, value);
     }
 
     private void startSamuraBackend() {
