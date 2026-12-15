@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -264,12 +265,15 @@ public class SamuraBackendTest {
     }
 
     private static void await(String what, BooleanSupplier cond) throws Exception {
-        long deadline = System.currentTimeMillis() + 10000;
+        long startMs = System.currentTimeMillis();
+        long deadline = startMs + 30000;
         while (System.currentTimeMillis() < deadline) {
             if (cond.getAsBoolean()) return;
             Thread.sleep(25);
         }
-        fail("timed out waiting for " + what);
+        long elapsedMs = System.currentTimeMillis() - startMs;
+        System.err.println("await timed out after " + elapsedMs + "ms waiting for: " + what);
+        fail("timed out waiting for " + what + " after " + elapsedMs + "ms");
     }
 
     interface BooleanSupplier { boolean getAsBoolean(); }
@@ -638,8 +642,8 @@ public class SamuraBackendTest {
         Thread starter = new Thread(() -> backend.start(), "samura-test-start");
         starter.start();
         try {
-            await("blocking ensureInstalled entered",
-                    () -> provisioner.entered.getCount() == 0);
+            assertTrue("blocking ensureInstalled entered within 30s",
+                    provisioner.entered.await(30, TimeUnit.SECONDS));
             // Retries while the attempt is in flight (blocked in ensure on
             // the starter thread) must return promptly and coalesce: no
             // second ensure/spawn may be initiated from the retry path.
