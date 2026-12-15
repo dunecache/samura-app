@@ -391,6 +391,7 @@ public final class SamuraBackend {
                 synchronized (lock) {
                     if (handle != h) return;
                     registry.setActive(sessionId);
+                    registry.setSuppressAutoCreate(false);
                     registry.save();
                     stored = storeConfigOptionsLocked(sessionId,
                             ConfigOptionInfo.parseResult(r));
@@ -550,11 +551,14 @@ public final class SamuraBackend {
      * Deletes a session on the agent ({@code session/delete}). Only an
      * agent-confirmed success mutates local state: the registry entry
      * (and the active id, when it named this session), the cached
-     * snapshot entry, and the stored config options are evicted, then
-     * a fresh session is created in the home dir when the deleted one
-     * was active (otherwise the list is simply refreshed). Any failure
-     * leaves registry, cache, and config state unchanged and surfaces
-     * as {@code session/delete failed [<sessionId>]: ...}.
+     * snapshot entry, and the stored config options are evicted. When
+     * the deleted session was active, no replacement is created: the
+     * persisted auto-create suppression is set instead (a true
+     * no-session state — {@link #loadOrNew} stays session-less across
+     * respawns until an explicit new/load clears it) and status
+     * {@code No session} surfaces; otherwise the list is refreshed.
+     * Any failure leaves registry, cache, and config state unchanged
+     * and surfaces as {@code session/delete failed [<sessionId>]: ...}.
      */
     public void deleteSession(final String sessionId) {
         final AcpHandle h = handle;
@@ -581,6 +585,7 @@ public final class SamuraBackend {
                                 && sid.equals(registry.getActiveId());
                         if (registry != null) {
                             registry.remove(sid);
+                            if (wasActive) registry.setSuppressAutoCreate(true);
                             registry.save();
                         }
                         configOptionsBySession.remove(sid);
@@ -603,7 +608,10 @@ public final class SamuraBackend {
                     return;
                 }
                 if (wasActive) {
-                    createNewSession(h, homeDir.getPath());
+                    // No replacement: suppression (set + persisted
+                    // above) keeps loadOrNew session-less; the snapshot
+                    // notification below drives the driver's reset.
+                    listener.onStatus("No session");
                 } else {
                     refreshAgentSessions(h);
                 }
@@ -885,6 +893,12 @@ public final class SamuraBackend {
     }
 
     private void loadOrNew(final AcpHandle h) {
+        // User deleted the active session and chose no session:
+        // stay session-less across (re)spawns. READY is published by
+        // the initialize-ok consumer regardless (this call is
+        // fire-and-forget from it), and explicit new/load paths are
+        // the only way back to a session.
+        if (registry.isSuppressAutoCreate()) return;
         String active = registry.getActiveId();
         SessionRegistry.SessionInfo info = active == null ? null : registry.get(active);
         if (info != null) {
@@ -918,6 +932,13 @@ public final class SamuraBackend {
                     String sessionId = result.sessionId;
                     registry.put(new SessionRegistry.SessionInfo(sessionId, cwd, null));
                     registry.setActive(sessionId);
+                    // Clearing here (confirmed creation only, the
+                    // single site every explicit newSession funnel
+                    // passes through) means a failed session/new
+                    // leaves suppression intact, and the suppressed
+                    // loadOrNew path — which returns before ever
+                    // calling this — can never clear it by itself.
+                    registry.setSuppressAutoCreate(false);
                     registry.save();
                     // Supersede refreshes started before this creation
                     // (their snapshots predate the new session; the

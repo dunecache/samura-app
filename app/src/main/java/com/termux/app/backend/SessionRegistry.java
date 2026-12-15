@@ -34,10 +34,12 @@ public final class SessionRegistry {
 
     private static final String KEY_SESSIONS = "sessions.v1";
     private static final String KEY_ACTIVE = "sessions.active.v1";
+    private static final String KEY_SUPPRESS_AUTO_CREATE = "sessions.suppressAutoCreate.v1";
 
     private final StringStore store;
     private final Map<String, SessionInfo> byId = new LinkedHashMap<>();
     private String activeId;
+    private boolean suppressAutoCreate;
 
     public SessionRegistry(StringStore store) {
         this.store = store;
@@ -46,6 +48,7 @@ public final class SessionRegistry {
     public synchronized void load() {
         byId.clear();
         activeId = null;
+        suppressAutoCreate = false;
         if (store == null) return;
         try {
             String raw = store.get(KEY_SESSIONS);
@@ -62,9 +65,11 @@ public final class SessionRegistry {
             }
             String active = store.get(KEY_ACTIVE);
             if (active != null && byId.containsKey(active)) activeId = active;
+            suppressAutoCreate = "true".equals(store.get(KEY_SUPPRESS_AUTO_CREATE));
         } catch (Exception corrupt) {
             byId.clear();
             activeId = null;
+            suppressAutoCreate = false;
         }
     }
 
@@ -81,6 +86,7 @@ public final class SessionRegistry {
             }
             store.put(KEY_SESSIONS, arr.toString());
             store.put(KEY_ACTIVE, activeId);
+            store.put(KEY_SUPPRESS_AUTO_CREATE, suppressAutoCreate ? "true" : "false");
         } catch (Exception ignored) {
         }
     }
@@ -144,5 +150,20 @@ public final class SessionRegistry {
 
     public synchronized void setActive(String sessionId) {
         this.activeId = sessionId;
+    }
+
+    /**
+     * Whether the backend must refrain from auto-creating a session
+     * (set when the user deletes the active session — a true
+     * no-session state is allowed). Persisted via {@link #save()} like
+     * the active id; cleared by explicit creation/load paths in the
+     * backend, never by auto-create itself.
+     */
+    public synchronized boolean isSuppressAutoCreate() {
+        return suppressAutoCreate;
+    }
+
+    public synchronized void setSuppressAutoCreate(boolean suppressAutoCreate) {
+        this.suppressAutoCreate = suppressAutoCreate;
     }
 }
