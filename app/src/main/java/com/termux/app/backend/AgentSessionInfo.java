@@ -51,15 +51,13 @@ public final class AgentSessionInfo {
         for (int i = 0; i < array.length(); i++) {
             JSONObject entry = array.optJSONObject(i);
             if (entry == null) continue;
-            String id = entry.optString("sessionId", "");
+            String id = stringField(entry, "sessionId", "");
             if (id.isEmpty()) continue;
-            String title = entry.has("title") && !entry.isNull("title")
-                    ? entry.optString("title", "") : null;
             out.add(new AgentSessionInfo(
                     id,
-                    entry.optString("cwd", ""),
-                    title,
-                    entry.optString("updatedAt", "")));
+                    stringField(entry, "cwd", ""),
+                    stringField(entry, "title", null),
+                    stringField(entry, "updatedAt", "")));
         }
         return out;
     }
@@ -67,9 +65,22 @@ public final class AgentSessionInfo {
     /** Opaque pagination cursor from a {@code session/list} result, or
      *  {@code null} on the last page (key absent/null/empty). */
     public static String parseNextCursor(JSONObject result) {
-        if (result == null) return null;
-        String cursor = result.optString("nextCursor", "");
-        return cursor.isEmpty() ? null : cursor;
+        String cursor = stringField(result, "nextCursor", null);
+        return cursor == null || cursor.isEmpty() ? null : cursor;
+    }
+
+    /**
+     * String field where an explicit JSON {@code null} counts as
+     * absent. {@code optString(key, fallback)} alone is not enough:
+     * on this org.json implementation it returns the string
+     * {@code "null"} (JSONObject.NULL.toString()) for an explicit-null
+     * value instead of the fallback, which would leak a bogus
+     * non-empty title/cursor instead of Java {@code null}.
+     */
+    private static String stringField(JSONObject obj, String key,
+                                      String fallback) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return fallback;
+        return obj.optString(key, fallback);
     }
 
     @Override public boolean equals(Object o) {
