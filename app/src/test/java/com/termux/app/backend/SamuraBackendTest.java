@@ -188,18 +188,30 @@ public class SamuraBackendTest {
 
     static final class FakeHandle implements SamuraBackend.AcpHandle {
         final AcpClient client;
+        final AcpTransport transport;
         final AtomicBoolean alive = new AtomicBoolean(true);
         final FakeServer server;
         volatile boolean destroyed;
 
-        FakeHandle(AcpClient client, FakeServer server) {
+        FakeHandle(AcpClient client, AcpTransport transport, FakeServer server) {
             this.client = client;
+            this.transport = transport;
             this.server = server;
         }
 
         @Override public AcpClient client() { return client; }
         @Override public boolean isAlive() { return alive.get() && !destroyed; }
-        @Override public void destroy() { destroyed = true; alive.set(false); }
+
+        // Closing the transport EOFs the reader thread, shuts down its
+        // timeout scheduler, and EOFs the fake server's stdin so its
+        // thread exits too. Without this every spawn leaks both threads
+        // for the JVM's life (hundreds across the full suite).
+        @Override public synchronized void destroy() {
+            if (destroyed) return;
+            destroyed = true;
+            alive.set(false);
+            transport.close();
+        }
     }
 
     static final class FakeFactory implements SamuraBackend.AcpHandleFactory {
@@ -235,7 +247,7 @@ public class SamuraBackendTest {
             AcpTransport transport = new AcpTransport(clientIn, clientOut);
             AcpClient client = new AcpClient(transport, listener, requestTimeoutMs);
             transport.start();
-            FakeHandle h = new FakeHandle(client, server);
+            FakeHandle h = new FakeHandle(client, transport, server);
             handles.add(h);
             return h;
         }
@@ -662,7 +674,22 @@ public class SamuraBackendTest {
             provisioner.release.countDown();
             await("READY after release",
                     () -> state.snapshot().phase == ProvisioningState.Phase.READY);
-            await("active session", () -> backend.getActiveSessionId() != null);
+            long activeDeadline = System.currentTimeMillis() + 30000;
+            while (backend.getActiveSessionId() == null
+                    && System.currentTimeMillis() < activeDeadline) {
+                Thread.sleep(25);
+            }
+            if (backend.getActiveSessionId() == null) {
+                Object server0Methods = factory.handles.isEmpty()
+                    ? "<no handles>" : factory.server(0).methods;
+                fail("timed out waiting for active session after 30000ms"
+                    + " statuses=" + listener.statuses
+                    + " server0Methods=" + server0Methods
+                    + " ensureCalls=" + provisioner.ensureCalls.get()
+                    + " statePhase=" + state.snapshot().phase
+                    + " stateDetail=" + state.snapshot().detail
+                    + " handles=" + factory.handles.size());
+            }
             assertEquals(1, factory.handles.size());
             assertEquals(1, provisioner.ensureCalls.get());
 
