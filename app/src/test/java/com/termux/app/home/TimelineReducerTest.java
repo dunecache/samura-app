@@ -147,6 +147,164 @@ public class TimelineReducerTest {
     }
 
     @Test
+    public void usageUpdateParsesSpikeFixtureShapeWithCost() throws Exception {
+        // spike/fixtures-config/04_prompt.json: used == prompt-result
+        // usage.totalTokens, size is the model context window, cost is
+        // schema-optional and must be ignored by the ring.
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_d86d3a439ffeg3O4uw7252k0tH\""
+            + ",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":5826"
+            + ",\"size\":1048576,\"cost\":{\"amount\":0.0019133,\"currency\":\"USD\"}}}"));
+        assertEquals(5826, reducer.getUsageUsed());
+        assertEquals(1048576, reducer.getUsageSize());
+        assertTrue(reducer.hasUsage());
+    }
+
+    @Test
+    public void usageUpdateTotalTokensFallbackWhenUsedAbsent() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"usage_update\",\"totalTokens\":9149,\"size\":200000}"));
+        assertEquals(9149, reducer.getUsageUsed());
+        assertEquals(200000, reducer.getUsageSize());
+        assertTrue(reducer.hasUsage());
+    }
+
+    @Test
+    public void usageUpdateUsedPreferredOverTotalTokens() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"used\":10"
+            + ",\"totalTokens\":9999,\"size\":200000}"));
+        assertEquals(10, reducer.getUsageUsed());
+    }
+
+    @Test
+    public void usageUpdateMissingFieldsRetainPriorValues() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        // Neither field: still honestly unknown, nothing invented.
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\"}"));
+        assertEquals(0, reducer.getUsageUsed());
+        assertEquals(0, reducer.getUsageSize());
+        assertFalse(reducer.hasUsage());
+
+        // Used-only: reported, but no computable percent without size.
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"used\":5826}"));
+        assertEquals(5826, reducer.getUsageUsed());
+        assertEquals(0, reducer.getUsageSize());
+        assertFalse(reducer.hasUsage());
+
+        // Size arriving later retains the previously reported used.
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"size\":1048576}"));
+        assertEquals(5826, reducer.getUsageUsed());
+        assertEquals(1048576, reducer.getUsageSize());
+        assertTrue(reducer.hasUsage());
+
+        // Used-only after that retains the known size.
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"used\":6000}"));
+        assertEquals(6000, reducer.getUsageUsed());
+        assertEquals(1048576, reducer.getUsageSize());
+    }
+
+    @Test
+    public void usageUpdateNegativeValuesClampedToZero() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"usage_update\",\"used\":-5,\"size\":200000}"));
+        assertEquals(0, reducer.getUsageUsed());
+        assertEquals(200000, reducer.getUsageSize());
+
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"usage_update\",\"used\":10,\"size\":-1}"));
+        assertEquals(10, reducer.getUsageUsed());
+        assertEquals(0, reducer.getUsageSize());
+        assertFalse("non-positive size is unknown, never a percent",
+            reducer.hasUsage());
+    }
+
+    @Test
+    public void usageUpdateReplacesPriorAndDuplicateIsIdempotent() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        String update = "{\"sessionUpdate\":\"usage_update\",\"used\":90000,\"size\":200000}";
+        reducer.apply(params(update));
+        reducer.apply(params(update));
+        assertEquals("duplicate must not accumulate", 90000, reducer.getUsageUsed());
+        assertEquals(200000, reducer.getUsageSize());
+
+        // A later snapshot replaces, never maxes/accumulates: this is
+        // also the post-compact shape (used shrinks in same session).
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"usage_update\",\"used\":10000,\"size\":200000}"));
+        assertEquals(10000, reducer.getUsageUsed());
+        assertEquals(200000, reducer.getUsageSize());
+    }
+
+    @Test
+    public void usageUpdateForOtherSessionDroppedWhenBound() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.setSessionId("ses_1");
+
+        // Stale stream from a previous session (still arriving after a
+        // switch) must not move the active session's ring.
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_2\",\"update\":"
+            + "{\"sessionUpdate\":\"usage_update\",\"used\":99999,\"size\":200000}}"));
+        assertEquals(0, reducer.getUsageUsed());
+        assertEquals(0, reducer.getUsageSize());
+        assertFalse(reducer.hasUsage());
+
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"used\":9149,\"size\":200000}"));
+        assertEquals(9149, reducer.getUsageUsed());
+
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_2\",\"update\":"
+            + "{\"sessionUpdate\":\"usage_update\",\"used\":1,\"size\":300000}}"));
+        assertEquals("foreign update must not overwrite live usage",
+            9149, reducer.getUsageUsed());
+        assertEquals(200000, reducer.getUsageSize());
+    }
+
+    @Test
+    public void sessionRebindToDifferentSessionClearsUsage() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"used\":9149,\"size\":200000}"));
+        assertTrue(reducer.hasUsage());
+
+        // Binding a different session (switch/load/new adoption) drops
+        // the previous session's usage: ring unknown until the new
+        // session reports its own.
+        reducer.setSessionId("ses_2");
+        assertEquals(0, reducer.getUsageUsed());
+        assertEquals(0, reducer.getUsageSize());
+        assertFalse(reducer.hasUsage());
+
+        reducer.apply(new JSONObject("{\"sessionId\":\"ses_2\",\"update\":"
+            + "{\"sessionUpdate\":\"usage_update\",\"used\":5826,\"size\":1048576}}"));
+        assertEquals(5826, reducer.getUsageUsed());
+
+        // Re-binding the same id is idempotent and must not wipe it.
+        reducer.setSessionId("ses_2");
+        assertEquals(5826, reducer.getUsageUsed());
+        assertEquals(1048576, reducer.getUsageSize());
+        assertTrue(reducer.hasUsage());
+    }
+
+    @Test
+    public void resetReturnsUsageToUnknownUntilNextReport() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"used\":9149,\"size\":200000}"));
+        assertTrue(reducer.hasUsage());
+
+        reducer.reset();
+        assertEquals(0, reducer.getUsageUsed());
+        assertEquals(0, reducer.getUsageSize());
+        assertFalse(reducer.hasUsage());
+
+        // The next report for the (new) session re-populates cleanly.
+        reducer.apply(params("{\"sessionUpdate\":\"usage_update\",\"used\":5826,\"size\":1048576}"));
+        assertEquals(5826, reducer.getUsageUsed());
+        assertEquals(1048576, reducer.getUsageSize());
+        assertTrue(reducer.hasUsage());
+    }
+
+    @Test
     public void availableCommandsStoredByName() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(params(

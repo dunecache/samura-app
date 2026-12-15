@@ -1,6 +1,7 @@
 package com.termux.app;
 
 import android.content.ComponentName;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.graphics.Color;
@@ -169,6 +170,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private TextView mStatusText;
     private RingView mRing;
     private TextView mRingText;
+    // Live context-sheet views (#22): set while the sheet shows so
+    // updateRing() can re-derive title/bar/text from the same usage
+    // snapshot; cleared on dismiss.
+    private BottomSheetDialog mContextDialog;
+    private TextView mContextHeading;
+    private ProgressBar mContextBar;
+    private TextView mContextDetail;
     private ScrollView mScrollView;
     private View mEmptyState;
     private LinearLayout mTimelineContainer;
@@ -450,6 +458,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
             mServiceBindRequested = false;
         }
+        mContextDialog = null;
+        mContextHeading = null;
+        mContextBar = null;
+        mContextDetail = null;
         mService = null;
         super.onDestroy();
     }
@@ -656,14 +668,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         long used = mReducer.getUsageUsed();
         long size = mReducer.getUsageSize();
         mRing.setUsage(used, size);
-        if (size > 0) {
-            long percent = Math.round(100.0 * used / size);
-            if (percent < 0) percent = 0;
-            if (percent > 100) percent = 100;
-            mRingText.setText(percent + "%");
-        } else {
-            mRingText.setText("\u2014");
-        }
+        int percent = RingView.percentFor(used, size);
+        // Unknown (-1: no size reported for this session yet) renders
+        // the honest track-only ring with an em-dash center, never an
+        // invented percentage (#22).
+        mRingText.setText(percent >= 0 ? percent + "%" : "\u2014");
+        updateContextSheet();
     }
 
     private void updateSlashRow() {
@@ -1767,13 +1777,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void showContextSheet() {
-        BottomSheetDialog dialog = new BottomSheetDialog(this);
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
 
-        TextView heading = makeText(getString(R.string.home_context_title), 17f, mInkColor);
+        // Title/bar/text are filled by updateContextSheet() from the
+        // reducer's current usage snapshot (same RingView.percentFor
+        // the ring uses), and re-derived on every later ring update
+        // while the sheet is open, so they always agree with it (#22).
+        // No Compact action: there is no backend command path for it.
+        TextView heading = makeText("", 17f, mInkColor);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1781,17 +1796,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         heading.setLayoutParams(headingParams);
         content.addView(heading);
 
-        long used = mReducer.getUsageUsed();
-        long size = mReducer.getUsageSize();
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
-        int progress = 0;
-        if (size > 0) {
-            progress = (int) Math.round(1000.0 * used / size);
-            if (progress < 0) progress = 0;
-            if (progress > 1000) progress = 1000;
-        }
-        bar.setProgress(progress);
         Drawable progressDrawable =
             ContextCompat.getDrawable(this, R.drawable.home_context_progress);
         if (progressDrawable != null) bar.setProgressDrawable(progressDrawable);
@@ -1799,18 +1805,58 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
         content.addView(bar);
 
-        String detail = size > 0
-            ? used + " tokens used of " + size
-            : used + " tokens used";
-        TextView detailView = makeText(detail, 14f, mMuteColor);
+        TextView detailView = makeText("", 14f, mMuteColor);
         LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         detailParams.setMargins(0, dp(10), 0, 0);
         detailView.setLayoutParams(detailParams);
         content.addView(detailView);
 
+        mContextDialog = dialog;
+        mContextHeading = heading;
+        mContextBar = bar;
+        mContextDetail = detailView;
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface dismissed) {
+                if (mContextDialog == dialog) {
+                    mContextDialog = null;
+                    mContextHeading = null;
+                    mContextBar = null;
+                    mContextDetail = null;
+                }
+            }
+        });
+
         dialog.setContentView(content);
+        updateContextSheet();
         dialog.show();
+    }
+
+    /** Re-derives the context sheet's title, bar, and detail text from
+     *  the reducer's current usage snapshot -- the same values
+     *  {@link #updateRing()} renders from. No-op while no context sheet
+     *  is showing. The bar fill is the ring's integer percent x10 on a
+     *  0-1000 scale, so bar and ring percent are identical. */
+    private void updateContextSheet() {
+        if (mContextHeading == null || mContextBar == null || mContextDetail == null) return;
+        long used = mReducer.getUsageUsed();
+        long size = mReducer.getUsageSize();
+        int percent = RingView.percentFor(used, size);
+        mContextHeading.setText(percent >= 0
+            ? "Context is " + percent + "% full"
+            : getString(R.string.home_context_title));
+        mContextBar.setProgress(percent >= 0 ? percent * 10 : 0);
+        mContextDetail.setText(contextDetailText(used, size));
+    }
+
+    /** Sheet detail line for a usage snapshot: raw counts when the
+     *  session has reported them ("of Y" only when a size is known),
+     *  and an honest unknown line before any usage -- never an
+     *  invented "0 tokens used". */
+    private static String contextDetailText(long used, long size) {
+        if (size > 0) return used + " tokens used of " + size;
+        if (used > 0) return used + " tokens used";
+        return "No usage reported yet";
     }
 
     /**
