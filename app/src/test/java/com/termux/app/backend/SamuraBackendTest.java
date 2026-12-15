@@ -163,6 +163,11 @@ public class SamuraBackendTest {
         volatile boolean listPage2Error;
         volatile boolean deleteError;
         volatile int listPageSize = 1000;
+        /** Interleaving holds for the refresh-vs-delete test: when
+         *  non-null, the matching list response waits on the latch
+         *  (bounded, so a failed test cannot wedge the suite). */
+        volatile CountDownLatch listFirstPageGate;
+        volatile CountDownLatch listPage2Gate;
         String modelValue = "google/gemini-3.5-flash-lite";
         String effortValue = "default";
         String modeValue = "build";
@@ -224,6 +229,15 @@ public class SamuraBackendTest {
             } catch (Exception ignored) {
             }
             agentSessions.add(entry);
+        }
+
+        private static void awaitGate(CountDownLatch latch) {
+            if (latch == null) return;
+            try {
+                latch.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         /** Fake opaque cursor: {@code offset:<n>} (client passes it back). */
@@ -316,6 +330,7 @@ public class SamuraBackendTest {
                 }
                 String cursor = recorded == null ? ""
                         : recorded.optString("cursor", "");
+                awaitGate(cursor.isEmpty() ? listFirstPageGate : listPage2Gate);
                 if (listError || (listPage2Error && !cursor.isEmpty())) {
                     send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                         + ",\"error\":{\"code\":-32000,\"message\":\""
@@ -1678,6 +1693,144 @@ public class SamuraBackendTest {
         assertTrue(listener.statuses.stream().anyMatch(
                 s -> s.contains("session/delete failed [ses_dead]: acp not running")));
         assertTrue(backend.getAgentSessions().isEmpty());
+    }
+
+    @Test
+    public void pruneOnCompleteRefreshRemovesRegistryOnlyEntry() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        // Session the agent no longer reports (deleted elsewhere):
+        // a complete (exhausted, error-free) refresh must prune it.
+        registry.put(new SessionRegistry.SessionInfo(
+                "ses_ghost", "/work/ghost", "Ghost"));
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            await("ghost pruned by complete refresh",
+                    () -> registry.get("ses_ghost") == null);
+            assertEquals("ses_1", backend.getActiveSessionId());
+            assertTrue(registry.get("ses_1") != null);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noPruneOnTruncatedRefreshKeepsRegistryOnlyEntry() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.listPageSize = 1;
+        factory.seedListSessions.add(listEntry("ses_1", "/work/a", "A"));
+        factory.seedListSessions.add(listEntry("ses_2", "/work/b", "B"));
+        factory.seedListSessions.add(listEntry("ses_3", "/work/c", "C"));
+        factory.seedListSessions.add(listEntry("ses_4", "/work/d", "D"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        registry.put(new SessionRegistry.SessionInfo(
+                "ses_ghost", "/work/ghost", "Ghost"));
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            // 4 sessions at page size 1 exceeds the 3-page guard:
+            // truncated snapshot must not prune what it did not reach.
+            await("truncated refresh applied first pages", () ->
+                    listener.statuses.stream().anyMatch(s ->
+                            s.contains("session/list truncated"))
+                            && backend.getAgentSessions().size() == 3);
+            Thread.sleep(300);
+            assertEquals("Ghost", registry.get("ses_ghost").title);
+            assertEquals("ses_1", backend.getAgentSessions().get(0).sessionId);
+            assertEquals("ses_3", backend.getAgentSessions().get(2).sessionId);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noPruneOnPaginationErrorRefreshKeepsRegistryOnlyEntry()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.listPageSize = 2;
+        factory.listPage2Error = true;
+        factory.seedListSessions.add(listEntry("ses_1", "/work/a", "A"));
+        factory.seedListSessions.add(listEntry("ses_2", "/work/b", "B"));
+        factory.seedListSessions.add(listEntry("ses_3", "/work/c", "C"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        registry.put(new SessionRegistry.SessionInfo(
+                "ses_ghost", "/work/ghost", "Ghost"));
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("pagination failure keeps applied first page", () ->
+                    listener.statuses.stream().anyMatch(s ->
+                            s.contains("session/list pagination failed"))
+                            && backend.getAgentSessions().size() == 2);
+            Thread.sleep(300);
+            // Incomplete refresh: registry-only entries survive.
+            assertEquals("Ghost", registry.get("ses_ghost").title);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void refreshStartedBeforeDeleteCannotResurrectDeletedSession()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.listPageSize = 2;
+        factory.seedListSessions.add(listEntry("ses_1", "/work/a", "A"));
+        factory.seedListSessions.add(listEntry("ses_other", "/work/other", "Other"));
+        factory.seedListSessions.add(listEntry("ses_3", "/work/c", "C"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("initial complete refresh",
+                    () -> backend.getAgentSessions().size() == 3);
+            Thread.sleep(300);
+            FakeServer server = factory.server(0);
+            server.listFirstPageGate = new CountDownLatch(1);
+            server.listPage2Gate = new CountDownLatch(1);
+            final int baseline = server.listParams.size();
+
+            // Refresh R1 starts; its page 1 (containing ses_other)
+            // is held at the server gate.
+            backend.refreshAgentSessions();
+            await("R1 first page reached server",
+                    () -> server.listParams.size() > baseline);
+
+            // Delete queues behind R1 page 1; releasing gate 1 lets
+            // the server answer page 1, then process the delete.
+            backend.deleteSession("ses_other");
+            server.listFirstPageGate.countDown();
+            await("delete eviction applied",
+                    () -> registry.get("ses_other") == null);
+            // R1 continues to page 2, held at gate 2 — by now the
+            // delete has superseded R1's generation.
+            await("R1 second page reached server",
+                    () -> server.listParams.size() > baseline + 1);
+            server.listPage2Gate.countDown();
+
+            // The post-delete refresh applies the clean list; the
+            // stale R1 page 2 must not resurrect ses_other.
+            await("post-delete refresh applied", () ->
+                    backend.getAgentSessions().size() == 2
+                            && indexOfSession(backend.getAgentSessions(),
+                                    "ses_3") != null);
+            Thread.sleep(300);
+            assertNull(registry.get("ses_other"));
+            assertNull(indexOfSession(backend.getAgentSessions(), "ses_other"));
+            assertEquals("ses_1", backend.getActiveSessionId());
+        } finally {
+            backend.stop();
+        }
     }
 
     @Test

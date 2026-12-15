@@ -102,9 +102,10 @@ public final class SessionRegistry {
     /**
      * Merges agent-reported {@code cwd}/{@code title} into the entry for
      * {@code sessionId}, creating it when unknown (agent-only sessions
-     * join the local registry). A null title or an empty cwd never
-     * clobbers a previously known non-empty value — {@code session/list}
-     * entries for never-prompted sessions may carry no title.
+     * join the local registry). A null/empty title or an empty cwd
+     * never clobbers a previously known non-empty value —
+     * {@code session/list} entries for never-prompted sessions may
+     * carry no title.
      */
     public synchronized void upsert(String sessionId, String cwd, String title) {
         if (sessionId == null || sessionId.isEmpty()) return;
@@ -115,7 +116,7 @@ public final class SessionRegistry {
             return;
         }
         if (cwd != null && !cwd.isEmpty()) existing.cwd = cwd;
-        if (title != null) existing.title = title;
+        if (title != null && !title.isEmpty()) existing.title = title;
     }
 
     /** Updates only the title of a known session; unknown ids (and a
