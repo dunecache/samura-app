@@ -410,6 +410,77 @@ public class TimelineReducerTest {
         assertEquals("execute", reducer.getItems().get(0).toolKind);
     }
 
+    @Test
+    public void completedWriteCollapsesByDefaultRunningAndFailedDoNot() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_w\""
+                + ",\"name\":\"write\",\"title\":\"write\",\"kind\":\"edit\""
+                + ",\"status\":\"in_progress\",\"locations\":[{\"path\":\"/work/src/Main.kt\"}]"
+                + ",\"rawInput\":{\"filePath\":\"/work/src/Main.kt\""
+                + ",\"content\":\"one\\ntwo\\nthree\\n\"}}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("/work/src/Main.kt", item.path);
+        assertEquals("one\ntwo\nthree\n", item.writeContent);
+        assertFalse("running write stays expanded",
+            WriteCollapse.collapsesByDefault(item));
+
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_w\""
+                + ",\"status\":\"completed\"}"));
+        assertTrue("successful write collapses by default",
+            WriteCollapse.collapsesByDefault(item));
+        // Captures survive the completion update (no rawInput there).
+        assertEquals("/work/src/Main.kt", item.path);
+        assertEquals("Main.kt", WriteCollapse.summary(item).basename);
+        assertEquals("+3 lines \u00b7 /work/src/", WriteCollapse.summary(item).detail);
+
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_f\""
+                + ",\"name\":\"write\",\"title\":\"write\",\"kind\":\"edit\""
+                + ",\"status\":\"failed\",\"locations\":[{\"path\":\"/work/bad.kt\"}]"
+                + ",\"rawInput\":{\"filePath\":\"/work/bad.kt\",\"content\":\"x\"}}"));
+        assertFalse("failed write stays expanded",
+            WriteCollapse.collapsesByDefault(reducer.getItems().get(1)));
+    }
+
+    @Test
+    public void replayedCompletedWriteStartsCollapsed() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.setLoadMode(true);
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_r\""
+                + ",\"name\":\"edit\",\"title\":\"edit\",\"kind\":\"edit\""
+                + ",\"status\":\"completed\",\"locations\":[{\"path\":\"/work/old.kt\"}]"
+                + ",\"rawInput\":{\"filePath\":\"/work/old.kt\""
+                + ",\"oldString\":\"before\",\"newString\":\"after\\nlines\"}}"));
+        assertTrue(reducer.getItems().isEmpty());
+        TimelineReducer.Item replayed = reducer.getEarlierItems().get(0);
+        assertEquals("/work/old.kt", replayed.path);
+        assertEquals("after\nlines", replayed.writeContent);
+        assertTrue("replayed completed writes start collapsed",
+            WriteCollapse.collapsesByDefault(replayed));
+        assertEquals("+2 lines \u00b7 /work/", WriteCollapse.summary(replayed).detail);
+    }
+
+    @Test
+    public void diffContentCapturesPathAndNewTextWithoutTouchingBody() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_d\""
+                + ",\"name\":\"edit\",\"title\":\"edit\",\"kind\":\"edit\""
+                + ",\"status\":\"completed\""
+                + ",\"content\":[{\"type\":\"diff\",\"path\":\"/work/a.txt\""
+                + ",\"oldText\":\"old\",\"newText\":\"new1\\nnew2\"}]}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("/work/a.txt", item.path);
+        assertEquals("new1\nnew2", item.writeContent);
+        assertEquals("diff text is not folded into body (expanded render unchanged)",
+            "", item.body);
+        assertTrue(WriteCollapse.collapsesByDefault(item));
+        assertEquals("+2 lines \u00b7 /work/", WriteCollapse.summary(item).detail);
+    }
+
     /** Deterministic clock for streaming/duration assertions. */
     private static final class FakeClock implements TimelineReducer.Clock {
         long now;

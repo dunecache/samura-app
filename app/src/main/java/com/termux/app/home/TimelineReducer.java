@@ -56,6 +56,17 @@ public final class TimelineReducer {
         public Status status;
         public String toolName;
         public String toolKind;
+        /** Primary file path for tool items (#29): first location path,
+         *  else a rawInput filePath/path, else a diff-content path.
+         *  Empty when the backend never named a file. Only surfaced
+         *  for writes (collapsed summary); never replaces detail. */
+        public String path;
+        /** Written text for write/edit tools (#29): rawInput content
+         *  (write) or newString (edit), else diff newText. Separate
+         *  from {@code body}/{@code detail} so their expanded rendering
+         *  is unchanged; the collapsed summary only counts its lines.
+         *  Empty when no written text was reported. */
+        public String writeContent;
         /** Streaming-polish timing (0 = unset). {@code startedMs} is the
          *  first-chunk / first-sight time; {@code endedMs} freezes the
          *  duration for thoughts (last chunk) and tools (terminal
@@ -78,6 +89,8 @@ public final class TimelineReducer {
             this.status = Status.NONE;
             this.toolName = "";
             this.toolKind = "";
+            this.path = "";
+            this.writeContent = "";
         }
 
         /** Elapsed/duration in ms: frozen at {@code endedMs} once set,
@@ -526,6 +539,68 @@ public final class TimelineReducer {
         } else if ((item.detail == null || item.detail.isEmpty()) && !detail.isEmpty()) {
             item.detail = detail;
         }
+        // Collapsed-write summary captures (#29): named independently
+        // of body/detail so the expanded rendering above is unchanged.
+        // Latest non-empty report wins, so a path landing on the
+        // completion update still fills an item created earlier.
+        String path = toolPath(update);
+        if (!path.isEmpty()) item.path = path;
+        String written = toolWriteContent(update);
+        if (!written.isEmpty()) item.writeContent = written;
+    }
+
+    /** Primary file path named by this update: first ACP location,
+     *  else rawInput filePath/path, else a diff-content path. */
+    private static String toolPath(JSONObject update) {
+        JSONArray locations = update.optJSONArray("locations");
+        if (locations != null) {
+            for (int i = 0; i < locations.length(); i++) {
+                JSONObject loc = locations.optJSONObject(i);
+                if (loc == null) continue;
+                String path = loc.optString("path", "");
+                if (!path.isEmpty()) return path;
+            }
+        }
+        JSONObject raw = update.optJSONObject("rawInput");
+        if (raw != null) {
+            String path = raw.optString("filePath", "");
+            if (!path.isEmpty()) return path;
+            path = raw.optString("path", "");
+            if (!path.isEmpty()) return path;
+        }
+        JSONArray content = update.optJSONArray("content");
+        if (content != null) {
+            for (int i = 0; i < content.length(); i++) {
+                JSONObject entry = content.optJSONObject(i);
+                if (entry == null) continue;
+                String path = entry.optString("path", "");
+                if (!path.isEmpty()) return path;
+            }
+        }
+        return "";
+    }
+
+    /** Written text named by this update: rawInput content (write) or
+     *  newString (edit), else diff newText. No diff parsing beyond
+     *  taking the new text as-is. */
+    private static String toolWriteContent(JSONObject update) {
+        JSONObject raw = update.optJSONObject("rawInput");
+        if (raw != null) {
+            String text = raw.optString("content", "");
+            if (!text.isEmpty()) return text;
+            text = raw.optString("newString", "");
+            if (!text.isEmpty()) return text;
+        }
+        JSONArray content = update.optJSONArray("content");
+        if (content != null) {
+            for (int i = 0; i < content.length(); i++) {
+                JSONObject entry = content.optJSONObject(i);
+                if (entry == null) continue;
+                String text = entry.optString("newText", "");
+                if (!text.isEmpty()) return text;
+            }
+        }
+        return "";
     }
 
     private Item findLocalEcho(String text) {
