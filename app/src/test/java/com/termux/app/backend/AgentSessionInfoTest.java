@@ -62,14 +62,20 @@ public class AgentSessionInfoTest {
                 new JSONArray(
                     "[{\"sessionId\":\"ses_a\"},"
                     + "{\"sessionId\":\"ses_b\",\"cwd\":\"/work\","
-                    + "\"title\":null,\"updatedAt\":\"2026-12-15T00:00:00Z\"}]"));
-        assertEquals(2, sessions.size());
+                    + "\"title\":null,\"updatedAt\":\"2026-12-15T00:00:00Z\"},"
+                    + "{\"sessionId\":\"ses_c\",\"cwd\":null,"
+                    + "\"title\":null,\"updatedAt\":null}]"));
+        assertEquals(3, sessions.size());
         assertNull(sessions.get(0).title);
         assertEquals("", sessions.get(0).cwd);
         assertEquals("", sessions.get(0).updatedAt);
         assertNull(sessions.get(1).title);
         assertEquals("/work", sessions.get(1).cwd);
         assertEquals("2026-12-15T00:00:00Z", sessions.get(1).updatedAt);
+        // Explicit JSON nulls read as absent, never the string "null".
+        assertNull(sessions.get(2).title);
+        assertEquals("", sessions.get(2).cwd);
+        assertEquals("", sessions.get(2).updatedAt);
     }
 
     @Test
@@ -80,6 +86,7 @@ public class AgentSessionInfoTest {
                     "[\"nope\",42,null,"
                     + "{\"cwd\":\"/work\"},"
                     + "{\"sessionId\":\"\",\"title\":\"x\"},"
+                    + "{\"sessionId\":null,\"title\":\"x\"},"
                     + "{\"sessionId\":\"ses_ok\",\"title\":\"OK\"}]"));
         assertEquals(1, sessions.size());
         assertEquals("ses_ok", sessions.get(0).sessionId);

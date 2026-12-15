@@ -1449,7 +1449,7 @@ public class SamuraBackendTest {
             assertEquals("Alpha title", cached.get(0).title);
             assertEquals("/work/alpha", cached.get(0).cwd);
             assertEquals("ses_other", cached.get(1).sessionId);
-            assertEquals("Other title", registry.get("ses_1").title);
+            assertEquals("Alpha title", registry.get("ses_1").title);
             assertEquals("/work/alpha", registry.get("ses_1").cwd);
             // Agent-only sessions are merged into the registry too.
             assertEquals("Other title", registry.get("ses_other").title);
