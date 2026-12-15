@@ -7,6 +7,7 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
 import java.io.BufferedReader;
+import java.io.EOFException;
 import java.io.File;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -128,6 +129,8 @@ public class SamuraBackendTest {
         final String sessionId;
         volatile boolean initError;
         volatile boolean silentInit;
+        volatile boolean alive;
+        volatile Throwable death;
 
         FakeServer(PipedInputStream in, PipedOutputStream out, boolean promptError, String sessionId) {
             this.in = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
@@ -149,39 +152,59 @@ public class SamuraBackendTest {
 
         @Override
         public void run() {
+            alive = true;
             try {
                 String line;
                 while ((line = in.readLine()) != null) {
-                    JSONObject msg = new JSONObject(line);
-                    String method = msg.optString("method", "");
-                    if (method.isEmpty()) continue; // client result (permission answer)
-                    methods.add(method);
-                    Object id = msg.get("id");
-                    if ("initialize".equals(method)) {
-                        if (silentInit) {
-                            // Wedged-but-alive: record the method, never reply.
-                        } else if (initError) {
-                            send("{\"jsonrpc\":\"2.0\",\"id\":" + id
-                                + ",\"error\":{\"code\":-32000,\"message\":\"init boom\"}}");
-                        } else {
-                            send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"protocolVersion\":1}}");
-                        }
-                    } else if ("session/new".equals(method)) {
-                        send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\"" + sessionId + "\"}}");
-                    } else if ("session/load".equals(method)) {
-                        send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{}}");
-                    } else if ("session/prompt".equals(method)) {
-                        send("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":"
-                            + "{\"sessionId\":\"" + sessionId + "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}");
-                        if (promptError) {
-                            send("{\"jsonrpc\":\"2.0\",\"id\":" + id
-                                + ",\"error\":{\"code\":-32003,\"message\":\"quota test error\"}}");
-                        } else {
-                            send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"stopReason\":\"end_turn\"}}");
-                        }
+                    try {
+                        handleLine(line);
+                    } catch (Throwable t) {
+                        // One bad iteration (malformed line, failed
+                        // send) must not kill the server: record it
+                        // and keep serving subsequent requests.
+                        death = t;
+                        System.err.println("FakeServer iteration failed (continuing): " + t);
+                        t.printStackTrace();
                     }
                 }
-            } catch (Exception ignored) {
+                death = new EOFException("FakeServer readLine returned null (EOF)");
+            } catch (Throwable t) {
+                death = t;
+                System.err.println("FakeServer died: " + t);
+                t.printStackTrace();
+            } finally {
+                alive = false;
+            }
+        }
+
+        private void handleLine(String line) throws Exception {
+            JSONObject msg = new JSONObject(line);
+            String method = msg.optString("method", "");
+            if (method.isEmpty()) return; // client result (permission answer)
+            methods.add(method);
+            Object id = msg.get("id");
+            if ("initialize".equals(method)) {
+                if (silentInit) {
+                    // Wedged-but-alive: record the method, never reply.
+                } else if (initError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32000,\"message\":\"init boom\"}}");
+                } else {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"protocolVersion\":1}}");
+                }
+            } else if ("session/new".equals(method)) {
+                send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\"" + sessionId + "\"}}");
+            } else if ("session/load".equals(method)) {
+                send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{}}");
+            } else if ("session/prompt".equals(method)) {
+                send("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":"
+                    + "{\"sessionId\":\"" + sessionId + "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}");
+                if (promptError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32003,\"message\":\"quota test error\"}}");
+                } else {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"stopReason\":\"end_turn\"}}");
+                }
             }
         }
     }
@@ -682,9 +705,15 @@ public class SamuraBackendTest {
             if (backend.getActiveSessionId() == null) {
                 Object server0Methods = factory.handles.isEmpty()
                     ? "<no handles>" : factory.server(0).methods;
+                Object server0Alive = factory.handles.isEmpty()
+                    ? "<no handles>" : factory.server(0).alive;
+                Object server0Death = factory.handles.isEmpty()
+                    ? "<no handles>" : factory.server(0).death;
                 fail("timed out waiting for active session after 30000ms"
                     + " statuses=" + listener.statuses
                     + " server0Methods=" + server0Methods
+                    + " serverAlive=" + server0Alive
+                    + " serverDeath=" + server0Death
                     + " ensureCalls=" + provisioner.ensureCalls.get()
                     + " statePhase=" + state.snapshot().phase
                     + " stateDetail=" + state.snapshot().detail
