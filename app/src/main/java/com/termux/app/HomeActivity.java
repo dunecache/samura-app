@@ -32,6 +32,7 @@ import android.text.style.TypefaceSpan;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.inputmethod.EditorInfo;
@@ -56,6 +57,7 @@ import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
+import com.termux.app.home.BodyTap;
 import com.termux.app.home.BottomStick;
 import com.termux.app.home.ConfigChips;
 import com.termux.app.home.MarkdownListMarker;
@@ -193,6 +195,20 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView taskChevronView;
         String taskSummaryText;
         TimelineReducer.Item markdownOwner;
+        // Expanded-body tap record (#30): raw down/up of the
+        // in-flight gesture on this holder's body views, fed to
+        // BodyTap.isTap by the click handler. Written by a
+        // non-consuming touch listener, cleared on cancel/click.
+        float bodyTapDownX;
+        float bodyTapDownY;
+        float bodyTapUpX;
+        float bodyTapUpY;
+        long bodyTapDownMs;
+        long bodyTapUpMs;
+        boolean bodyTapHasDown;
+        // Set on cancel/multi-touch: the next click (if framework
+        // dispatch delivers one anyway) must not toggle.
+        boolean bodyTapInvalidated;
     }
 
     private static final class EarlierFoldHolder {
@@ -1760,7 +1776,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             return;
         }
         List<MarkdownParser.Segment> segments = MarkdownParser.parse(text);
-        renderMarkdownSegments(holder, segments);
+        // Agent rows are static (#28): no body-tap toggle (#30).
+        renderMarkdownSegments(holder, segments, false);
         holder.markdownText = text;
         holder.markdownSegments = segments;
     }
@@ -1774,7 +1791,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      * settled prefix segments keep their existing views/spans.
      */
     private void renderMarkdownSegments(ItemViewHolder holder,
-                                        List<MarkdownParser.Segment> segments) {
+                                        List<MarkdownParser.Segment> segments,
+                                        boolean bodyTap) {
         LinearLayout container = holder.markdownView;
         List<MarkdownParser.Segment> previous = holder.markdownSegments;
         while (holder.markdownChildren.size() > segments.size()) {
@@ -1790,7 +1808,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     && holder.markdownChildren.get(idx).type == type) {
                 child = holder.markdownChildren.get(idx);
             } else {
-                child = createMarkdownChild(type);
+                child = createMarkdownChild(type, holder, bodyTap);
                 if (idx < holder.markdownChildren.size()) {
                     MarkdownChild stale = holder.markdownChildren.set(idx, child);
                     detachView(stale.root);
@@ -1823,7 +1841,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
     }
 
-    private MarkdownChild createMarkdownChild(int type) {
+    private MarkdownChild createMarkdownChild(int type, ItemViewHolder holder,
+                                              boolean bodyTap) {
         MarkdownChild child = new MarkdownChild();
         child.type = type;
         switch (type) {
@@ -1887,7 +1906,36 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 break;
             }
         }
+        if (bodyTap) {
+            attachBodyTapToMarkdownChild(holder, child);
+        }
         return child;
+    }
+
+    /**
+     * Body-tap targets inside one pooled markdown child (#30),
+     * attached only for expanded subagent-task output (agent rows
+     * keep their static #28 rendering). The inner text view is the
+     * click target — its bounds include the code block's text and
+     * padding — for every kind, so link taps and long-press
+     * selection keep winning via the TextView's own touch handling
+     * (a consumed link/long-press never performs a click). A code/
+     * table child's HorizontalScrollView root never performs a
+     * click (its onTouchEvent owns scrolling), so the root only
+     * observes, covering taps on the empty scroll area beside a
+     * short block; a drag there exceeds slop and never toggles.
+     */
+    private void attachBodyTapToMarkdownChild(ItemViewHolder holder,
+                                              MarkdownChild child) {
+        if (child.textView != null) {
+            attachBodyTap(holder, child.textView);
+        }
+        if (child.root == null || child.root == child.textView) return;
+        if (child.type == MD_CODE || child.type == MD_TABLE) {
+            attachBodyTapTouchOnly(holder, child.root);
+        } else {
+            attachBodyTap(holder, child.root);
+        }
     }
 
     private void bindMarkdownChild(MarkdownChild child,
@@ -2330,15 +2378,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 TimelineReducer.Item current = holder.item;
                 if (current == null || !WriteCollapse.collapsesByDefault(current)) return;
                 String key = actionRowKey(current);
-                boolean nowExpanded = !mExpandedWrites.contains(key);
-                if (nowExpanded) {
-                    mExpandedWrites.add(key);
-                } else {
-                    mExpandedWrites.remove(key);
-                }
+                boolean nowExpanded = BodyTap.toggle(mExpandedWrites, key);
                 // Instant flip only: no render and no scroll (the
                 // expanded content was already bound; BottomStick
-                // owns following). Body-tap toggling is #30, not here.
+                // owns following). Body taps (#30) share this
+                // latch via BodyTap.toggle.
                 holder.bodyView.setVisibility(nowExpanded
                     && !nullToEmpty(current.body).isEmpty() ? View.VISIBLE : View.GONE);
                 holder.detailView.setVisibility(nowExpanded
@@ -2382,15 +2426,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 TimelineReducer.Item current = holder.item;
                 if (current == null || !TaskCard.collapsesByDefault(current)) return;
                 String key = actionRowKey(current);
-                boolean nowExpanded = !mExpandedTasks.contains(key);
-                if (nowExpanded) {
-                    mExpandedTasks.add(key);
-                } else {
-                    mExpandedTasks.remove(key);
-                }
+                boolean nowExpanded = BodyTap.toggle(mExpandedTasks, key);
                 // Instant flip only: no render and no scroll (the
                 // #29 write-toggle precedent; BottomStick owns
-                // following, so a tap never force-scrolls).
+                // following, so a tap never force-scrolls). Body
+                // taps (#30) share this latch via BodyTap.toggle.
                 applyTaskExpandedVisibility(holder, current, nowExpanded);
                 setTextIfChanged(holder.taskChevronView,
                     nowExpanded ? "\u2304" : "\u203a");
@@ -2429,6 +2469,19 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.detailView.setLayoutParams(detailParams);
         holder.detailView.setVisibility(View.GONE);
         content.addView(holder.detailView);
+
+        // Expanded-body tap (#30): tapping the body or the mono
+        // detail block (whole view incl. padding) collapses
+        // through the same latch as the summary rows above.
+        // Attachments stay inert where the summary tap cannot
+        // toggle (failed/running/non-write/non-task items):
+        // collapseExpandedBody re-checks the summary guard.
+        // The markdown column covers gaps/margins between its
+        // children; task-markdown children attach in
+        // createMarkdownChild (agent rows never attach).
+        attachBodyTap(holder, holder.bodyView);
+        attachBodyTap(holder, holder.detailView);
+        attachBodyTap(holder, holder.markdownView);
 
         row.addView(content);
         return holder;
@@ -2591,6 +2644,150 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ? View.VISIBLE : View.GONE);
     }
 
+    /**
+     * Wires one expanded-body view for body-tap collapse (#30):
+     * a non-consuming touch listener records raw down/up (never
+     * handling the event, so text selection, links and ancestor
+     * scroll interception keep their stock behaviour), and the
+     * framework click — which Android only delivers for a short,
+     * un-cancelled, in-bounds up that no long-press or link
+     * consumed — re-checks the recorded gesture with
+     * {@link BodyTap#isTap} before collapsing.
+     */
+    private void attachBodyTap(final ItemViewHolder holder, View view) {
+        if (view == null) return;
+        view.setOnTouchListener(bodyTapTouchListener(holder, false));
+        view.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (bodyClickIsTap(holder)) {
+                    collapseExpandedBody(holder);
+                }
+            }
+        });
+    }
+
+    /**
+     * Observe-only variant for HorizontalScrollView roots (#30):
+     * such a view never performs a click, so a tap landing on it
+     * alone (the empty scroll area beside a short code block) is
+     * decided from the recorded gesture on the up event. The
+     * collapse is posted so the scroll view finishes its up/fling
+     * dispatch first; the collapse guard makes any duplicate
+     * delivery from the inner text view's click a no-op.
+     */
+    private void attachBodyTapTouchOnly(final ItemViewHolder holder, View view) {
+        if (view == null) return;
+        view.setOnTouchListener(bodyTapTouchListener(holder, true));
+    }
+
+    private View.OnTouchListener bodyTapTouchListener(
+            final ItemViewHolder holder, final boolean collapseOnUp) {
+        return new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        holder.bodyTapDownX = event.getX();
+                        holder.bodyTapDownY = event.getY();
+                        holder.bodyTapUpX = holder.bodyTapDownX;
+                        holder.bodyTapUpY = holder.bodyTapDownY;
+                        holder.bodyTapDownMs = event.getEventTime();
+                        holder.bodyTapUpMs = holder.bodyTapDownMs;
+                        holder.bodyTapHasDown = true;
+                        holder.bodyTapInvalidated = false;
+                        break;
+                    case MotionEvent.ACTION_POINTER_DOWN:
+                        // Multi-touch is never a body tap.
+                        holder.bodyTapHasDown = false;
+                        holder.bodyTapInvalidated = true;
+                        break;
+                    case MotionEvent.ACTION_UP:
+                        if (holder.bodyTapHasDown) {
+                            holder.bodyTapUpX = event.getX();
+                            holder.bodyTapUpY = event.getY();
+                            holder.bodyTapUpMs = event.getEventTime();
+                            if (collapseOnUp && isRecordedBodyTap(holder)) {
+                                holder.bodyTapHasDown = false;
+                                v.post(new Runnable() {
+                                    @Override public void run() {
+                                        collapseExpandedBody(holder);
+                                    }
+                                });
+                            }
+                        }
+                        break;
+                    case MotionEvent.ACTION_CANCEL:
+                        // An ancestor scroll view intercepted the
+                        // drag past touch slop: no click follows.
+                        holder.bodyTapHasDown = false;
+                        holder.bodyTapInvalidated = true;
+                        break;
+                    default:
+                        break;
+                }
+                return false;
+            }
+        };
+    }
+
+    /** Recorded-gesture check against framework slop/timeout. */
+    private boolean isRecordedBodyTap(ItemViewHolder holder) {
+        ViewConfiguration config = ViewConfiguration.get(this);
+        return BodyTap.isTap(holder.bodyTapDownX, holder.bodyTapDownY,
+            holder.bodyTapUpX, holder.bodyTapUpY,
+            holder.bodyTapUpMs - holder.bodyTapDownMs,
+            config.getScaledTouchSlop(), config.getScaledLongPressTimeout());
+    }
+
+    /**
+     * Click-path tap check: a recorded touch gesture must pass
+     * {@link BodyTap#isTap} (and is consumed either way); a click
+     * with no touch record (accessibility / keyboard activation)
+     * is trusted, because framework click dispatch already
+     * classified it as an activation of this clickable view.
+     */
+    private boolean bodyClickIsTap(ItemViewHolder holder) {
+        if (holder.bodyTapInvalidated) {
+            holder.bodyTapInvalidated = false;
+            return false;
+        }
+        if (!holder.bodyTapHasDown) return true;
+        boolean tap = isRecordedBodyTap(holder);
+        holder.bodyTapHasDown = false;
+        return tap;
+    }
+
+    /**
+     * Body-tap collapse (#30): the expanded write/task body
+     * collapses through the same expanded latch and instant
+     * visibility flip as the summary-row tap (no render, no
+     * scroll; BottomStick owns following). Guarded by the
+     * summary tap's own rules, so a failed write/task, a running
+     * write or a non-toggleable item can never be hidden from
+     * the body either; a collapsed body is GONE and untappable,
+     * so a body tap can only collapse, never expand.
+     */
+    private void collapseExpandedBody(ItemViewHolder holder) {
+        TimelineReducer.Item current = holder.item;
+        if (current == null) return;
+        boolean taskItem = TaskCard.isTask(current);
+        String key = actionRowKey(current);
+        boolean manuallyExpanded = (taskItem ? mExpandedTasks : mExpandedWrites)
+            .contains(key);
+        boolean currentlyExpanded = taskItem
+            ? TaskCard.isExpanded(current, manuallyExpanded)
+            : WriteCollapse.isExpanded(current, manuallyExpanded);
+        if (!BodyTap.collapsesOnBodyTap(current, currentlyExpanded)) return;
+        BodyTap.toggle(taskItem ? mExpandedTasks : mExpandedWrites, key);
+        if (taskItem) {
+            applyTaskExpandedVisibility(holder, current, false);
+            setTextIfChanged(holder.taskChevronView, "\u203a");
+        } else {
+            holder.bodyView.setVisibility(View.GONE);
+            holder.detailView.setVisibility(View.GONE);
+            holder.chevronView.setText("\u203a");
+        }
+    }
+
     /** Renders expanded subagent-task output through the pooled
      *  markdown column (same segment reconciliation as agent rows);
      *  unchanged text skips the rebuild, collapsed binds never
@@ -2612,7 +2809,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             return;
         }
         List<MarkdownParser.Segment> segments = MarkdownParser.parse(text);
-        renderMarkdownSegments(holder, segments);
+        // Expanded subagent output is a toggleable body (#30).
+        renderMarkdownSegments(holder, segments, true);
         holder.markdownText = text;
         holder.markdownSegments = segments;
     }
