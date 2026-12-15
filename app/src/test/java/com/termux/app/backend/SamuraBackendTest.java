@@ -1519,11 +1519,12 @@ public class SamuraBackendTest {
     }
 
     @Test
-    public void deleteActiveCreatesFreshSessionAndEvictsConfig() throws Exception {
+    public void deleteActiveLeavesNoSessionAndSuppressesAutoCreate() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
         RecordingListener listener = new RecordingListener();
-        SessionRegistry registry = new SessionRegistry(new MemStore());
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
         SamuraBackend backend = backend(events, factory, registry, listener);
         try {
             backend.start();
@@ -1534,26 +1535,91 @@ public class SamuraBackendTest {
 
             backend.deleteSession(deleted);
 
-            await("fresh active session after deleting active", () -> {
-                String now = backend.getActiveSessionId();
-                return now != null && !now.equals(deleted);
-            });
-            final String fresh = backend.getActiveSessionId();
-            assertNull(registry.get(deleted));
-            // Stored config options for the deleted session are evicted;
-            // the fresh session captured its own from session/new.
-            assertTrue(backend.getConfigOptions(deleted).isEmpty());
-            assertFalse(backend.getConfigOptions(fresh).isEmpty());
-            await("second session/new for the fresh session", () ->
-                    factory.server(0).methods.stream()
-                            .filter("session/new"::equals).count() >= 2);
+            await("deleted session evicted", () -> registry.get(deleted) == null);
+            await("No session status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("No session")));
+            // True no-session state: nothing becomes active and no
+            // replacement session/new is ever sent.
+            Thread.sleep(400);
+            assertNull(backend.getActiveSessionId());
+            assertNull(registry.getActiveId());
+            assertEquals(1, factory.server(0).methods.stream()
+                    .filter("session/new"::equals).count());
             assertEquals(deleted,
                     factory.server(0).deleteParams.get(0).optString("sessionId", ""));
-            await("refreshed list has fresh, not deleted", () -> {
-                List<AgentSessionInfo> sessions = backend.getAgentSessions();
-                return indexOfSession(sessions, fresh) != null
-                        && indexOfSession(sessions, deleted) == null;
+            // Stored config options for the deleted session are evicted.
+            assertTrue(backend.getConfigOptions(deleted).isEmpty());
+            // Suppression is set in memory and persisted.
+            assertTrue(registry.isSuppressAutoCreate());
+            SessionRegistry reloaded = new SessionRegistry(store);
+            reloaded.load();
+            assertTrue(reloaded.isSuppressAutoCreate());
+            assertNull(reloaded.getActiveId());
+            await("refreshed list no longer has deleted", () ->
+                    indexOfSession(backend.getAgentSessions(), deleted) == null);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void suppressedAutoCreateSkipsSessionNewAndStillReachesReady() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        registry.setSuppressAutoCreate(true);
+        registry.save();
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            // READY is published by the initialize-ok consumer
+            // regardless of loadOrNew having created nothing.
+            await("READY despite suppression",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            Thread.sleep(400);
+            assertNull(backend.getActiveSessionId());
+            assertEquals(0, factory.server(0).methods.stream()
+                    .filter("session/new"::equals).count());
+            assertTrue(registry.isSuppressAutoCreate());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void loadSessionAndExplicitNewSessionClearSuppression() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        registry.put(new SessionRegistry.SessionInfo("ses_other", "/work/other", "Other"));
+        registry.setSuppressAutoCreate(true);
+        registry.save();
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("READY despite suppression",
+                    () -> lastState.snapshot().phase == ProvisioningState.Phase.READY);
+            assertNull(backend.getActiveSessionId());
+
+            // Explicit load clears suppression on confirmed setActive.
+            backend.loadSession("ses_other");
+            await("loaded session active", () ->
+                    "ses_other".equals(backend.getActiveSessionId()));
+            assertFalse(registry.isSuppressAutoCreate());
+
+            // Explicit newSession clears it on confirmed creation.
+            registry.setSuppressAutoCreate(true);
+            registry.save();
+            backend.newSession("/tmp/sam-bt-home");
+            await("explicit new session active", () -> {
+                String now = backend.getActiveSessionId();
+                return now != null && !now.equals("ses_other");
             });
+            assertFalse(registry.isSuppressAutoCreate());
         } finally {
             backend.stop();
         }
