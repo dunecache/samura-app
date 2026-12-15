@@ -2735,7 +2735,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         return BodyTap.isTap(holder.bodyTapDownX, holder.bodyTapDownY,
             holder.bodyTapUpX, holder.bodyTapUpY,
             holder.bodyTapUpMs - holder.bodyTapDownMs,
-            config.getScaledTouchSlop(), config.getScaledLongPressTimeout());
+            config.getScaledTouchSlop(), config.getLongPressTimeout());
     }
 
     /**
