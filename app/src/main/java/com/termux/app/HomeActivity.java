@@ -49,6 +49,7 @@ import com.termux.app.home.RingView;
 import com.termux.app.home.SessionTitle;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TimelineReducer;
+import com.termux.app.home.TokenCounts;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
 
@@ -2604,13 +2605,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mContextDetail.setText(contextDetailText(used, size));
     }
 
-    /** Sheet detail line for a usage snapshot: raw counts when the
-     *  session has reported them ("of Y" only when a size is known),
-     *  and an honest unknown line before any usage -- never an
-     *  invented "0 tokens used". */
+    /** Sheet detail line for a usage snapshot: compact counts (#27,
+     *  e.g. "8K tokens used of 1M") when the session has reported
+     *  them ("of Y" only when a size is known), and an honest
+     *  unknown line before any usage -- never an invented
+     *  "0 tokens used". Display-only formatting: the percent/ring
+     *  computation above keeps using the raw counts. */
     private static String contextDetailText(long used, long size) {
-        if (size > 0) return used + " tokens used of " + size;
-        if (used > 0) return used + " tokens used";
+        if (size > 0) {
+            return TokenCounts.format(used) + " tokens used of " + TokenCounts.format(size);
+        }
+        if (used > 0) return TokenCounts.format(used) + " tokens used";
         return "No usage reported yet";
     }
 
