@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
@@ -34,6 +35,7 @@ import com.termux.R;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.SessionRegistry;
+import com.termux.app.home.ConfigChips;
 import com.termux.app.home.RingView;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.StepDotView;
@@ -65,6 +67,11 @@ import java.util.Set;
  * item id (no full rebuild per chunk, so the StepDotView halo never
  * restarts per token); the live item shows a cursor, thoughts show
  * their duration, and running steps tick elapsed seconds.
+ *
+ * <p>Config chips (#19): mode/model/effort reflect the backend's
+ * agent-confirmed options for the active session. Taps go through
+ * {@code session/set_config_option}; labels update only on the confirmed
+ * callback and stay put (with the backend status) on error.
  *
  * <p>Process-death limitation: if the process dies mid-stream, the
  * in-flight chunk tail is lost (nothing durable holds it). The session
@@ -187,6 +194,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private EditText mInput;
     private TextView mSendButton;
     private TextView mModeChip;
+    private TextView mModelChip;
+    private TextView mEffortChip;
+    // Agent-confirmed config options for the active session (#19), plus the
+    // single in-flight set_config_option latch: chip labels change only in
+    // onConfigChanged, never optimistically.
+    private List<ConfigOptionInfo> mActiveConfigOptions;
+    private boolean mConfigInFlight;
     private ViewGroup mScrollContent;
     private TextView mSessionHeading;
     private TextView mSessionSub;
@@ -220,6 +234,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 updateHeaderTitle();
                 updateComposerState();
                 updateStatusSubline();
+                updateConfigChips();
                 if (mPollSuccessToast != null) {
                     String message = mPollSuccessToast;
                     mPollSuccessToast = null;
@@ -283,6 +298,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
                     mLastStatus = status == null ? "" : status;
+                    if (status != null
+                            && status.startsWith("session/set_config_option failed")) {
+                        // Failed switch: backend state is unchanged, so the
+                        // chips keep (revert to) the last confirmed labels;
+                        // the status line above carries the readable error.
+                        mConfigInFlight = false;
+                        updateConfigChips();
+                    }
                     updateStatusSubline();
                 }
             });
@@ -319,10 +342,28 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
         }
 
-        @Override public void onConfigChanged(String sessionId,
-                                              List<ConfigOptionInfo> options) {
-            // Chip rendering wired in the UI change; backend capture/set
-            // lands first so each commit compiles on its own.
+        @Override public void onConfigChanged(final String configSessionId,
+                                              final List<ConfigOptionInfo> options) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Session isolation (same guard pattern as onUpdate,
+                    // strict while the active id is still being adopted):
+                    // another session's confirmed values never touch this
+                    // session's chips. Adoption/switch re-reads stored
+                    // state from the service, so nothing is lost.
+                    if (configSessionId == null
+                            || !configSessionId.equals(mActiveSessionId)) return;
+                    mActiveConfigOptions = options == null ? null
+                            : new ArrayList<>(options);
+                    mConfigInFlight = false;
+                    if (mLastStatus != null && mLastStatus.startsWith(
+                            "session/set_config_option failed")) {
+                        mLastStatus = "";
+                    }
+                    updateConfigChips();
+                    updateStatusSubline();
+                }
+            });
         }
 
         @Override public void onPromptFinished(final String sessionId, String stopReasonOrError) {
@@ -374,6 +415,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mInput = findViewById(R.id.home_input);
         mSendButton = findViewById(R.id.home_send_button);
         mModeChip = findViewById(R.id.home_mode_chip);
+        mModelChip = findViewById(R.id.home_model_chip);
+        mEffortChip = findViewById(R.id.home_effort_chip);
         mScrollContent = findViewById(R.id.home_scroll_content);
         mSessionHeading = findViewById(R.id.home_session_heading);
         mSessionSub = findViewById(R.id.home_session_sub);
@@ -404,13 +447,25 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSendClicked(); }
         });
-        // Mode chip is a static label only: Build/Plan is not wired to
-        // the backend via config options yet, so it must carry no toggle,
-        // click, focus, or button semantics (a user must not believe
-        // "Plan" makes the agent read-only while it executes writes).
-        mModeChip.setClickable(false);
-        mModeChip.setFocusable(false);
-        mModeChip.setOnClickListener(null);
+        // Config chips (#19): mode toggles Build/Plan, model/effort open
+        // picker sheets. All three are enabled only with a live session,
+        // a captured option for that chip, and no set already in flight
+        // (see updateConfigChips); labels change only on the agent's
+        // confirmed callback, never optimistically.
+        mModelChip.setSingleLine(true);
+        mModelChip.setEllipsize(TextUtils.TruncateAt.END);
+        mEffortChip.setSingleLine(true);
+        mEffortChip.setEllipsize(TextUtils.TruncateAt.END);
+        mModeChip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onModeChipClicked(); }
+        });
+        mModelChip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showConfigPicker(ConfigChips.ID_MODEL); }
+        });
+        mEffortChip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showConfigPicker(ConfigChips.ID_EFFORT); }
+        });
+        updateConfigChips();
         mInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
@@ -478,6 +533,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         Logger.logDebug(LOG_TAG, "onServiceConnected");
         mService = ((TermuxService.LocalBinder) service).service;
         tryRegisterListener();
+        updateConfigChips();
         handleSessionOnConnect();
     }
 
@@ -487,6 +543,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mService = null;
         mListenerRegistered = false;
         updateComposerState();
+        updateConfigChips();
     }
 
     private void ensureServiceBound() {
@@ -611,6 +668,156 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setText(mInFlight ? "\u25a0" : "\u2191");
         mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
         updateContinueRowState();
+        updateConfigChips();
+    }
+
+    /** Refreshes the cached options for the active session from backend
+     *  state (populated from session/new, session/load, and confirmed sets),
+     *  so a session switch renders that session's own values immediately;
+     *  the load/set response then re-renders via onConfigChanged. */
+    private void refreshConfigOptionsFromService() {
+        if (mService == null || mActiveSessionId == null) return;
+        List<ConfigOptionInfo> stored = mService.getSamuraConfigOptions(mActiveSessionId);
+        if (stored != null) mActiveConfigOptions = stored;
+    }
+
+    /** Renders mode/model/effort chips from the active session's confirmed
+     *  options and enables them only while a switch is possible. */
+    private void updateConfigChips() {
+        if (mModeChip == null || mModelChip == null || mEffortChip == null) return;
+        refreshConfigOptionsFromService();
+        List<ConfigOptionInfo> options = mActiveConfigOptions;
+        String modeText = ConfigChips.modeLabel(options);
+        String modelText = ConfigChips.modelLabel(options);
+        String effortText = ConfigChips.effortLabel(options);
+        setTextIfChanged(mModeChip, modeText);
+        setTextIfChanged(mModelChip, modelText);
+        setTextIfChanged(mEffortChip, effortText);
+
+        boolean hasSession = mActiveSessionId != null && mService != null;
+        boolean idle = hasSession && !mConfigInFlight;
+        ConfigOptionInfo mode = ConfigChips.findById(options, ConfigChips.ID_MODE);
+        ConfigOptionInfo model = ConfigChips.findById(options, ConfigChips.ID_MODEL);
+        ConfigOptionInfo effort = ConfigChips.findById(options, ConfigChips.ID_EFFORT);
+        applyChipState(mModeChip, idle && ConfigChips.nextModeValue(mode) != null,
+                "Mode: " + modeText);
+        applyChipState(mModelChip, idle && model != null && !model.options.isEmpty(),
+                "Model: " + modelText);
+        applyChipState(mEffortChip, idle && effort != null && !effort.options.isEmpty(),
+                "Effort: " + effortText);
+    }
+
+    private static void applyChipState(TextView chip, boolean enabled,
+                                       String contentDescription) {
+        chip.setEnabled(enabled);
+        chip.setClickable(enabled);
+        chip.setFocusable(enabled);
+        chip.setAlpha(enabled ? 1f : 0.5f);
+        chip.setContentDescription(contentDescription);
+    }
+
+    /** Mode chip: toggle Build/Plan. The label is deliberately not flipped
+     *  here; it changes only when the agent confirms (onConfigChanged),
+     *  and stays on the old value while the request is in flight. */
+    private void onModeChipClicked() {
+        if (mService == null || mActiveSessionId == null || mConfigInFlight) return;
+        refreshConfigOptionsFromService();
+        String target = ConfigChips.nextModeValue(
+                ConfigChips.findById(mActiveConfigOptions, ConfigChips.ID_MODE));
+        if (target == null) return;
+        requestConfigChange(ConfigChips.ID_MODE, target);
+    }
+
+    /** Sends one confirmed-only switch; disables the chips until the
+     *  callback (success) or the set_config_option status (failure). */
+    private void requestConfigChange(String configId, String value) {
+        if (mService == null || mActiveSessionId == null || mConfigInFlight) return;
+        if (value == null || value.isEmpty()) return;
+        mConfigInFlight = true;
+        updateConfigChips();
+        mService.samuraSetConfigOption(mActiveSessionId, configId, value);
+    }
+
+    /** Bottom-sheet picker for model/effort, reusing the sessions-sheet
+     *  styling (sheet background, heading, 58dp rows with a status dot,
+     *  raised background + leaf dot for the current value). Selecting the
+     *  current value just dismisses; any other row requests the switch. */
+    private void showConfigPicker(final String configId) {
+        if (mService == null || mActiveSessionId == null || mConfigInFlight) return;
+        refreshConfigOptionsFromService();
+        final ConfigOptionInfo option = ConfigChips.findById(
+                mActiveConfigOptions, configId);
+        if (option == null || option.options.isEmpty()) return;
+
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        String headingText = option.name != null && !option.name.isEmpty()
+                ? option.name
+                : (ConfigChips.ID_MODEL.equals(configId) ? "Model" : "Effort");
+        TextView heading = makeText(headingText, 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        for (final ConfigOptionInfo.ConfigOptionValue valueOption : option.options) {
+            final boolean current = valueOption.value.equals(option.currentValue);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(58));
+            row.setPadding(dp(12), dp(8), dp(12), dp(8));
+            row.setClickable(true);
+            row.setFocusable(true);
+            if (current) {
+                row.setBackground(
+                    ContextCompat.getDrawable(this, R.drawable.home_raised_radius16));
+            }
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.setMargins(0, 0, 0, dp(4));
+            row.setLayoutParams(rowParams);
+
+            View dot = new View(this);
+            dot.setBackground(circleDrawable(current ? mLeafColor : mLineColor));
+            LinearLayout.LayoutParams dotParams =
+                new LinearLayout.LayoutParams(dp(8), dp(8));
+            dotParams.setMargins(0, 0, dp(12), 0);
+            dot.setLayoutParams(dotParams);
+            row.addView(dot);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView label = makeText(valueOption.label, 15f, mInkColor);
+            if (current) label.setTypeface(MEDIUM);
+            texts.addView(label);
+            if (!valueOption.label.equals(valueOption.value)) {
+                texts.addView(makeText(valueOption.value, 12f, mMuteColor));
+            }
+            row.addView(texts);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    dialog.dismiss();
+                    if (!current) requestConfigChange(configId, valueOption.value);
+                }
+            });
+            content.addView(row);
+        }
+
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setBackground(
+            ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
+        scrollView.addView(content);
+        dialog.setContentView(scrollView);
+        dialog.show();
     }
 
     private String currentStatusText() {
@@ -1650,6 +1857,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateHeaderTitle();
         updateComposerState();
         updateStatusSubline();
+        updateConfigChips();
         showToast("Switched to " + nameForSession(sessionId));
         // Replay updates fold into "Earlier". The silence watch only
         // starts on the first replay update (onUpdate), so a slow
@@ -1667,6 +1875,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateHeaderTitle();
         updateComposerState();
         updateStatusSubline();
+        updateConfigChips();
         mPollSuccessToast = "New session started";
         mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
         startPollForNewSession(previous);
@@ -1763,6 +1972,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mExpandedShells.clear();
         mEarlierExpanded = false;
         mStopped = false;
+        // A session transition abandons any in-flight config switch and
+        // the previous session's confirmed options; the caller re-renders
+        // chips for the new active session right after.
+        mConfigInFlight = false;
+        mActiveConfigOptions = null;
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         mInFlight = false;
         renderTimeline();
