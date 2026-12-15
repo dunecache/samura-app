@@ -40,4 +40,14 @@ public interface BackendListener {
      * {@code onStatus} alone carries no session id.
      */
     void onConfigFailed(String sessionId, String configId, String message);
+
+    /**
+     * A {@code session/list} refresh completed (including the merge
+     * after a successful {@code session/delete}): {@code sessions} is a
+     * snapshot copy of the agent-reported entries in agent order
+     * (newest first). Fired only on success — a failed first page
+     * leaves the previous snapshot in place and surfaces via
+     * {@link #onStatus} instead.
+     */
+    void onAgentSessionsRefreshed(List<AgentSessionInfo> sessions);
 }

@@ -99,6 +99,44 @@ public final class SessionRegistry {
         }
     }
 
+    /**
+     * Merges agent-reported {@code cwd}/{@code title} into the entry for
+     * {@code sessionId}, creating it when unknown (agent-only sessions
+     * join the local registry). A null title or an empty cwd never
+     * clobbers a previously known non-empty value — {@code session/list}
+     * entries for never-prompted sessions may carry no title.
+     */
+    public synchronized void upsert(String sessionId, String cwd, String title) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        SessionInfo existing = byId.get(sessionId);
+        if (existing == null) {
+            byId.put(sessionId, new SessionInfo(sessionId,
+                    cwd == null ? "" : cwd, title));
+            return;
+        }
+        if (cwd != null && !cwd.isEmpty()) existing.cwd = cwd;
+        if (title != null) existing.title = title;
+    }
+
+    /** Updates only the title of a known session; unknown ids (and a
+     *  null title) are a no-op — creation goes through {@link #upsert}
+     *  or {@link #put}. */
+    public synchronized void renameTitle(String sessionId, String title) {
+        if (sessionId == null || title == null) return;
+        SessionInfo existing = byId.get(sessionId);
+        if (existing != null) existing.title = title;
+    }
+
+    /** Removes a session; deleting the active session clears the
+     *  active id so no stale ghost survives a restart. Returns whether
+     *  the session was present. */
+    public synchronized boolean remove(String sessionId) {
+        if (sessionId == null) return false;
+        boolean existed = byId.remove(sessionId) != null;
+        if (existed && sessionId.equals(activeId)) activeId = null;
+        return existed;
+    }
+
     public synchronized String getActiveId() {
         return activeId;
     }

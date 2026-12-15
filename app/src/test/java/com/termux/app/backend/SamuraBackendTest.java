@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -135,6 +136,12 @@ public class SamuraBackendTest {
             configFailedIds.add(configId);
             configFailedMessages.add(message);
         }
+        final List<List<AgentSessionInfo>> agentSessionsRefreshed =
+                new CopyOnWriteArrayList<>();
+        @Override public void onAgentSessionsRefreshed(
+                List<AgentSessionInfo> sessions) {
+            agentSessionsRefreshed.add(sessions);
+        }
     }
 
     static final class FakeServer implements Runnable {
@@ -142,11 +149,20 @@ public class SamuraBackendTest {
         final Writer out;
         final List<String> methods = new CopyOnWriteArrayList<>();
         final List<JSONObject> setConfigParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> listParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> deleteParams = new CopyOnWriteArrayList<>();
+        /** Agent-side session store behind session/list + session/delete. */
+        final List<JSONObject> agentSessions = new CopyOnWriteArrayList<>();
+        final AtomicInteger newSeq = new AtomicInteger();
         final boolean promptError;
         final String sessionId;
         volatile boolean initError;
         volatile boolean silentInit;
         volatile boolean setConfigError;
+        volatile boolean listError;
+        volatile boolean listPage2Error;
+        volatile boolean deleteError;
+        volatile int listPageSize = 1000;
         String modelValue = "google/gemini-3.5-flash-lite";
         String effortValue = "default";
         String modeValue = "build";
@@ -190,6 +206,35 @@ public class SamuraBackendTest {
                 + "{\"value\":\"build\",\"name\":\"Build\"},"
                 + "{\"value\":\"plan\",\"name\":\"Plan\"}]}"
                 + "]";
+        }
+
+        /** Adds an untitled agent-side entry (as a never-prompted
+         *  session lists) unless the id already exists. */
+        private void addAgentSessionIfAbsent(String id, String cwd) {
+            if (id == null || id.isEmpty()) return;
+            for (JSONObject e : agentSessions) {
+                if (id.equals(e.optString("sessionId", ""))) return;
+            }
+            JSONObject entry = new JSONObject();
+            try {
+                entry.put("sessionId", id);
+                entry.put("cwd", cwd == null || cwd.isEmpty()
+                        ? "/tmp/sam-bt-home" : cwd);
+                entry.put("updatedAt", "2026-12-15T10:08:02.000Z");
+            } catch (Exception ignored) {
+            }
+            agentSessions.add(entry);
+        }
+
+        /** Fake opaque cursor: {@code offset:<n>} (client passes it back). */
+        private static int parseCursorOffset(String cursor) {
+            if (cursor == null || !cursor.startsWith("offset:")) return 0;
+            try {
+                return Math.max(0,
+                        Integer.parseInt(cursor.substring("offset:".length())));
+            } catch (NumberFormatException e) {
+                return 0;
+            }
         }
 
         @Override
@@ -245,11 +290,75 @@ public class SamuraBackendTest {
                     send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"protocolVersion\":1}}");
                 }
             } else if ("session/new".equals(method)) {
+                // Distinct id per call after the first, so deleting
+                // the active session observably lands on a fresh one.
+                int seq = newSeq.incrementAndGet();
+                String newId = seq == 1 ? sessionId : sessionId + "_n" + seq;
+                JSONObject newParams = msg.optJSONObject("params");
+                addAgentSessionIfAbsent(newId,
+                        newParams == null ? "" : newParams.optString("cwd", ""));
                 send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\""
-                    + sessionId + "\",\"configOptions\":" + configOptionsJson() + "}}");
+                    + newId + "\",\"configOptions\":" + configOptionsJson() + "}}");
             } else if ("session/load".equals(method)) {
+                JSONObject loadParams = msg.optJSONObject("params");
+                addAgentSessionIfAbsent(
+                        loadParams == null ? "" : loadParams.optString("sessionId", ""),
+                        loadParams == null ? "" : loadParams.optString("cwd", ""));
                 send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                     + ",\"result\":{\"configOptions\":" + configOptionsJson() + "}}");
+            } else if ("session/list".equals(method)) {
+                JSONObject recorded = msg.optJSONObject("params");
+                if (recorded != null) {
+                    try {
+                        listParams.add(new JSONObject(recorded.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
+                String cursor = recorded == null ? ""
+                        : recorded.optString("cursor", "");
+                if (listError || (listPage2Error && !cursor.isEmpty())) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32000,\"message\":\""
+                        + (listPage2Error && !cursor.isEmpty()
+                                ? "list page 2 boom" : "list boom") + "\"}}");
+                } else {
+                    int offset = parseCursorOffset(cursor);
+                    int from = Math.min(offset, agentSessions.size());
+                    int pageSize = listPageSize <= 0
+                            ? agentSessions.size() : listPageSize;
+                    int to = Math.min(from + pageSize, agentSessions.size());
+                    StringBuilder sessionsJson = new StringBuilder("[");
+                    for (int i = from; i < to; i++) {
+                        if (i > from) sessionsJson.append(",");
+                        sessionsJson.append(agentSessions.get(i).toString());
+                    }
+                    sessionsJson.append("]");
+                    String nextCursor = to < agentSessions.size()
+                            ? ",\"nextCursor\":\"offset:" + to + "\"" : "";
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"result\":{\"sessions\":" + sessionsJson + nextCursor + "}}");
+                }
+            } else if ("session/delete".equals(method)) {
+                JSONObject recorded = msg.optJSONObject("params");
+                if (recorded != null) {
+                    try {
+                        deleteParams.add(new JSONObject(recorded.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (deleteError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32000,\"message\":\"delete boom\"}}");
+                } else {
+                    String deleteId = recorded == null ? ""
+                            : recorded.optString("sessionId", "");
+                    for (JSONObject entry : agentSessions) {
+                        if (deleteId.equals(entry.optString("sessionId", ""))) {
+                            agentSessions.remove(entry);
+                        }
+                    }
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{}}");
+                }
             } else if ("session/set_config_option".equals(method)) {
                 JSONObject recorded = msg.optJSONObject("params");
                 if (recorded != null) {
@@ -322,6 +431,10 @@ public class SamuraBackendTest {
         volatile boolean silentInit;
         volatile boolean spawnThrows;
         volatile long requestTimeoutMs = AcpClient.DEFAULT_REQUEST_TIMEOUT_MS;
+        volatile boolean listError;
+        volatile boolean listPage2Error;
+        volatile int listPageSize = 1000;
+        final List<JSONObject> seedListSessions = new CopyOnWriteArrayList<>();
 
         FakeFactory(List<String> events) { this.events = events; }
 
@@ -341,6 +454,15 @@ public class SamuraBackendTest {
             FakeServer server = new FakeServer(serverIn, serverOut, promptError, sid);
             server.initError = initError;
             server.silentInit = silentInit;
+            server.listError = listError;
+            server.listPage2Error = listPage2Error;
+            server.listPageSize = listPageSize;
+            for (JSONObject seed : seedListSessions) {
+                try {
+                    server.agentSessions.add(new JSONObject(seed.toString()));
+                } catch (Exception ignored) {
+                }
+            }
             server.start();
             AcpTransport transport = new AcpTransport(clientIn, clientOut);
             AcpClient client = new AcpClient(transport, listener, requestTimeoutMs);
@@ -1283,6 +1405,279 @@ public class SamuraBackendTest {
         assertTrue(listener.configFailedIds.contains("mode"));
         assertTrue(listener.configFailedMessages.contains("acp not running"));
         assertTrue(backend.getConfigOptions("ses_dead").isEmpty());
+    }
+
+    private static JSONObject listEntry(String id, String cwd, String title)
+            throws Exception {
+        JSONObject entry = new JSONObject();
+        entry.put("sessionId", id);
+        if (cwd != null) entry.put("cwd", cwd);
+        if (title != null) entry.put("title", title);
+        entry.put("updatedAt", "2026-12-15T10:08:02.566Z");
+        return entry;
+    }
+
+    private static Integer indexOfSession(List<AgentSessionInfo> sessions,
+                                          String sessionId) {
+        for (int i = 0; i < sessions.size(); i++) {
+            if (sessionId.equals(sessions.get(i).sessionId)) return i;
+        }
+        return null;
+    }
+
+    @Test
+    public void refreshPopulatesRegistryTitlesAndAgentCache() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.seedListSessions.add(listEntry("ses_1", "/work/alpha", "Alpha title"));
+        factory.seedListSessions.add(listEntry("ses_other", "/work/other", "Other title"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            // Auto-refresh after initialize/newSession lands the
+            // agent titles in both the cache and the registry.
+            await("agent sessions refreshed", () ->
+                    backend.getAgentSessions().size() == 2
+                            && !listener.agentSessionsRefreshed.isEmpty()
+                            && registry.get("ses_1") != null
+                            && "Alpha title".equals(registry.get("ses_1").title));
+            List<AgentSessionInfo> cached = backend.getAgentSessions();
+            assertEquals("ses_1", cached.get(0).sessionId);
+            assertEquals("Alpha title", cached.get(0).title);
+            assertEquals("/work/alpha", cached.get(0).cwd);
+            assertEquals("ses_other", cached.get(1).sessionId);
+            assertEquals("Other title", registry.get("ses_1").title);
+            assertEquals("/work/alpha", registry.get("ses_1").cwd);
+            // Agent-only sessions are merged into the registry too.
+            assertEquals("Other title", registry.get("ses_other").title);
+            assertEquals("/work/other", registry.get("ses_other").cwd);
+            // The snapshot handed to listeners carries the same titles.
+            List<AgentSessionInfo> notified =
+                    listener.agentSessionsRefreshed.get(
+                            listener.agentSessionsRefreshed.size() - 1);
+            assertEquals("Alpha title", notified.get(0).title);
+            // Defensive copy: clearing the result must not shrink the cache.
+            cached.clear();
+            assertEquals(2, backend.getAgentSessions().size());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void deleteNonActiveRemovesFromRegistryCacheAndAgent() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.seedListSessions.add(listEntry("ses_1", "/work/alpha", "Alpha title"));
+        factory.seedListSessions.add(listEntry("ses_other", "/work/other", "Other title"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial refresh", () -> backend.getAgentSessions().size() == 2);
+            await("config captured", () -> !backend.getConfigOptions(sid).isEmpty());
+
+            backend.deleteSession("ses_other");
+
+            await("registry entry removed", () -> registry.get("ses_other") == null);
+            await("cache entry removed", () ->
+                    indexOfSession(backend.getAgentSessions(), "ses_other") == null);
+            await("agent-side entry removed", () -> factory.server(0).agentSessions.stream()
+                    .noneMatch(e -> "ses_other".equals(e.optString("sessionId", ""))));
+            assertEquals(1, factory.server(0).deleteParams.size());
+            assertEquals("ses_other",
+                    factory.server(0).deleteParams.get(0).optString("sessionId", ""));
+            assertTrue(listener.agentSessionsRefreshed.stream().anyMatch(s ->
+                    indexOfSession(s, "ses_other") == null && s.size() == 1));
+            // Non-active delete: active session and its config stay put.
+            assertEquals(sid, backend.getActiveSessionId());
+            assertFalse(backend.getConfigOptions(sid).isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void deleteActiveCreatesFreshSessionAndEvictsConfig() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String deleted = backend.getActiveSessionId();
+            await("config captured for active session",
+                    () -> !backend.getConfigOptions(deleted).isEmpty());
+
+            backend.deleteSession(deleted);
+
+            await("fresh active session after deleting active", () -> {
+                String now = backend.getActiveSessionId();
+                return now != null && !now.equals(deleted);
+            });
+            final String fresh = backend.getActiveSessionId();
+            assertNull(registry.get(deleted));
+            // Stored config options for the deleted session are evicted;
+            // the fresh session captured its own from session/new.
+            assertTrue(backend.getConfigOptions(deleted).isEmpty());
+            assertFalse(backend.getConfigOptions(fresh).isEmpty());
+            await("second session/new for the fresh session", () ->
+                    factory.server(0).methods.stream()
+                            .filter("session/new"::equals).count() >= 2);
+            assertEquals(deleted,
+                    factory.server(0).deleteParams.get(0).optString("sessionId", ""));
+            await("refreshed list has fresh, not deleted", () -> {
+                List<AgentSessionInfo> sessions = backend.getAgentSessions();
+                return indexOfSession(sessions, fresh) != null
+                        && indexOfSession(sessions, deleted) == null;
+            });
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void deleteErrorLeavesRegistryAndCacheUnchanged() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.seedListSessions.add(listEntry("ses_1", "/work/alpha", "Alpha title"));
+        factory.seedListSessions.add(listEntry("ses_other", "/work/other", "Other title"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            await("initial refresh", () -> backend.getAgentSessions().size() == 2);
+            Thread.sleep(300);
+            final int refreshedBefore = listener.agentSessionsRefreshed.size();
+
+            factory.server(0).deleteError = true;
+            backend.deleteSession("ses_other");
+
+            await("delete error surfaces as status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/delete failed [ses_other]")
+                            && s.contains("delete boom")));
+            Thread.sleep(300);
+            assertEquals("Other title", registry.get("ses_other").title);
+            assertEquals("ses_1", backend.getActiveSessionId());
+            assertEquals(2, backend.getAgentSessions().size());
+            assertEquals("no refresh notification on failed delete",
+                    refreshedBefore, listener.agentSessionsRefreshed.size());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void agentSessionListPaginationMergesPages() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.listPageSize = 2;
+        factory.seedListSessions.add(listEntry("ses_1", "/work/a", "A"));
+        factory.seedListSessions.add(listEntry("ses_2", "/work/b", "B"));
+        factory.seedListSessions.add(listEntry("ses_3", "/work/c", "C"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("all pages merged into cache",
+                    () -> backend.getAgentSessions().size() == 3
+                            && registry.get("ses_3") != null
+                            && "C".equals(registry.get("ses_3").title));
+            List<AgentSessionInfo> cached = backend.getAgentSessions();
+            assertEquals("ses_1", cached.get(0).sessionId);
+            assertEquals("ses_2", cached.get(1).sessionId);
+            assertEquals("ses_3", cached.get(2).sessionId);
+            assertEquals("C", registry.get("ses_3").title);
+            // Page 2 was requested with the opaque cursor from page 1.
+            assertTrue(factory.server(0).listParams.stream().anyMatch(p ->
+                    !p.optString("cursor", "").isEmpty()));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void agentSessionListPage2ErrorKeepsFirstPage() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.listPageSize = 2;
+        factory.listPage2Error = true;
+        factory.seedListSessions.add(listEntry("ses_1", "/work/a", "A"));
+        factory.seedListSessions.add(listEntry("ses_2", "/work/b", "B"));
+        factory.seedListSessions.add(listEntry("ses_3", "/work/c", "C"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("pagination failure keeps applied first page", () ->
+                    listener.statuses.stream().anyMatch(s ->
+                            s.contains("session/list pagination failed"))
+                            && backend.getAgentSessions().size() == 2
+                            && registry.get("ses_2") != null
+                            && "B".equals(registry.get("ses_2").title));
+            assertEquals("ses_1", backend.getAgentSessions().get(0).sessionId);
+            assertEquals("ses_2", backend.getAgentSessions().get(1).sessionId);
+            assertEquals("B", registry.get("ses_2").title);
+            // Page 2 never merged: ses_3 stays unknown locally.
+            assertNull(registry.get("ses_3"));
+            // Still notified (first-page results kept, not a failed refresh).
+            assertTrue(listener.agentSessionsRefreshed.stream()
+                    .anyMatch(s -> s.size() == 2));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void agentSessionListFirstPageErrorKeepsPreviousSnapshot() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.listError = true;
+        factory.seedListSessions.add(listEntry("ses_1", "/work/a", "A"));
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("list failure status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/list failed")
+                            && s.contains("list boom")));
+            assertTrue(backend.getAgentSessions().isEmpty());
+            assertTrue(listener.agentSessionsRefreshed.isEmpty());
+            // Local session still exists (from session/new); its title
+            // was never merged because no list page succeeded.
+            assertNull(registry.get("ses_1").title);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void refreshAndDeleteWhenAcpNotRunningSurfaceStatus() {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        backend.refreshAgentSessions();
+        assertTrue(listener.statuses.stream()
+                .anyMatch(s -> s.contains("session/list failed: acp not running")));
+        backend.deleteSession("ses_dead");
+        assertTrue(listener.statuses.stream().anyMatch(
+                s -> s.contains("session/delete failed [ses_dead]: acp not running")));
+        assertTrue(backend.getAgentSessions().isEmpty());
     }
 
     @Test

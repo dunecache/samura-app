@@ -34,6 +34,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.termux.R;
+import com.termux.app.backend.AgentSessionInfo;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.SessionRegistry;
@@ -205,6 +206,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private List<ConfigOptionInfo> mActiveConfigOptions;
     private ConfigChips.PendingSwitch mPendingConfig;
     private BottomSheetDialog mConfigPickerDialog;
+    // Live sessions-sheet views (#20): set while the sheet shows so a
+    // refresh/delete callback can rebuild its rows in place; cleared
+    // on dismiss.
+    private BottomSheetDialog mSessionsDialog;
+    private LinearLayout mSessionsRows;
     private ViewGroup mScrollContent;
     private TextView mSessionHeading;
     private TextView mSessionSub;
@@ -313,6 +319,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         mLastStatus = status == null ? "" : status;
                     }
                     updateStatusSubline();
+                    // A failed delete leaves its row in place: rebuild
+                    // the open sheet so the tapped Delete button is
+                    // re-enabled for a retry (rows are the only state
+                    // the failure changed). Success arrives via
+                    // onAgentSessionsRefreshed instead.
+                    if (status != null && status.startsWith("session/delete failed")
+                            && mSessionsDialog != null && mSessionsDialog.isShowing()) {
+                        rebuildSessionsRows();
+                    }
                 }
             });
         }
@@ -391,6 +406,46 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mPendingConfig = null;
                     updateConfigChips();
                     updateStatusSubline();
+                }
+            });
+        }
+
+        @Override public void onAgentSessionsRefreshed(final List<AgentSessionInfo> sessions) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Titles follow refreshes (and deletes): the
+                    // backend merged them into the registry already,
+                    // so the header re-reads the merged title.
+                    updateHeaderTitle();
+                    if (mSessionsDialog != null && mSessionsDialog.isShowing()) {
+                        rebuildSessionsRows();
+                    }
+                    // Active session deleted (#20): it is gone from
+                    // the refreshed list AND the backend no longer
+                    // names it active (cleared on delete, replaced by
+                    // the fresh session it creates). The backend-active
+                    // check keeps a merely pagination-truncated list
+                    // (active beyond the fetched pages, still active)
+                    // from resetting the timeline. Adopt the fresh
+                    // session through the existing new-session poll,
+                    // which resets the timeline and rebinds the
+                    // reducer to the new id.
+                    String active = mActiveSessionId;
+                    if (active != null && sessions != null
+                            && !containsAgentSession(sessions, active)) {
+                        String backendActive = mService == null ? null
+                                : mService.getActiveSamuraSessionId();
+                        if (!active.equals(backendActive)) {
+                            resetTimelineState();
+                            mActiveSessionId = null;
+                            mPollSuccessToast = null;
+                            updateHeaderTitle();
+                            updateComposerState();
+                            updateStatusSubline();
+                            updateConfigChips();
+                            startPollForNewSession(active);
+                        }
+                    }
                 }
             });
         }
@@ -550,6 +605,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             mServiceBindRequested = false;
         }
         dismissConfigPicker();
+        dismissSessionsSheet();
         mContextDialog = null;
         mContextHeading = null;
         mContextBar = null;
@@ -1879,6 +1935,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void showSessionsSheet() {
         if (mService == null) return;
         final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        mSessionsDialog = dialog;
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface dismissed) {
+                if (mSessionsDialog == dialog) {
+                    mSessionsDialog = null;
+                    mSessionsRows = null;
+                }
+            }
+        });
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
@@ -1891,13 +1956,135 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         heading.setLayoutParams(headingParams);
         content.addView(heading);
 
-        List<SessionRegistry.SessionInfo> sessions = mService.getSamuraSessions();
-        if (sessions == null) sessions = new ArrayList<>();
-        if (sessions.isEmpty()) {
-            content.addView(makeText("No sessions yet", 14f, mMuteColor));
+        // Rows live in their own container so a refresh/delete
+        // callback can rebuild them in place while the sheet stays
+        // open (see rebuildSessionsRows).
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mSessionsRows = rows;
+        fillSessionsRows(rows, dialog);
+        content.addView(rows);
+
+        TextView newButton = makeText(getString(R.string.home_new_session), 15f, mBgColor);
+        newButton.setTypeface(MEDIUM);
+        newButton.setGravity(Gravity.CENTER);
+        newButton.setMinimumHeight(dp(44));
+        newButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        newButton.setBackground(ContextCompat.getDrawable(this, R.drawable.home_send_background));
+        newButton.setClickable(true);
+        newButton.setFocusable(true);
+        LinearLayout.LayoutParams newParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        newParams.setMargins(0, dp(14), 0, 0);
+        newButton.setLayoutParams(newParams);
+        newButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                startNewSessionFromSheet();
+            }
+        });
+        content.addView(newButton);
+
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
+        scrollView.addView(content);
+        dialog.setContentView(scrollView);
+        dialog.show();
+        // Refresh on open: the rows above are the cached snapshot;
+        // onAgentSessionsRefreshed rebuilds them once the agent's
+        // current list (with titles) lands.
+        mService.samuraRefreshSessions();
+    }
+
+    private void dismissSessionsSheet() {
+        BottomSheetDialog dialog = mSessionsDialog;
+        mSessionsDialog = null;
+        mSessionsRows = null;
+        if (dialog != null) {
+            try {
+                dialog.dismiss();
+            } catch (Exception ignored) {
+            }
         }
-        for (final SessionRegistry.SessionInfo info : sessions) {
-            boolean active = info.sessionId != null && info.sessionId.equals(mActiveSessionId);
+    }
+
+    /** Rebuilds the open sheet's rows from the current merged
+     *  snapshot (agent list union local registry). */
+    private void rebuildSessionsRows() {
+        if (mSessionsRows == null || mSessionsDialog == null) return;
+        fillSessionsRows(mSessionsRows, mSessionsDialog);
+    }
+
+    /**
+     * Display rows for the sheet (#20): agent {@code session/list}
+     * entries in agent (newest-first) order, then any local-registry
+     * sessions the agent list did not return (e.g. beyond the
+     * pagination guard, or created before the first refresh finished).
+     * Union by sessionId so a local session is never hidden merely
+     * because pagination truncated the agent list; for ids in both
+     * sources the agent fields win, falling back to the registry
+     * title/cwd only where the agent value is absent.
+     */
+    private List<AgentSessionInfo> mergedSessionRows() {
+        Map<String, SessionRegistry.SessionInfo> registryById = new LinkedHashMap<>();
+        List<SessionRegistry.SessionInfo> registrySessions =
+                mService == null ? null : mService.getSamuraSessions();
+        if (registrySessions != null) {
+            for (SessionRegistry.SessionInfo info : registrySessions) {
+                if (info != null && info.sessionId != null
+                        && !info.sessionId.isEmpty()) {
+                    registryById.put(info.sessionId, info);
+                }
+            }
+        }
+        List<AgentSessionInfo> rows = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        List<AgentSessionInfo> agentSessions =
+                mService == null ? null : mService.getSamuraAgentSessions();
+        if (agentSessions != null) {
+            for (AgentSessionInfo info : agentSessions) {
+                if (info == null || info.sessionId == null
+                        || info.sessionId.isEmpty()
+                        || !seen.add(info.sessionId)) continue;
+                SessionRegistry.SessionInfo local = registryById.get(info.sessionId);
+                String title = info.title != null && !info.title.isEmpty()
+                        ? info.title : (local == null ? null : local.title);
+                String cwd = info.cwd != null && !info.cwd.isEmpty()
+                        ? info.cwd : (local == null ? "" : local.cwd);
+                rows.add(new AgentSessionInfo(info.sessionId, cwd, title,
+                        info.updatedAt));
+            }
+        }
+        for (SessionRegistry.SessionInfo info : registryById.values()) {
+            if (seen.add(info.sessionId)) {
+                rows.add(new AgentSessionInfo(info.sessionId, info.cwd,
+                        info.title, ""));
+            }
+        }
+        return rows;
+    }
+
+    private static boolean containsAgentSession(List<AgentSessionInfo> sessions,
+                                                String sessionId) {
+        if (sessions == null || sessionId == null) return false;
+        for (AgentSessionInfo info : sessions) {
+            if (info != null && sessionId.equals(info.sessionId)) return true;
+        }
+        return false;
+    }
+
+    private void fillSessionsRows(LinearLayout container,
+                                  final BottomSheetDialog dialog) {
+        container.removeAllViews();
+        List<AgentSessionInfo> sessions = mergedSessionRows();
+        if (sessions.isEmpty()) {
+            container.addView(makeText("No sessions yet", 14f, mMuteColor));
+        }
+        for (final AgentSessionInfo info : sessions) {
+            boolean active = info.sessionId != null
+                    && info.sessionId.equals(mActiveSessionId);
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1926,12 +2113,45 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            String name = info.title != null && !info.title.isEmpty()
+            final String name = info.title != null && !info.title.isEmpty()
                 ? info.title : shortSessionId(info.sessionId == null ? "" : info.sessionId);
             texts.addView(makeText(name, 15f, mInkColor));
             String sub = info.cwd != null && !info.cwd.isEmpty() ? info.cwd : "Session";
             texts.addView(makeText(sub, 12f, mMuteColor));
             row.addView(texts);
+
+            // Delete affordance (#20): trailing text button with a
+            // >=44dp touch target inside the >=58dp row. Clickable
+            // children consume their own taps, so the row's switch
+            // listener never fires. The sheet stays open: success
+            // rebuilds the rows without the entry (and, for the
+            // active session, the backend's fresh session takes over
+            // via the poll in onAgentSessionsRefreshed); failure
+            // rebuilds them re-enabled via the onStatus hook.
+            TextView deleteButton = makeText("Delete", 13f, mBadColor);
+            deleteButton.setTypeface(MEDIUM);
+            deleteButton.setGravity(Gravity.CENTER);
+            deleteButton.setMinimumWidth(dp(44));
+            deleteButton.setMinimumHeight(dp(44));
+            deleteButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+            deleteButton.setClickable(true);
+            deleteButton.setFocusable(true);
+            deleteButton.setContentDescription("Delete session " + name);
+            LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            deleteParams.setMargins(dp(8), 0, 0, 0);
+            deleteButton.setLayoutParams(deleteParams);
+            deleteButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    v.setEnabled(false);
+                    v.setAlpha(0.4f);
+                    if (mService != null && info.sessionId != null
+                            && !info.sessionId.isEmpty()) {
+                        mService.samuraDeleteSession(info.sessionId);
+                    }
+                }
+            });
+            row.addView(deleteButton);
 
             row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -1939,34 +2159,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     if (info.sessionId != null) switchToSession(info.sessionId);
                 }
             });
-            content.addView(row);
+            container.addView(row);
         }
-
-        TextView newButton = makeText(getString(R.string.home_new_session), 15f, mBgColor);
-        newButton.setTypeface(MEDIUM);
-        newButton.setGravity(Gravity.CENTER);
-        newButton.setMinimumHeight(dp(44));
-        newButton.setPadding(dp(16), dp(10), dp(16), dp(10));
-        newButton.setBackground(ContextCompat.getDrawable(this, R.drawable.home_send_background));
-        newButton.setClickable(true);
-        newButton.setFocusable(true);
-        LinearLayout.LayoutParams newParams = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        newParams.setMargins(0, dp(14), 0, 0);
-        newButton.setLayoutParams(newParams);
-        newButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                dialog.dismiss();
-                startNewSessionFromSheet();
-            }
-        });
-        content.addView(newButton);
-
-        ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
-        scrollView.addView(content);
-        dialog.setContentView(scrollView);
-        dialog.show();
     }
 
     private void switchToSession(String sessionId) {

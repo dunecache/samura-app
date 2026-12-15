@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -36,6 +37,14 @@ public final class SamuraBackend {
 
     /** Consecutive spawn/initialize failures before provisioning halts (§4). */
     private static final int MAX_CONSECUTIVE_INIT_FAILURES = 5;
+
+    /**
+     * Hard guard on {@code session/list} pagination: the follow-up
+     * {@code {cursor}} shape is schema-inferred (spike #18 §4, page 2
+     * unexercised live), so a refresh never chases more than this many
+     * pages. Sessions past the guard simply stay registry-only.
+     */
+    public static final int MAX_AGENT_SESSION_LIST_PAGES = 3;
 
     /** Seam over {@link BinaryProvisioner} (fake in tests). */
     public interface BinaryPort {
@@ -68,6 +77,7 @@ public final class SamuraBackend {
                                               List<ConfigOptionInfo> options) { }
         @Override public void onConfigFailed(String sessionId, String configId,
                                              String message) { }
+        @Override public void onAgentSessionsRefreshed(List<AgentSessionInfo> sessions) { }
     };
 
     private final Runnable startupSweep;
@@ -86,6 +96,11 @@ public final class SamuraBackend {
     /** Per-session agent-confirmed config options; guarded by {@code lock}. */
     private final Map<String, List<ConfigOptionInfo>> configOptionsBySession =
             new HashMap<>();
+    /** Last successful {@code session/list} snapshot (agent order,
+     *  immutable); replaced wholesale on every refresh, defensively
+     *  copied out by {@link #getAgentSessions()}. */
+    private volatile List<AgentSessionInfo> agentSessions =
+            Collections.emptyList();
     // Both guarded by {@code lock}.
     private int consecutiveChecksumFailures;
     private int consecutiveProvisionRuntimeFailures;
@@ -376,6 +391,183 @@ public final class SamuraBackend {
         }, errorConsumer("session/load failed: "));
     }
 
+    /** Cached {@code session/list} snapshot (agent order, newest
+     *  first); empty before the first successful refresh. Defensive
+     *  copy — mutating the result never touches backend state. */
+    public List<AgentSessionInfo> getAgentSessions() {
+        return new ArrayList<>(agentSessions);
+    }
+
+    /**
+     * Asynchronously refreshes the agent session list via the live
+     * handle: on success the snapshot is replaced, every entry is
+     * merged into the registry (title/cwd upsert, persisted), and
+     * {@link BackendListener#onAgentSessionsRefreshed} fires. Follows
+     * {@code nextCursor} pages up to {@link #MAX_AGENT_SESSION_LIST_PAGES};
+     * a failed follow-up page keeps the pages already fetched and
+     * still notifies, while a failed first page leaves the previous
+     * snapshot untouched. With no live handle this is a no-op apart
+     * from a readable status.
+     */
+    public void refreshAgentSessions() {
+        refreshAgentSessions(handle);
+    }
+
+    private void refreshAgentSessions(AcpHandle h) {
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("session/list failed: acp not running");
+            return;
+        }
+        fetchAgentSessionsPage(h, null, new ArrayList<AgentSessionInfo>(), 1);
+    }
+
+    private void fetchAgentSessionsPage(final AcpHandle h, final String cursor,
+                                        final List<AgentSessionInfo> accumulated,
+                                        final int page) {
+        h.client().listSessions(cursor, new Consumer<AcpClient.ListSessionsResult>() {
+            @Override public void accept(AcpClient.ListSessionsResult result) {
+                synchronized (lock) {
+                    if (handle != h) return;
+                }
+                if (result != null && result.sessions != null) {
+                    accumulated.addAll(result.sessions);
+                }
+                String next = result == null ? null : result.nextCursor;
+                if (next != null && !next.isEmpty()
+                        && page < MAX_AGENT_SESSION_LIST_PAGES) {
+                    fetchAgentSessionsPage(h, next, accumulated, page + 1);
+                } else {
+                    if (next != null && !next.isEmpty()) {
+                        listener.onStatus("session/list truncated at "
+                                + MAX_AGENT_SESSION_LIST_PAGES + " page(s); "
+                                + accumulated.size() + " session(s) shown");
+                    }
+                    applyAgentSessionsRefresh(h, accumulated);
+                }
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                synchronized (lock) {
+                    if (handle != h) return;
+                }
+                String message = error == null ? "unknown error"
+                        : error.optString("message", error.toString());
+                if (accumulated.isEmpty()) {
+                    listener.onStatus("session/list failed: " + message);
+                } else {
+                    // Follow-up page failed (cursor shape is only
+                    // schema-inferred): keep what we have instead of
+                    // failing the whole refresh.
+                    listener.onStatus("session/list pagination failed; keeping "
+                            + accumulated.size() + " session(s): " + message);
+                    applyAgentSessionsRefresh(h, accumulated);
+                }
+            }
+        });
+    }
+
+    /** Replaces the cached snapshot (deduped by sessionId, first —
+     *  newest — occurrence wins), merges every entry into the
+     *  registry, persists, and notifies. No-op on a stale handle. */
+    private void applyAgentSessionsRefresh(AcpHandle h,
+                                           List<AgentSessionInfo> sessions) {
+        List<AgentSessionInfo> snapshot;
+        synchronized (lock) {
+            if (handle != h) return;
+            Map<String, AgentSessionInfo> deduped = new LinkedHashMap<>();
+            for (AgentSessionInfo info : sessions) {
+                if (info != null && info.sessionId != null
+                        && !info.sessionId.isEmpty()
+                        && !deduped.containsKey(info.sessionId)) {
+                    deduped.put(info.sessionId, info);
+                }
+            }
+            snapshot = Collections.unmodifiableList(
+                    new ArrayList<>(deduped.values()));
+            agentSessions = snapshot;
+            if (registry != null) {
+                for (AgentSessionInfo info : snapshot) {
+                    registry.upsert(info.sessionId, info.cwd, info.title);
+                }
+                registry.save();
+            }
+        }
+        listener.onAgentSessionsRefreshed(new ArrayList<>(snapshot));
+    }
+
+    /**
+     * Deletes a session on the agent ({@code session/delete}). Only an
+     * agent-confirmed success mutates local state: the registry entry
+     * (and the active id, when it named this session), the cached
+     * snapshot entry, and the stored config options are evicted, then
+     * a fresh session is created in the home dir when the deleted one
+     * was active (otherwise the list is simply refreshed). Any failure
+     * leaves registry, cache, and config state unchanged and surfaces
+     * as {@code session/delete failed [<sessionId>]: ...}.
+     */
+    public void deleteSession(final String sessionId) {
+        final AcpHandle h = handle;
+        final String sid = sessionId == null ? "" : sessionId;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("session/delete failed [" + sid + "]: acp not running");
+            return;
+        }
+        if (sid.isEmpty()) {
+            listener.onStatus("session/delete failed []: invalid session id");
+            return;
+        }
+        h.client().deleteSession(sid, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject r) {
+                boolean wasActive;
+                List<AgentSessionInfo> snapshot;
+                boolean stale;
+                synchronized (lock) {
+                    stale = handle != h;
+                    wasActive = false;
+                    snapshot = null;
+                    if (!stale) {
+                        wasActive = registry != null
+                                && sid.equals(registry.getActiveId());
+                        if (registry != null) {
+                            registry.remove(sid);
+                            registry.save();
+                        }
+                        configOptionsBySession.remove(sid);
+                        List<AgentSessionInfo> remaining = new ArrayList<>();
+                        for (AgentSessionInfo info : agentSessions) {
+                            if (!sid.equals(info.sessionId)) remaining.add(info);
+                        }
+                        snapshot = Collections.unmodifiableList(remaining);
+                        agentSessions = snapshot;
+                    }
+                }
+                if (stale) {
+                    listener.onStatus("session/delete failed [" + sid
+                            + "]: connection changed before agent confirmed");
+                    return;
+                }
+                if (wasActive) {
+                    createNewSession(h, homeDir.getPath());
+                } else {
+                    refreshAgentSessions(h);
+                }
+                listener.onAgentSessionsRefreshed(new ArrayList<>(snapshot));
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                boolean stale;
+                synchronized (lock) {
+                    stale = handle != h;
+                }
+                String message = stale
+                        ? "connection changed before agent confirmed"
+                        : (error == null ? "unknown error"
+                                : error.optString("message", error.toString()));
+                listener.onStatus("session/delete failed [" + sid + "]: " + message);
+            }
+        });
+    }
+
     public void sendPrompt(final String sessionId, String text) {
         AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
@@ -475,6 +667,7 @@ public final class SamuraBackend {
                     consecutiveInitFailures = 0;
                 }
                 loadOrNew(h);
+                refreshAgentSessions(h);
                 pruneOldVersions(provisioned.binary);
                 listener.onStatus("acp ready");
                 provisioningState.ready();
@@ -673,6 +866,9 @@ public final class SamuraBackend {
                     stored = storeConfigOptionsLocked(sessionId, result.configOptions);
                 }
                 if (stored != null) listener.onConfigChanged(result.sessionId, stored);
+                // Titles only ever arrive via session/list (#20), so a
+                // fresh session's entry is picked up by this refresh.
+                refreshAgentSessions(h);
             }
         }, errorConsumer("session/new failed: "));
     }

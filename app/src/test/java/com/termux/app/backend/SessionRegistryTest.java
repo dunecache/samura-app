@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -42,6 +43,56 @@ public class SessionRegistryTest {
         reg2.put(new SessionRegistry.SessionInfo("ses_1", "/home/proj-a2", "A2"));
         assertEquals(2, reg2.list().size());
         assertEquals("/home/proj-a2", reg2.list().get(0).cwd);
+    }
+
+    @Test
+    public void upsertMergesWithoutClobberingKnownValues() {
+        SessionRegistry reg = new SessionRegistry(new MemStore());
+        reg.put(new SessionRegistry.SessionInfo("ses_1", "/home/a", "A"));
+        // Null title / empty cwd from a list entry keep known values.
+        reg.upsert("ses_1", "/home/b", null);
+        assertEquals("/home/b", reg.get("ses_1").cwd);
+        assertEquals("A", reg.get("ses_1").title);
+        reg.upsert("ses_1", "", "B");
+        assertEquals("/home/b", reg.get("ses_1").cwd);
+        assertEquals("B", reg.get("ses_1").title);
+        // Unknown id is created (agent-only sessions join the registry).
+        reg.upsert("ses_2", "/home/c", "C");
+        assertEquals(2, reg.list().size());
+        assertEquals("C", reg.get("ses_2").title);
+        // Empty/null ids are ignored.
+        reg.upsert("", "/home/x", "X");
+        reg.upsert(null, "/home/x", "X");
+        assertEquals(2, reg.list().size());
+    }
+
+    @Test
+    public void renameTitleOnlyUpdatesKnownSessions() {
+        SessionRegistry reg = new SessionRegistry(new MemStore());
+        reg.put(new SessionRegistry.SessionInfo("ses_1", "/home/a", null));
+        reg.renameTitle("ses_1", "Renamed");
+        assertEquals("Renamed", reg.get("ses_1").title);
+        reg.renameTitle("ses_unknown", "Nope");
+        assertEquals(1, reg.list().size());
+        reg.renameTitle("ses_1", null);
+        assertEquals("Renamed", reg.get("ses_1").title);
+    }
+
+    @Test
+    public void removeClearsActiveAndReportsPresence() {
+        SessionRegistry reg = new SessionRegistry(new MemStore());
+        reg.put(new SessionRegistry.SessionInfo("ses_1", "/home/a", "A"));
+        reg.put(new SessionRegistry.SessionInfo("ses_2", "/home/b", "B"));
+        reg.setActive("ses_1");
+        // Removing a non-active session keeps the active id.
+        assertTrue(reg.remove("ses_2"));
+        assertEquals("ses_1", reg.getActiveId());
+        // Removing the active session clears it (no ghost on restart).
+        assertTrue(reg.remove("ses_1"));
+        assertNull(reg.get("ses_1"));
+        assertNull(reg.getActiveId());
+        assertFalse(reg.remove("ses_1"));
+        assertFalse(reg.remove(null));
     }
 
     @Test
