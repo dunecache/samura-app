@@ -252,6 +252,197 @@ public class TimelineReducerTest {
         assertEquals("execute", reducer.getItems().get(0).toolKind);
     }
 
+    /** Deterministic clock for streaming/duration assertions. */
+    private static final class FakeClock implements TimelineReducer.Clock {
+        long now;
+
+        FakeClock(long start) { this.now = start; }
+
+        @Override public long nowMs() { return now; }
+    }
+
+    @Test
+    public void streamingCursorShownWhileInFlightAndRemovedOnFinish() throws Exception {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        reducer.onPromptStarted();
+        reducer.apply(chunk("agent_message_chunk", "msg_1", "Hello "));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertTrue(item.streaming);
+        assertEquals("Hello  \u258d", reducer.displayBody(item));
+
+        // Derived, never stored: repeated renders cannot duplicate it.
+        assertEquals("Hello  \u258d", reducer.displayBody(item));
+        assertEquals("Hello ", item.body);
+
+        reducer.apply(chunk("agent_message_chunk", "msg_1", "world"));
+        assertEquals("Hello world \u258d", reducer.displayBody(item));
+
+        reducer.onPromptFinished(false);
+        assertFalse(item.streaming);
+        assertEquals("Hello world", reducer.displayBody(item));
+
+        // A later chunk of another kind ends the previous stream.
+        reducer.onPromptStarted();
+        reducer.apply(chunk("agent_message_chunk", "msg_2", "next"));
+        TimelineReducer.Item second = reducer.getItems().get(1);
+        assertEquals("Hello world", reducer.displayBody(item));
+        assertEquals("next \u258d", reducer.displayBody(second));
+    }
+
+    @Test
+    public void thoughtDurationStartsFirstChunkEndsAtLastChunk() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.onPromptStarted();
+        reducer.apply(chunk("agent_thought_chunk", "msg_t", "think"));
+        TimelineReducer.Item thought = reducer.getItems().get(0);
+        assertEquals(1000, thought.startedMs);
+
+        clock.now = 5000;
+        reducer.apply(chunk("agent_thought_chunk", "msg_t", "ing"));
+        assertEquals("thinking \u258d", reducer.displayBody(thought));
+        assertEquals(4000, thought.durationMs(clock.now));
+
+        // The following agent chunk freezes the thought at its last chunk.
+        clock.now = 9000;
+        reducer.apply(chunk("agent_message_chunk", "msg_a", "answer"));
+        assertEquals(5000, thought.endedMs);
+        assertEquals(4000, thought.durationMs(clock.now));
+        assertEquals("4s", TimelineReducer.formatDuration(thought.durationMs(clock.now)));
+
+        // Prompt finish also freezes an unresolved thought at last chunk.
+        clock.now = 20000;
+        reducer.apply(chunk("agent_thought_chunk", "msg_t2", "again"));
+        TimelineReducer.Item late = reducer.getItems().get(2);
+        clock.now = 23000;
+        reducer.apply(chunk("agent_thought_chunk", "msg_t2", "!"));
+        reducer.onPromptFinished(false);
+        assertEquals(3000, late.durationMs(clock.now));
+    }
+
+    @Test
+    public void runningToolElapsedTicksAndFreezesOnCompletion() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.onPromptStarted();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_1\""
+                + ",\"name\":\"shell\",\"title\":\"shell\",\"kind\":\"execute\""
+                + ",\"status\":\"pending\"}"));
+        TimelineReducer.Item tool = reducer.getItems().get(0);
+        assertEquals(1000, tool.startedMs);
+
+        clock.now = 4000;
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\""
+                + ",\"status\":\"in_progress\"}"));
+        assertEquals(3000, tool.durationMs(clock.now));
+
+        clock.now = 5500;
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\""
+                + ",\"status\":\"completed\"}"));
+        assertEquals(4500, tool.durationMs(clock.now));
+        clock.now = 60000;
+        assertEquals("duration stays frozen after completion",
+            4500, tool.durationMs(clock.now));
+    }
+
+    @Test
+    public void stopRetainsPartialOutputAndEnablesContinue() throws Exception {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        assertFalse("no continue before any stop", reducer.canContinue());
+
+        reducer.onPromptStarted();
+        reducer.apply(chunk("agent_message_chunk", "msg_1", "partial ans"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertFalse("continue unavailable while in flight", reducer.canContinue());
+
+        // Stop pressed: cursor clears immediately, partial retained.
+        reducer.markCancelled();
+        assertEquals("partial ans", reducer.displayBody(item));
+        assertFalse("still winding down: no continue yet", reducer.canContinue());
+
+        reducer.onPromptFinished(true);
+        assertTrue(reducer.isStopped());
+        assertTrue("continue offered after stopped finish", reducer.canContinue());
+        assertEquals("partial ans", item.body);
+
+        // Sending (Continue) re-arms the lifecycle and closes the gate.
+        reducer.onPromptStarted();
+        assertFalse(reducer.isStopped());
+        assertFalse(reducer.canContinue());
+        reducer.apply(chunk("agent_message_chunk", "msg_1", "wer"));
+        assertEquals("partial answer \u258d", reducer.displayBody(item));
+    }
+
+    @Test
+    public void normalFinishDoesNotEnableContinue() throws Exception {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        reducer.onPromptStarted();
+        reducer.apply(chunk("agent_message_chunk", "msg_1", "done"));
+        reducer.onPromptFinished(false);
+        assertFalse(reducer.isStopped());
+        assertFalse("continue is a stopped-only affordance", reducer.canContinue());
+    }
+
+    @Test
+    public void cancelFreezesRunningToolDuration() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.onPromptStarted();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\""
+                + ",\"status\":\"in_progress\",\"title\":\"working\"}"));
+        TimelineReducer.Item tool = reducer.getItems().get(0);
+
+        clock.now = 3000;
+        reducer.markCancelled();
+        assertEquals(2000, tool.durationMs(clock.now));
+        clock.now = 30000;
+        assertEquals("elapsed frozen at stop", 2000, tool.durationMs(clock.now));
+    }
+
+    @Test
+    public void formatDurationCoversSecondsMinutesHours() {
+        assertEquals("0s", TimelineReducer.formatDuration(0));
+        assertEquals("4s", TimelineReducer.formatDuration(4000));
+        assertEquals("59s", TimelineReducer.formatDuration(59999));
+        assertEquals("1m 05s", TimelineReducer.formatDuration(65000));
+        assertEquals("1h 01m 01s", TimelineReducer.formatDuration(3661000));
+        assertEquals("0s", TimelineReducer.formatDuration(-5));
+    }
+
+    @Test
+    public void resetClearsStreamingAndStopState() throws Exception {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        reducer.onPromptStarted();
+        reducer.apply(chunk("agent_message_chunk", "msg_1", "x"));
+        reducer.markCancelled();
+        reducer.onPromptFinished(true);
+        assertTrue(reducer.canContinue());
+
+        reducer.reset();
+        assertFalse(reducer.isPromptInFlight());
+        assertFalse(reducer.isStopped());
+        assertFalse(reducer.canContinue());
+    }
+
+    @Test
+    public void replayItemsAreUntimedAndCursorFree() throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.setLoadMode(true);
+        reducer.apply(chunk("agent_thought_chunk", "msg_t", "old thought"));
+        clock.now = 9000;
+        reducer.apply(chunk("agent_message_chunk", "msg_a", "old answer"));
+        TimelineReducer.Item thought = reducer.getEarlierItems().get(0);
+        assertFalse(thought.hasDuration());
+        assertEquals("old thought", reducer.displayBody(thought));
+        assertEquals("old answer",
+            reducer.displayBody(reducer.getEarlierItems().get(1)));
+    }
+
     @Test
     public void resetClearsItemsUsageAndCommands() throws Exception {
         TimelineReducer reducer = new TimelineReducer();

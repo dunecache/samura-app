@@ -30,6 +30,20 @@ public final class TimelineReducer {
 
     public enum Status { PENDING, RUNNING, DONE, FAILED, NONE }
 
+    /** Millisecond clock; injectable so streaming/duration logic is
+     *  unit-testable without sleeping. */
+    public interface Clock {
+        long nowMs();
+    }
+
+    public static final Clock SYSTEM_CLOCK = new Clock() {
+        @Override public long nowMs() { return System.currentTimeMillis(); }
+    };
+
+    /** Cursor appended (derived, never stored in {@code body}) to the
+     *  text of the item currently streaming while a prompt is in flight. */
+    public static final String STREAMING_CURSOR = " \u258d";
+
     /** One timeline row. Fields are mutated by the reducer as updates
      *  arrive; {@link #getItems()} returns a snapshot list of the live
      *  items (immutable-ish: treat the items themselves as read-only). */
@@ -42,6 +56,17 @@ public final class TimelineReducer {
         public Status status;
         public String toolName;
         public String toolKind;
+        /** Streaming-polish timing (0 = unset). {@code startedMs} is the
+         *  first-chunk / first-sight time; {@code endedMs} freezes the
+         *  duration for thoughts (last chunk) and tools (terminal
+         *  status, cancel, or prompt finish). */
+        public long startedMs;
+        public long lastChunkMs;
+        public long endedMs;
+        /** True while this item is the one actively receiving chunks
+         *  (or, for tools, has not reached a terminal state). Cleared
+         *  when another item starts or the prompt finishes/cancels. */
+        public boolean streaming;
         boolean localEcho;
 
         Item(Kind kind, String id) {
@@ -54,6 +79,19 @@ public final class TimelineReducer {
             this.toolName = "";
             this.toolKind = "";
         }
+
+        /** Elapsed/duration in ms: frozen at {@code endedMs} once set,
+         *  otherwise ticking from {@code startedMs} to {@code nowMs}.
+         *  Zero when this item was never timed (e.g. replay history). */
+        public long durationMs(long nowMs) {
+            if (startedMs <= 0) return 0;
+            long end = endedMs > 0 ? endedMs : nowMs;
+            return Math.max(0, end - startedMs);
+        }
+
+        public boolean hasDuration() {
+            return startedMs > 0;
+        }
     }
 
     private final List<Item> items = new ArrayList<>();
@@ -65,6 +103,21 @@ public final class TimelineReducer {
     private final List<String> availableCommands = new ArrayList<>();
     private long usageUsed;
     private long usageSize;
+    private final Clock clock;
+    private boolean promptInFlight;
+    private boolean stopped;
+
+    public TimelineReducer() {
+        this(SYSTEM_CLOCK);
+    }
+
+    public TimelineReducer(Clock clock) {
+        this.clock = clock == null ? SYSTEM_CLOCK : clock;
+    }
+
+    private long nowMs() {
+        return clock.nowMs();
+    }
 
     /** Maps a fixture status word to a timeline status; unknown or null
      *  words map to {@link Status#PENDING} (a tool call that has not
@@ -100,9 +153,11 @@ public final class TimelineReducer {
             } else if ("agent_message_chunk".equals(kind)) {
                 Item item = findOrCreateChunk(Kind.AGENT, update.optString("messageId", ""));
                 item.body = nullToEmpty(item.body) + chunkText(update);
+                noteChunk(item);
             } else if ("agent_thought_chunk".equals(kind)) {
                 Item item = findOrCreateChunk(Kind.THOUGHT, update.optString("messageId", ""));
                 item.body = nullToEmpty(item.body) + chunkText(update);
+                noteChunk(item);
             } else if ("tool_call".equals(kind) || "tool_call_update".equals(kind)) {
                 handleTool(update);
             } else if ("usage_update".equals(kind)) {
@@ -138,6 +193,7 @@ public final class TimelineReducer {
      *  (records its messageId) instead of duplicating it. */
     public synchronized void appendLocalUser(String text) {
         if (text == null) return;
+        finishStreamingChunks(null);
         Item item = new Item(Kind.USER, null);
         item.body = text;
         item.status = Status.NONE;
@@ -155,6 +211,132 @@ public final class TimelineReducer {
         availableCommands.clear();
         usageUsed = 0;
         usageSize = 0;
+        promptInFlight = false;
+        stopped = false;
+    }
+
+    // --- Prompt lifecycle / streaming polish (#21) ---
+
+    /** A prompt (or Continue) was just sent: streaming affordances arm
+     *  and any previous stopped state clears. Item bodies are kept. */
+    public synchronized void onPromptStarted() {
+        promptInFlight = true;
+        stopped = false;
+    }
+
+    /** The in-flight prompt ended. Streaming cursors clear and running
+     *  durations freeze; {@code cancelled} latches the stopped state
+     *  (partial output is retained verbatim) that gates Continue. */
+    public synchronized void onPromptFinished(boolean cancelled) {
+        promptInFlight = false;
+        stopped = cancelled;
+        finishStreamingChunks(null);
+        freezeRunningTools();
+    }
+
+    /** User pressed Stop: the prompt is winding down, so cursors clear
+     *  and durations freeze now, and the stopped state latches (the UI
+     *  flips dot/title/status immediately, mockup-style). Idempotent;
+     *  the later {@link #onPromptFinished(boolean)} confirms it. */
+    public synchronized void markCancelled() {
+        stopped = true;
+        finishStreamingChunks(null);
+        freezeRunningTools();
+    }
+
+    public synchronized boolean isPromptInFlight() {
+        return promptInFlight;
+    }
+
+    public synchronized boolean isStopped() {
+        return stopped;
+    }
+
+    /** Continue is offered only after a stop/cancel that has actually
+     *  finished: never while a prompt is in flight, never after a
+     *  normal finish. Session presence is the screen's concern. */
+    public synchronized boolean canContinue() {
+        return stopped && !promptInFlight;
+    }
+
+    /** Body as rendered: the raw {@code body} plus the streaming cursor
+     *  while this agent/thought item is the live stream of an in-flight
+     *  prompt. Derived on each call (never written back), so repeated
+     *  rebuilds cannot duplicate the cursor. */
+    public synchronized String displayBody(Item item) {
+        if (item == null) return "";
+        String body = nullToEmpty(item.body);
+        if (promptInFlight && item.streaming
+                && (item.kind == Kind.AGENT || item.kind == Kind.THOUGHT)) {
+            return body + STREAMING_CURSOR;
+        }
+        return body;
+    }
+
+    /** "4s" / "1m 05s" / "1h 01m 01s" for a duration in ms. */
+    public static String formatDuration(long durationMs) {
+        long totalSeconds = Math.max(0, durationMs) / 1000;
+        long hours = totalSeconds / 3600;
+        long minutes = (totalSeconds % 3600) / 60;
+        long seconds = totalSeconds % 60;
+        if (hours > 0) {
+            return hours + "h " + pad2(minutes) + "m " + pad2(seconds) + "s";
+        }
+        if (minutes > 0) {
+            return minutes + "m " + pad2(seconds) + "s";
+        }
+        return seconds + "s";
+    }
+
+    private static String pad2(long value) {
+        return value < 10 ? "0" + value : Long.toString(value);
+    }
+
+    /** Records a chunk on {@code item}: starts its timer on the first
+     *  chunk, marks it the sole streaming item, and freezes any other
+     *  chunk stream (a thought ends when the answer/tool begins).
+     *  Replay (load mode) items stay untimed so folded history never
+     *  shows replay-paced durations. */
+    private void noteChunk(Item item) {
+        finishStreamingChunks(item);
+        item.streaming = true;
+        if (loadMode) return;
+        long now = nowMs();
+        if (item.startedMs <= 0) item.startedMs = now;
+        item.lastChunkMs = now;
+        item.endedMs = 0;
+    }
+
+    private void finishStreamingChunks(Item keep) {
+        finishStreamingIn(items, keep);
+        finishStreamingIn(earlierItems, keep);
+    }
+
+    private void finishStreamingIn(List<Item> list, Item keep) {
+        for (Item item : list) {
+            if (item == keep || !item.streaming) continue;
+            item.streaming = false;
+            if (item.kind == Kind.THOUGHT && item.startedMs > 0 && item.endedMs <= 0) {
+                // A thought's duration ends at its last chunk, not at
+                // whatever happened to follow it.
+                item.endedMs = item.lastChunkMs > 0 ? item.lastChunkMs : nowMs();
+            }
+        }
+    }
+
+    private void freezeRunningTools() {
+        freezeRunningIn(items);
+        freezeRunningIn(earlierItems);
+    }
+
+    private void freezeRunningIn(List<Item> list) {
+        long now = nowMs();
+        for (Item item : list) {
+            if (item.kind == Kind.TOOL && item.endedMs <= 0
+                    && (item.status == Status.RUNNING || item.status == Status.PENDING)) {
+                item.endedMs = now;
+            }
+        }
     }
 
     public synchronized List<Item> getItems() {
@@ -215,6 +397,7 @@ public final class TimelineReducer {
     }
 
     private void handleUserChunk(JSONObject update) {
+        finishStreamingChunks(null);
         String messageId = update.optString("messageId", "");
         String text = chunkText(update);
         if (!messageId.isEmpty()) {
@@ -272,11 +455,14 @@ public final class TimelineReducer {
     }
 
     private void handleTool(JSONObject update) {
+        // A tool step supersedes any chunk stream still marked live.
+        finishStreamingChunks(null);
         String toolCallId = update.optString("toolCallId", "");
         Item item = toolCallId.isEmpty() ? null : toolsById.get(toolCallId);
         if (item == null) {
             item = new Item(Kind.TOOL, toolCallId.isEmpty() ? null : toolCallId);
             item.status = Status.PENDING;
+            if (!loadMode && item.startedMs <= 0) item.startedMs = nowMs();
             activeList().add(item);
             if (!toolCallId.isEmpty()) toolsById.put(toolCallId, item);
         }
@@ -291,7 +477,21 @@ public final class TimelineReducer {
             item.title = name;
         }
         if (update.has("status")) {
+            Status previous = item.status;
             item.status = mapStatus(update.optString("status", ""));
+            if (!loadMode) {
+                if (item.startedMs <= 0) item.startedMs = nowMs();
+                if ((item.status == Status.DONE || item.status == Status.FAILED)
+                        && item.endedMs <= 0) {
+                    item.endedMs = nowMs();
+                } else if (item.status == Status.RUNNING && item.endedMs > 0
+                        && previous != Status.DONE && previous != Status.FAILED) {
+                    // Resumed after a cancel/finish freeze: resume the
+                    // tick, excluding the frozen gap from the duration.
+                    item.startedMs += nowMs() - item.endedMs;
+                    item.endedMs = 0;
+                }
+            }
         }
         String contentText = toolContentText(update);
         if (!contentText.isEmpty()) item.body = contentText;
