@@ -14,6 +14,11 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -45,6 +50,18 @@ public final class SamuraBackend {
      * pages. Sessions past the guard simply stay registry-only.
      */
     public static final int MAX_AGENT_SESSION_LIST_PAGES = 3;
+
+    /**
+     * Bounded delays for the post-prompt title refresh (#24): titles
+     * only ever arrive via {@code session/list}, and the agent
+     * generates the semantic title asynchronously after a prompt
+     * completes — observed taking seconds, not milliseconds. Two
+     * attempts per prompt (a fast one for quick generation, a slower
+     * one for laggy generation) bound the extra list traffic to a
+     * fixed small set no matter how many prompts complete. Tests
+     * override {@link #titleRefreshDelaysMs} with short delays.
+     */
+    static final long[] DEFAULT_TITLE_REFRESH_DELAYS_MS = {2000L, 10000L};
 
     /** Seam over {@link BinaryProvisioner} (fake in tests). */
     public interface BinaryPort {
@@ -110,6 +127,15 @@ public final class SamuraBackend {
      * resurrect (or prune) state from before it.
      */
     private long agentSessionsGeneration;
+    /**
+     * Post-prompt title-refresh delays (#24); package-visible so tests
+     * inject short delays instead of sleeping through the production
+     * ones. Read under {@code lock} at schedule time.
+     */
+    long[] titleRefreshDelaysMs = DEFAULT_TITLE_REFRESH_DELAYS_MS.clone();
+    /** Lazily created daemon scheduler for title refreshes; guarded by
+     *  {@code lock}, shut down in {@link #stop()}. */
+    private ScheduledExecutorService titleRefreshScheduler;
     // Both guarded by {@code lock}.
     private int consecutiveChecksumFailures;
     private int consecutiveProvisionRuntimeFailures;
@@ -216,6 +242,10 @@ public final class SamuraBackend {
     public void stop() {
         synchronized (lock) {
             running = false;
+            if (titleRefreshScheduler != null) {
+                titleRefreshScheduler.shutdownNow();
+                titleRefreshScheduler = null;
+            }
         }
         if (watcher != null) watcher.interrupt();
         AcpHandle h = handle;
@@ -639,9 +669,10 @@ public final class SamuraBackend {
             listener.onPromptFinished(sessionId, "acp not running");
             return;
         }
+        final AcpHandle promptHandle = h;
         h.client().prompt(sessionId, text, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
-                listener.onPromptFinished(sessionId,
+                onPromptDone(promptHandle, sessionId,
                     r == null ? "end_turn" : r.optString("stopReason", "end_turn"));
             }
         }, new Consumer<JSONObject>() {
@@ -649,9 +680,76 @@ public final class SamuraBackend {
                 String message = error == null ? "prompt error"
                     : error.optString("message", error.toString());
                 listener.onStatus("prompt error: " + message);
-                listener.onPromptFinished(sessionId, message);
+                onPromptDone(promptHandle, sessionId, message);
             }
         });
+    }
+
+    /**
+     * Prompt-completion exit (#24): notify first (the driver clears its
+     * in-flight state), then schedule the bounded post-prompt title
+     * refreshes on the handle the prompt ran on. The dead-handle path
+     * in {@link #sendPrompt} deliberately does not come through here:
+     * there is no live handle to refresh against.
+     */
+    private void onPromptDone(AcpHandle h, String sessionId, String reason) {
+        listener.onPromptFinished(sessionId, reason);
+        scheduleTitleRefreshAfterPrompt(h);
+    }
+
+    /**
+     * Schedules one {@code session/list} refresh per configured delay,
+     * so an agent-generated semantic title lands in the registry (and
+     * fires {@code onAgentSessionsRefreshed} through the normal apply
+     * path) shortly after prompting — no sheet reopen needed. Each
+     * attempt re-checks, under {@code lock}, that the backend is still
+     * running and {@code h} is still the current alive handle before
+     * refreshing, so a stale attempt after stop/respawn dies silently
+     * instead of emitting a spurious "acp not running" status; the
+     * refresh's own generation guard supersedes attempts overtaken by
+     * a delete/creation/newer refresh.
+     */
+    private void scheduleTitleRefreshAfterPrompt(final AcpHandle h) {
+        if (h == null) return;
+        final long[] delays;
+        final ScheduledExecutorService scheduler;
+        synchronized (lock) {
+            if (!running) return;
+            delays = titleRefreshDelaysMs;
+            scheduler = titleRefreshSchedulerLocked();
+        }
+        if (delays == null) return;
+        for (long delayMs : delays) {
+            try {
+                scheduler.schedule(new Runnable() {
+                    @Override public void run() {
+                        synchronized (lock) {
+                            if (!running || handle != h || !h.isAlive()) return;
+                        }
+                        refreshAgentSessions(h);
+                    }
+                }, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ignored) {
+                // Scheduler shut down concurrently (stop): the backend
+                // is going away, so dropping the attempt is correct.
+            }
+        }
+    }
+
+    /** Caller holds {@code lock}. Lazily creates the daemon scheduler
+     *  (recreated after a stop/start cycle shut the previous one down). */
+    private ScheduledExecutorService titleRefreshSchedulerLocked() {
+        if (titleRefreshScheduler == null || titleRefreshScheduler.isShutdown()) {
+            titleRefreshScheduler = Executors.newSingleThreadScheduledExecutor(
+                    new ThreadFactory() {
+                        @Override public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "samura-title-refresh");
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    });
+        }
+        return titleRefreshScheduler;
     }
 
     public void cancelPrompt(String sessionId) {

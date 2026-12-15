@@ -158,6 +158,10 @@ public class SamuraBackendTest {
         final String sessionId;
         volatile boolean initError;
         volatile boolean silentInit;
+        /** When set (#24), a prompt stamps this semantic title onto the
+         *  prompted session's agent-side list entry before completing,
+         *  mimicking the agent generating a title after prompting. */
+        volatile String promptTitle;
         volatile boolean setConfigError;
         volatile boolean listError;
         volatile boolean listPage2Error;
@@ -396,6 +400,17 @@ public class SamuraBackendTest {
                         + ",\"result\":{\"configOptions\":" + configOptionsJson() + "}}");
                 }
             } else if ("session/prompt".equals(method)) {
+                if (promptTitle != null) {
+                    JSONObject promptParams = msg.optJSONObject("params");
+                    String promptedId = promptParams == null ? ""
+                            : promptParams.optString("sessionId", "");
+                    if (promptedId.isEmpty()) promptedId = sessionId;
+                    for (JSONObject entry : agentSessions) {
+                        if (promptedId.equals(entry.optString("sessionId", ""))) {
+                            entry.put("title", promptTitle);
+                        }
+                    }
+                }
                 send("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":"
                     + "{\"sessionId\":\"" + sessionId + "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}");
                 if (promptError) {
@@ -442,6 +457,7 @@ public class SamuraBackendTest {
         final List<File> binaries = new CopyOnWriteArrayList<>();
         final AtomicInteger counter = new AtomicInteger();
         volatile boolean promptError;
+        volatile String promptTitle;
         volatile boolean initError;
         volatile boolean silentInit;
         volatile boolean spawnThrows;
@@ -467,6 +483,7 @@ public class SamuraBackendTest {
             PipedInputStream serverIn = new PipedInputStream(clientOut);
             String sid = "ses_" + counter.incrementAndGet();
             FakeServer server = new FakeServer(serverIn, serverOut, promptError, sid);
+            server.promptTitle = promptTitle;
             server.initError = initError;
             server.silentInit = silentInit;
             server.listError = listError;
@@ -608,6 +625,59 @@ public class SamuraBackendTest {
             backend.sendPrompt(sessionId, "hi");
             await("prompt finished", () -> listener.promptFinishedReasons.contains("end_turn"));
             assertTrue(listener.promptFinishedSessions.contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void promptCompletionRefreshesGeneratedTitleWithoutManualRefresh()
+            throws Exception {
+        // #24: the fake agent generates a semantic title while handling
+        // the prompt; prompt completion alone (no manual refresh, no
+        // sheet) must schedule a session/list refresh that merges the
+        // new title into the registry and fires onAgentSessionsRefreshed.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptTitle = "Model identifier check";
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        // Injected short delays keep the test off the production 2s/10s.
+        backend.titleRefreshDelaysMs = new long[]{100L, 300L};
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            await("initial refresh settled untitled", () ->
+                    backend.getAgentSessions().stream()
+                            .anyMatch(i -> sessionId.equals(i.sessionId))
+                            && registry.get(sessionId) != null
+                            && registry.get(sessionId).title == null);
+            final int refreshedBeforePrompt = listener.agentSessionsRefreshed.size();
+
+            backend.sendPrompt(sessionId, "hi");
+
+            await("prompt finished", () -> listener.promptFinishedReasons.contains("end_turn"));
+            // No refreshAgentSessions() call anywhere in this test: the
+            // title can only reach the registry via the scheduled
+            // post-prompt refresh's apply path.
+            await("registry title refreshed after prompt", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "Model identifier check".equals(info.title);
+            });
+            assertTrue("onAgentSessionsRefreshed must fire after the prompt",
+                    listener.agentSessionsRefreshed.size() > refreshedBeforePrompt);
+            assertTrue("a post-prompt snapshot must carry the generated title",
+                    listener.agentSessionsRefreshed.stream().anyMatch(s -> {
+                        Integer idx = indexOfSession(s, sessionId);
+                        return idx != null
+                                && "Model identifier check".equals(s.get(idx).title);
+                    }));
+            assertEquals("Model identifier check",
+                    backend.getAgentSessions().stream()
+                            .filter(i -> sessionId.equals(i.sessionId))
+                            .findFirst().get().title);
         } finally {
             backend.stop();
         }
