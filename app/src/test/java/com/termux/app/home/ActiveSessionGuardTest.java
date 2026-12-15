@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -81,6 +82,59 @@ public class ActiveSessionGuardTest {
         assertFalse(ActiveSessionGuard.shouldResetAfterDelete(
                 "ses_a", "ses_a", Collections.<AgentSessionInfo>emptyList(),
                 "ses_a"));
+    }
+
+    @Test
+    public void statusTextPrecedenceUnchanged() {
+        // Stopped / Working outrank everything (mockup parity).
+        assertEquals("Stopped", ActiveSessionGuard.statusText(
+                true, false, true, "No session", true, false));
+        assertEquals("Working", ActiveSessionGuard.statusText(
+                false, true, true, "No session", true, false));
+        // A live backend status shows verbatim for a live session.
+        assertEquals("acp ready", ActiveSessionGuard.statusText(
+                false, false, false, "acp ready", false, true));
+        // Starting while polling or without a session; Idle otherwise.
+        assertEquals("Starting session", ActiveSessionGuard.statusText(
+                false, false, false, "", true, false));
+        assertEquals("Starting session", ActiveSessionGuard.statusText(
+                false, false, false, "", false, false));
+        assertEquals("Idle", ActiveSessionGuard.statusText(
+                false, false, false, "", false, true));
+        assertEquals("Idle", ActiveSessionGuard.statusText(
+                false, false, false, null, false, true));
+    }
+
+    @Test
+    public void staleNoSessionStatusClearsOnTransition() {
+        // #26 regression: delete-active leaves lastStatus "No session".
+        // Before clearing, it sticks to any later subline render...
+        assertEquals("No session", ActiveSessionGuard.statusText(
+                false, false, false, "No session", false, true));
+        // ...but every session transition (switch, poll adoption,
+        // explicit new) clears lastStatus in resetTimelineState, after
+        // which the live session's subline is its own status again.
+        assertEquals("Idle", ActiveSessionGuard.statusText(
+                false, false, false, "", false, true));
+        // Explicit-new adoption path: cleared status + poll running.
+        assertEquals("Starting session", ActiveSessionGuard.statusText(
+                false, false, false, "", true, true));
+    }
+
+    @Test
+    public void intentionallySessionlessStillShowsNoSession() {
+        // #26: clearing lastStatus (delete-reset calls
+        // resetTimelineState before setting the flag) must not hide the
+        // intentional state — the flag takes precedence while no
+        // session is active, even with an empty lastStatus.
+        assertEquals("No session", ActiveSessionGuard.statusText(
+                false, false, true, "", false, false));
+        assertEquals("No session", ActiveSessionGuard.statusText(
+                false, false, true, "No session", false, false));
+        // Once a session is active the flag no longer applies (callers
+        // also clear it on switch/adoption).
+        assertEquals("Idle", ActiveSessionGuard.statusText(
+                false, false, true, "", false, true));
     }
 
     @Test

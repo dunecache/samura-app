@@ -1071,14 +1071,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private String currentStatusText() {
-        // Mockup parity: Stop flips the status subline to "Stopped"
-        // immediately, even while the cancel is still winding down.
-        if (mStopped) return "Stopped";
-        if (mInFlight) return "Working";
-        if (mIntentionallyNoSession && mActiveSessionId == null) return "No session";
-        if (!mLastStatus.isEmpty()) return mLastStatus;
-        if (mPolling || mActiveSessionId == null) return "Starting session";
-        return "Idle";
+        // Precedence lives in ActiveSessionGuard.statusText (#26) so the
+        // transition-clearing behavior is unit-testable without a view.
+        return ActiveSessionGuard.statusText(mStopped, mInFlight,
+                mIntentionallyNoSession, mLastStatus, mPolling,
+                mActiveSessionId != null);
     }
 
     private void updateStatusSubline() {
@@ -2383,6 +2380,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // A session transition abandons any in-flight config switch and
         // the previous session's confirmed options (and its picker); the
         // caller re-renders chips for the new active session right after.
+        // It also clears the last backend status (#26): every caller is
+        // a session transition (poll adoption, delete-reset, switch,
+        // explicit new), and a status earned in the old session — above
+        // all the delete path's "No session" — must not stick to the
+        // new one. The intentionally-session-less display is unaffected:
+        // its flag is set after this reset on the delete path and takes
+        // precedence in currentStatusText. A config failure for the NEW
+        // session cannot be eaten: it arrives via onStatus after the
+        // transition (the stale-failure guard then matches the new
+        // active id), and any failure queued before the transition
+        // belonged to the abandoned pending switch cleared just below.
+        mLastStatus = "";
         mPendingConfig = null;
         mActiveConfigOptions = null;
         dismissConfigPicker();

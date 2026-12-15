@@ -16,7 +16,8 @@ import java.util.List;
  * tap-initiated delete of the currently shown session, confirmed by
  * the backend no longer naming it active, may do that; (2) the
  * new-session poll must never adopt a backend session over a session
- * the user has already switched to.
+ * the user has already switched to. {@link #statusText} (#26) holds
+ * the subline precedence so a transition can clear stale status.
  */
 public final class ActiveSessionGuard {
 
@@ -65,6 +66,35 @@ public final class ActiveSessionGuard {
                                             String pollPreviousId) {
         if (uiActiveId != null || backendActiveId == null) return false;
         return pollPreviousId == null || !backendActiveId.equals(pollPreviousId);
+    }
+
+    /**
+     * Status subline text for the header/heading (#26), extracted from
+     * {@code HomeActivity.currentStatusText} with its precedence
+     * unchanged: stopped &gt; working &gt; intentionally session-less
+     * ("No session") &gt; last backend status &gt; starting &gt; idle.
+     *
+     * <p>The regression this locks: after a delete-active leaves
+     * {@code lastStatus = "No session"} and the user switches to or
+     * adopts another session, the transition clears {@code lastStatus}
+     * (in {@code resetTimelineState}) before the subline re-renders —
+     * so with a live session the text is the new session's ("Idle"
+     * when nothing else applies), never the stale "No session". The
+     * intentionally session-less state still wins over an empty
+     * {@code lastStatus} while no session is active.
+     */
+    public static String statusText(boolean stopped, boolean inFlight,
+                                    boolean intentionallyNoSession,
+                                    String lastStatus, boolean polling,
+                                    boolean hasActiveSession) {
+        // Mockup parity: Stop flips the status subline to "Stopped"
+        // immediately, even while the cancel is still winding down.
+        if (stopped) return "Stopped";
+        if (inFlight) return "Working";
+        if (intentionallyNoSession && !hasActiveSession) return "No session";
+        if (lastStatus != null && !lastStatus.isEmpty()) return lastStatus;
+        if (polling || !hasActiveSession) return "Starting session";
+        return "Idle";
     }
 
     private static boolean containsAgentSession(List<AgentSessionInfo> sessions,
