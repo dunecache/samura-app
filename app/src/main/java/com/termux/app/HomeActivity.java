@@ -17,8 +17,10 @@ import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -40,6 +42,7 @@ import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
+import com.termux.app.home.BottomStick;
 import com.termux.app.home.ConfigChips;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.RingView;
@@ -192,6 +195,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private ProgressBar mContextBar;
     private TextView mContextDetail;
     private ScrollView mScrollView;
+    // Sticky autoscroll state (#25): explicit stickiness owned by
+    // BottomStick, not sampled scroll geometry. mUserTouchingScroll
+    // is true during a user touch-drag on the ScrollView (DOWN/MOVE
+    // until UP/CANCEL); user-scroll positions are fed to the stick
+    // state only during a drag, so programmatic scrolls (the queued
+    // follow-scroll, jump-to-latest) never unstick. mTimelineEmpty
+    // mirrors the last render's emptiness for the jump pill, which
+    // the scroll listener refreshes between renders.
+    private final BottomStick mBottomStick = new BottomStick();
+    private boolean mUserTouchingScroll;
+    private boolean mTimelineEmpty = true;
+    private TextView mJumpToLatestPill;
     private View mEmptyState;
     private LinearLayout mTimelineContainer;
     private LinearLayout mPermissionContainer;
@@ -320,6 +335,38 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             if (mToast != null) mToast.setVisibility(View.GONE);
         }
     };
+
+    /** The single stored follow-scroll runnable (#25): posted
+     *  (coalesced by {@link BottomStick}) after a render while stuck,
+     *  so a token burst queues one scroll to wherever the bottom is
+     *  when it runs instead of racing each chunk's layout. Clears
+     *  the pending latch first, then re-checks stickiness in case a
+     *  user scroll-away landed after posting (its unstick also
+     *  dequeues this runnable, so this is the second line). */
+    private final Runnable mScrollToBottomRunnable = new Runnable() {
+        @Override public void run() {
+            mBottomStick.onPendingScrollRun();
+            if (!mBottomStick.isStuck() || mScrollView == null) return;
+            mScrollView.fullScroll(View.FOCUS_DOWN);
+        }
+    };
+
+    /** Feeds user-drag scroll positions into the stick state (#25)
+     *  and refreshes the jump-to-latest pill. Programmatic scrolls
+     *  (no touch in progress) never unstick, but still refresh the
+     *  pill so it hides once the bottom is reached. */
+    private final ViewTreeObserver.OnScrollChangedListener mScrollChangedListener =
+        new ViewTreeObserver.OnScrollChangedListener() {
+            @Override public void onScrollChanged() {
+                if (mUserTouchingScroll && mScrollView != null) {
+                    boolean atBottom = !mScrollView.canScrollVertically(1);
+                    if (mBottomStick.onUserScroll(atBottom)) {
+                        mScrollView.removeCallbacks(mScrollToBottomRunnable);
+                    }
+                }
+                updateJumpToLatestPill();
+            }
+        };
 
     private final BackendListener mBackendListener = new BackendListener() {
         @Override public void onStatus(final String status) {
@@ -529,6 +576,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mRing = findViewById(R.id.home_ring);
         mRingText = findViewById(R.id.home_ring_text);
         mScrollView = findViewById(R.id.home_scroll);
+        mJumpToLatestPill = findViewById(R.id.home_jump_latest);
         mEmptyState = findViewById(R.id.home_empty_state);
         mTimelineContainer = findViewById(R.id.home_timeline);
         mPermissionContainer = findViewById(R.id.home_permission_container);
@@ -560,6 +608,38 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSessionHeading.setLineSpacing(0f, 1.3f);
         if (mScrollContent != null) mScrollContent.setClipChildren(false);
         mTimelineContainer.setClipChildren(false);
+        // Sticky autoscroll (#25): the touch listener only tracks
+        // whether a user drag is in progress (returning false keeps
+        // the ScrollView's own touch handling); the scroll-changed
+        // listener feeds user-drag positions into BottomStick so a
+        // scroll-up unsticks (and dequeues any pending follow-scroll)
+        // while programmatic scrolls never do. The jump-to-latest
+        // pill reuses the Continue pill styling.
+        mScrollView.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                    case MotionEvent.ACTION_MOVE:
+                        mUserTouchingScroll = true;
+                        break;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        mUserTouchingScroll = false;
+                        break;
+                    default:
+                        break;
+                }
+                return false;
+            }
+        });
+        mScrollView.getViewTreeObserver().addOnScrollChangedListener(
+                mScrollChangedListener);
+        if (mJumpToLatestPill != null) {
+            styleActionPill(mJumpToLatestPill);
+            mJumpToLatestPill.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { onJumpToLatestClicked(); }
+            });
+        }
         mSessionsButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showSessionsSheet(); }
         });
@@ -633,6 +713,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     public void onDestroy() {
         Logger.logDebug(LOG_TAG, "onDestroy");
         mMainHandler.removeCallbacksAndMessages(null);
+        if (mScrollView != null) {
+            mScrollView.removeCallbacks(mScrollToBottomRunnable);
+            mScrollView.getViewTreeObserver().removeOnScrollChangedListener(
+                    mScrollChangedListener);
+        }
         clearListener();
         if (mServiceBindRequested) {
             try {
@@ -774,6 +859,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
         mStopped = false;
+        // A send (including Continue) starts stuck (#25): the local
+        // echo and the streamed reply follow to the bottom.
+        mBottomStick.resetToStuck();
         mReducer.onPromptStarted();
         mReducer.appendLocalUser(text);
         renderTimeline();
@@ -1185,14 +1273,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      * Incremental timeline render (#21): slots are reconciled against
      * the recycled holders — new slots create views, changed slots
      * rebind in place (same StepDotView, so its halo never restarts per
-     * token), vanished slots are removed. Auto-scroll only when the
-     * view was already at the bottom.
+     * token), vanished slots are removed. While stuck (#25) the
+     * render requests the single coalesced follow-scroll; stickiness
+     * is explicit BottomStick state, never sampled geometry (a chunk
+     * landing before a queued scroll runs used to flip the sample
+     * and lose the follow mid-stream).
      */
     private void renderTimeline() {
-        boolean wasAtBottom = !mScrollView.canScrollVertically(1);
         List<TimelineReducer.Item> items = mReducer.getItems();
         List<TimelineReducer.Item> earlier = mReducer.getEarlierItems();
         boolean empty = items.isEmpty() && earlier.isEmpty();
+        mTimelineEmpty = empty;
         mEmptyState.setVisibility(empty ? View.VISIBLE : View.GONE);
         mTimelineContainer.setVisibility(empty ? View.GONE : View.VISIBLE);
 
@@ -1219,13 +1310,32 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateContinueRowState();
         updateHeadingBlock();
         updateTickerState();
-        if (wasAtBottom && !empty) {
-            mScrollView.post(new Runnable() {
-                @Override public void run() {
-                    mScrollView.fullScroll(View.FOCUS_DOWN);
-                }
-            });
+        if (mBottomStick.onContentChanged(empty)) {
+            mScrollView.post(mScrollToBottomRunnable);
         }
+        updateJumpToLatestPill();
+    }
+
+    /** Jump-to-latest pill visibility (#25): shown only while
+     *  unstuck with unseen newer content below. Refreshed from each
+     *  render and from the scroll-changed listener (user drags and
+     *  programmatic settles alike). */
+    private void updateJumpToLatestPill() {
+        if (mJumpToLatestPill == null || mScrollView == null) return;
+        boolean atBottom = !mScrollView.canScrollVertically(1);
+        boolean show = mBottomStick.shouldShowJumpPill(mTimelineEmpty, atBottom);
+        mJumpToLatestPill.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    /** Jump-to-latest tap (#25): re-stick, dequeue any pending
+     *  follow-scroll, hide the pill, and scroll straight down. */
+    private void onJumpToLatestClicked() {
+        if (mScrollView == null) return;
+        if (mBottomStick.onJumpToLatest()) {
+            mScrollView.removeCallbacks(mScrollToBottomRunnable);
+        }
+        updateJumpToLatestPill();
+        mScrollView.fullScroll(View.FOCUS_DOWN);
     }
 
     /** Folded replay history (mockup details/summary): a mute 44dp
@@ -2364,6 +2474,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void resetTimelineState() {
+        // Switch/adoption/new starts stuck (#25): the incoming
+        // session's content opens pinned to its latest output. A
+        // follow-scroll queued for the old session stays queued and
+        // coalesces (it scrolls to the new bottom, then its render
+        // requests a fresh one if still needed).
+        mBottomStick.resetToStuck();
         mReducer.reset();
         mMainHandler.removeCallbacks(mElapsedTicker);
         mTickerRunning = false;
