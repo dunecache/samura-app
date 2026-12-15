@@ -48,6 +48,7 @@ import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.termux.R;
 import com.termux.app.backend.AgentSessionInfo;
@@ -61,6 +62,7 @@ import com.termux.app.home.MarkdownParser;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.RingView;
 import com.termux.app.home.SessionTitle;
+import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TimelineReducer;
 import com.termux.app.home.TokenCounts;
@@ -2648,14 +2650,88 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         content.addView(newButton);
 
         ScrollView scrollView = new ScrollView(this);
+        // Bounded scroll viewport (#38): previously the ScrollView had
+        // no height at all, so it measured as tall as the whole content
+        // LinearLayout -- with a long list there was no bounded viewport
+        // smaller than the content for drags to scroll, and the sheet's
+        // default draggable behavior consumed the drag as a sheet drag
+        // (collapse/dismiss) instead. Measure the content once and cap
+        // the viewport at min(content, 85% of screen): short lists open
+        // as compact sheets with New session visible, long lists open
+        // expanded at max height and scroll inside the viewport. The
+        // height is fixed at open, so a later row rebuild (refresh /
+        // delete) never resizes the sheet under the user's finger.
+        content.setLayoutParams(new ScrollView.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        int screenWidthPx = getResources().getDisplayMetrics().widthPixels;
+        int screenHeightPx = getResources().getDisplayMetrics().heightPixels;
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(screenWidthPx,
+                View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int scrollHeightPx = SessionsSheetSizing.boundedHeightPx(
+            content.getMeasuredHeight(), screenHeightPx);
+        scrollView.setLayoutParams(new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, scrollHeightPx));
+        scrollView.setNestedScrollingEnabled(true);
         scrollView.addView(content);
         dialog.setContentView(scrollView);
         styleSheet(dialog);
         dialog.show();
+        configureSessionsSheetBehavior(dialog);
         // Refresh on open: the rows above are the cached snapshot;
         // onAgentSessionsRefreshed rebuilds them once the agent's
         // current list (with titles) lands.
         mService.samuraRefreshSessions();
+    }
+
+    /**
+     * Sessions-sheet behavior (#38): non-draggable, fit-to-contents,
+     * opened expanded. The BottomSheetDialog defaults (draggable, no
+     * explicit state/peek) let BottomSheetBehavior treat vertical
+     * drags inside the list as sheet drags -- collapsing or dismissing
+     * the sheet mid-scroll whenever nested scrolling did not already
+     * consume the gesture. With draggable=false the behavior refuses
+     * nested-scroll drags entirely, so every vertical drag inside the
+     * sheet scrolls the bounded ScrollView viewport (both directions)
+     * and can never dismiss mid-list; dismissal remains via scrim tap
+     * and back, which BottomSheetDialog keeps by default. This is a
+     * deliberate trade of handle-drag dismissal for scroll reliability:
+     * the sheet's whole job is picking a session from a scrolling
+     * list, and a handle drag that only works when the list cannot
+     * consume that direction proved unreliable with this plain
+     * ScrollView content. Applied post-show (the design_bottom_sheet
+     * container only exists once the dialog is showing, same as
+     * {@link #applySheetStyle}); sessions sheet only -- the context
+     * and config-picker sheets keep their default behavior.
+     */
+    private void configureSessionsSheetBehavior(final BottomSheetDialog dialog) {
+        View sheet = dialog.findViewById(
+            com.google.android.material.R.id.design_bottom_sheet);
+        if (sheet == null) {
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().getDecorView().post(new Runnable() {
+                    @Override public void run() {
+                        View lateSheet = dialog.findViewById(
+                            com.google.android.material.R.id.design_bottom_sheet);
+                        if (lateSheet != null) {
+                            applySessionsSheetBehavior(lateSheet);
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        applySessionsSheetBehavior(sheet);
+    }
+
+    private void applySessionsSheetBehavior(View sheet) {
+        BottomSheetBehavior<View> behavior = BottomSheetBehavior.from(sheet);
+        behavior.setDraggable(false);
+        behavior.setFitToContents(true);
+        behavior.setSkipCollapsed(true);
+        behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
     }
 
     private void dismissSessionsSheet() {
