@@ -198,7 +198,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // Expanded-body tap record (#30): raw down/up of the
         // in-flight gesture on this holder's body views, fed to
         // BodyTap.isTap by the click handler. Written by a
-        // non-consuming touch listener, cleared on cancel/click.
+        // non-consuming touch listener, reset on bind/down/click.
         float bodyTapDownX;
         float bodyTapDownY;
         float bodyTapUpX;
@@ -206,8 +206,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         long bodyTapDownMs;
         long bodyTapUpMs;
         boolean bodyTapHasDown;
-        // Set on cancel/multi-touch: the next click (if framework
-        // dispatch delivers one anyway) must not toggle.
+        // A completed up record awaiting click-path judgment: set
+        // on every ACTION_UP (which clears HasDown), consumed by
+        // bodyClickIsTap, reset on down/bind.
+        boolean bodyTapHasUp;
+        // Set on cancel/multi-touch/max-excursion drag: the next
+        // click (if framework dispatch delivers one anyway) must
+        // not toggle.
         boolean bodyTapInvalidated;
     }
 
@@ -2490,6 +2495,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void bindToolHolder(ItemViewHolder holder, TimelineReducer.Item item,
                                 boolean isLast) {
         holder.item = item;
+        // Fresh gesture record per bound item (#30 review): a
+        // recycled holder must never judge this item's no-touch
+        // activation (or suppress it) on a previous item's record.
+        holder.bodyTapDownX = 0;
+        holder.bodyTapDownY = 0;
+        holder.bodyTapUpX = 0;
+        holder.bodyTapUpY = 0;
+        holder.bodyTapDownMs = 0;
+        holder.bodyTapUpMs = 0;
+        holder.bodyTapHasDown = false;
+        holder.bodyTapHasUp = false;
+        holder.bodyTapInvalidated = false;
         holder.lineView.setVisibility(isLast ? View.GONE : View.VISIBLE);
         // setState is a no-op for an unchanged state, so rebinding the
         // same running row never restarts the breathing halo.
@@ -2670,10 +2687,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      * Observe-only variant for HorizontalScrollView roots (#30):
      * such a view never performs a click, so a tap landing on it
      * alone (the empty scroll area beside a short code block) is
-     * decided from the recorded gesture on the up event. The
-     * collapse is posted so the scroll view finishes its up/fling
-     * dispatch first; the collapse guard makes any duplicate
-     * delivery from the inner text view's click a no-op.
+     * decided from the recorded gesture on the up event (a move
+     * past touch slop at any point invalidates it). The collapse
+     * is posted so the scroll view finishes its up/fling dispatch
+     * first, pinned to the item bound at the up so a recycled
+     * holder cannot collapse its new item; the collapse guard
+     * makes any duplicate delivery a no-op.
      */
     private void attachBodyTapTouchOnly(final ItemViewHolder holder, View view) {
         if (view == null) return;
@@ -2693,23 +2712,55 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         holder.bodyTapDownMs = event.getEventTime();
                         holder.bodyTapUpMs = holder.bodyTapDownMs;
                         holder.bodyTapHasDown = true;
+                        holder.bodyTapHasUp = false;
                         holder.bodyTapInvalidated = false;
                         break;
                     case MotionEvent.ACTION_POINTER_DOWN:
                         // Multi-touch is never a body tap.
                         holder.bodyTapHasDown = false;
+                        holder.bodyTapHasUp = false;
                         holder.bodyTapInvalidated = true;
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        // Max-excursion latch: a drag that wandered
+                        // past slop is invalidated even if it ends
+                        // back near the down point within timeout
+                        // (endpoint-only checks miss that round trip).
+                        if (holder.bodyTapHasDown
+                                && !holder.bodyTapInvalidated) {
+                            double dx = (double) event.getX() - holder.bodyTapDownX;
+                            double dy = (double) event.getY() - holder.bodyTapDownY;
+                            double slop = ViewConfiguration.get(v.getContext())
+                                .getScaledTouchSlop();
+                            if (dx * dx + dy * dy > slop * slop) {
+                                holder.bodyTapInvalidated = true;
+                            }
+                        }
                         break;
                     case MotionEvent.ACTION_UP:
                         if (holder.bodyTapHasDown) {
                             holder.bodyTapUpX = event.getX();
                             holder.bodyTapUpY = event.getY();
                             holder.bodyTapUpMs = event.getEventTime();
-                            if (collapseOnUp && isRecordedBodyTap(holder)) {
-                                holder.bodyTapHasDown = false;
+                            // Every up ends the in-flight record,
+                            // tap or not; HasUp keeps the completed
+                            // record for the click-path judgment.
+                            holder.bodyTapHasDown = false;
+                            holder.bodyTapHasUp = true;
+                            if (collapseOnUp && !holder.bodyTapInvalidated
+                                    && isRecordedBodyTap(holder)) {
+                                holder.bodyTapHasUp = false;
+                                // Pin the tapped item (its key derives
+                                // from it): a holder recycled before
+                                // this runs must not collapse its new
+                                // item for the old gesture.
+                                final TimelineReducer.Item tappedItem =
+                                    holder.item;
                                 v.post(new Runnable() {
                                     @Override public void run() {
-                                        collapseExpandedBody(holder);
+                                        if (holder.item == tappedItem) {
+                                            collapseExpandedBody(holder);
+                                        }
                                     }
                                 });
                             }
@@ -2719,6 +2770,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         // An ancestor scroll view intercepted the
                         // drag past touch slop: no click follows.
                         holder.bodyTapHasDown = false;
+                        holder.bodyTapHasUp = false;
                         holder.bodyTapInvalidated = true;
                         break;
                     default:
@@ -2748,11 +2800,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private boolean bodyClickIsTap(ItemViewHolder holder) {
         if (holder.bodyTapInvalidated) {
             holder.bodyTapInvalidated = false;
+            holder.bodyTapHasUp = false;
             return false;
         }
-        if (!holder.bodyTapHasDown) return true;
+        if (!holder.bodyTapHasUp) return true;
         boolean tap = isRecordedBodyTap(holder);
-        holder.bodyTapHasDown = false;
+        holder.bodyTapHasUp = false;
         return tap;
     }
 
