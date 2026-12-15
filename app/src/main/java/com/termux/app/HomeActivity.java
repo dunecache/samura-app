@@ -2572,12 +2572,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             holder.bodyView.setVisibility(expanded && !body.isEmpty()
                 ? View.VISIBLE : View.GONE);
         } else {
+            // Subagent expanded text (#35 round 2): the parent's own
+            // tool content (launch ack) followed by child-session
+            // output routed into the card by the reducer.
+            String child = nullToEmpty(item.childBody);
+            String text = child.isEmpty() ? body
+                : (body.isEmpty() ? child : body + "\n\n" + child);
             holder.bodyView.setVisibility(View.GONE);
             if (holder.markdownView != null) {
-                holder.markdownView.setVisibility(expanded && !body.isEmpty()
+                holder.markdownView.setVisibility(expanded && !text.isEmpty()
                     ? View.VISIBLE : View.GONE);
-                if (expanded && !body.isEmpty()) {
-                    bindTaskMarkdown(holder, item, body);
+                if (expanded && !text.isEmpty()) {
+                    bindTaskMarkdown(holder, item, text);
                 }
             }
         }
