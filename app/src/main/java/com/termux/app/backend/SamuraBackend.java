@@ -101,6 +101,15 @@ public final class SamuraBackend {
      *  copied out by {@link #getAgentSessions()}. */
     private volatile List<AgentSessionInfo> agentSessions =
             Collections.emptyList();
+    /**
+     * Monotonic generation for {@code session/list} refreshes; guarded
+     * by {@code lock}. Bumped on every refresh start, on a successful
+     * {@code session/delete}, and on a successful {@code session/new}:
+     * only the latest generation may continue paging or apply, so a
+     * refresh that started before a delete/creation can never
+     * resurrect (or prune) state from before it.
+     */
+    private long agentSessionsGeneration;
     // Both guarded by {@code lock}.
     private int consecutiveChecksumFailures;
     private int consecutiveProvisionRuntimeFailures;
@@ -406,8 +415,12 @@ public final class SamuraBackend {
      * {@code nextCursor} pages up to {@link #MAX_AGENT_SESSION_LIST_PAGES};
      * a failed follow-up page keeps the pages already fetched and
      * still notifies, while a failed first page leaves the previous
-     * snapshot untouched. With no live handle this is a no-op apart
-     * from a readable status.
+     * snapshot untouched. Only an exhaustively complete refresh (list
+     * exhausted, no error, under the page guard) prunes registry
+     * entries the agent no longer reports. Each refresh runs under a
+     * fresh generation; superseded generations never continue or
+     * apply. With no live handle this is a no-op apart from a
+     * readable status.
      */
     public void refreshAgentSessions() {
         refreshAgentSessions(handle);
@@ -418,49 +431,68 @@ public final class SamuraBackend {
             listener.onStatus("session/list failed: acp not running");
             return;
         }
-        fetchAgentSessionsPage(h, null, new ArrayList<AgentSessionInfo>(), 1);
+        final long generation;
+        synchronized (lock) {
+            generation = ++agentSessionsGeneration;
+        }
+        fetchAgentSessionsPage(h, null, new ArrayList<AgentSessionInfo>(), 1,
+                generation);
+    }
+
+    /** True only for the live handle's latest refresh generation. */
+    private boolean isCurrentAgentRefresh(AcpHandle h, long generation) {
+        synchronized (lock) {
+            return handle == h && generation == agentSessionsGeneration;
+        }
     }
 
     private void fetchAgentSessionsPage(final AcpHandle h, final String cursor,
                                         final List<AgentSessionInfo> accumulated,
-                                        final int page) {
+                                        final int page, final long generation) {
         h.client().listSessions(cursor, new Consumer<AcpClient.ListSessionsResult>() {
             @Override public void accept(AcpClient.ListSessionsResult result) {
-                synchronized (lock) {
-                    if (handle != h) return;
-                }
+                if (!isCurrentAgentRefresh(h, generation)) return;
                 if (result != null && result.sessions != null) {
                     accumulated.addAll(result.sessions);
                 }
                 String next = result == null ? null : result.nextCursor;
                 if (next != null && !next.isEmpty()
                         && page < MAX_AGENT_SESSION_LIST_PAGES) {
-                    fetchAgentSessionsPage(h, next, accumulated, page + 1);
+                    fetchAgentSessionsPage(h, next, accumulated, page + 1,
+                            generation);
                 } else {
-                    if (next != null && !next.isEmpty()) {
+                    boolean truncated = next != null && !next.isEmpty();
+                    if (truncated) {
                         listener.onStatus("session/list truncated at "
                                 + MAX_AGENT_SESSION_LIST_PAGES + " page(s); "
                                 + accumulated.size() + " session(s) shown");
                     }
-                    applyAgentSessionsRefresh(h, accumulated);
+                    // Complete only when the agent exhausted its list
+                    // (final nextCursor absent) within the page guard;
+                    // a truncated snapshot must never prune registry
+                    // entries it simply did not reach.
+                    applyAgentSessionsRefresh(h, accumulated, generation,
+                            !truncated);
                 }
             }
         }, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject error) {
-                synchronized (lock) {
-                    if (handle != h) return;
-                }
+                if (!isCurrentAgentRefresh(h, generation)) return;
                 String message = error == null ? "unknown error"
                         : error.optString("message", error.toString());
-                if (accumulated.isEmpty()) {
+                if (page <= 1) {
                     listener.onStatus("session/list failed: " + message);
                 } else {
                     // Follow-up page failed (cursor shape is only
                     // schema-inferred): keep what we have instead of
-                    // failing the whole refresh.
+                    // failing the whole refresh. Incomplete, so the
+                    // apply must not prune. Branched on the page, not
+                    // on accumulated emptiness: an empty-but-successful
+                    // first page followed by a cursor is still a
+                    // pagination failure, not a first-page failure.
                     listener.onStatus("session/list pagination failed; keeping "
                             + accumulated.size() + " session(s): " + message);
-                    applyAgentSessionsRefresh(h, accumulated);
+                    applyAgentSessionsRefresh(h, accumulated, generation, false);
                 }
             }
         });
@@ -468,12 +500,21 @@ public final class SamuraBackend {
 
     /** Replaces the cached snapshot (deduped by sessionId, first —
      *  newest — occurrence wins), merges every entry into the
-     *  registry, persists, and notifies. No-op on a stale handle. */
+     *  registry, persists, and notifies. No-op unless {@code generation}
+     *  is still the latest (a delete/creation/newer refresh in between
+     *  supersedes this apply). When {@code complete} — the agent's
+     *  list was exhausted with no error and no truncation — registry
+     *  entries absent from the snapshot are pruned (externally deleted
+     *  sessions must not ghost forever), except the active session,
+     *  which the generation guard plus this belt-and-braces skip keep
+     *  safe against in-flight creations. Incomplete applies never
+     *  prune. */
     private void applyAgentSessionsRefresh(AcpHandle h,
-                                           List<AgentSessionInfo> sessions) {
+                                           List<AgentSessionInfo> sessions,
+                                           long generation, boolean complete) {
         List<AgentSessionInfo> snapshot;
         synchronized (lock) {
-            if (handle != h) return;
+            if (handle != h || generation != agentSessionsGeneration) return;
             Map<String, AgentSessionInfo> deduped = new LinkedHashMap<>();
             for (AgentSessionInfo info : sessions) {
                 if (info != null && info.sessionId != null
@@ -488,6 +529,16 @@ public final class SamuraBackend {
             if (registry != null) {
                 for (AgentSessionInfo info : snapshot) {
                     registry.upsert(info.sessionId, info.cwd, info.title);
+                }
+                if (complete) {
+                    String activeId = registry.getActiveId();
+                    for (SessionRegistry.SessionInfo info : registry.list()) {
+                        if (!deduped.containsKey(info.sessionId)
+                                && !info.sessionId.equals(activeId)) {
+                            registry.remove(info.sessionId);
+                            configOptionsBySession.remove(info.sessionId);
+                        }
+                    }
                 }
                 registry.save();
             }
@@ -539,6 +590,11 @@ public final class SamuraBackend {
                         }
                         snapshot = Collections.unmodifiableList(remaining);
                         agentSessions = snapshot;
+                        // Any refresh started before this delete is
+                        // superseded: its pages/apply must not
+                        // resurrect the deleted id. The follow-up
+                        // refresh below starts a fresh generation.
+                        agentSessionsGeneration++;
                     }
                 }
                 if (stale) {
@@ -863,6 +919,10 @@ public final class SamuraBackend {
                     registry.put(new SessionRegistry.SessionInfo(sessionId, cwd, null));
                     registry.setActive(sessionId);
                     registry.save();
+                    // Supersede refreshes started before this creation
+                    // (their snapshots predate the new session; the
+                    // refresh below starts a fresh generation).
+                    agentSessionsGeneration++;
                     stored = storeConfigOptionsLocked(sessionId, result.configOptions);
                 }
                 if (stored != null) listener.onConfigChanged(result.sessionId, stored);

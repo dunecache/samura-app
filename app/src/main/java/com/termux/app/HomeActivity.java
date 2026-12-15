@@ -38,6 +38,7 @@ import com.termux.app.backend.AgentSessionInfo;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.SessionRegistry;
+import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.ConfigChips;
 import com.termux.app.home.RingView;
 import com.termux.app.home.PendingPermissions;
@@ -211,6 +212,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // on dismiss.
     private BottomSheetDialog mSessionsDialog;
     private LinearLayout mSessionsRows;
+    // Session the user tapped Delete on, recorded at tap time so the
+    // active-deleted reset in onAgentSessionsRefreshed can tell a
+    // genuine delete eviction apart from a snapshot that merely omits
+    // a switch target (see ActiveSessionGuard). Cleared on switch,
+    // on delete failure, and when consumed.
+    private String mPendingDeleteSessionId;
     private ViewGroup mScrollContent;
     private TextView mSessionHeading;
     private TextView mSessionSub;
@@ -232,9 +239,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 mPolling = false;
                 return;
             }
+            // Cancelled polls (a deliberate switch supersedes them)
+            // must never run queued work again.
+            if (!mPolling) return;
             String current = mService.getActiveSamuraSessionId();
-            if (current != null
-                    && (mPollPreviousId == null || !current.equals(mPollPreviousId))) {
+            if (ActiveSessionGuard.shouldAdoptPolled(
+                    mActiveSessionId, current, mPollPreviousId)) {
                 mActiveSessionId = current;
                 mPolling = false;
                 // Anything streamed in while the active id was unknown
@@ -324,9 +334,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     // re-enabled for a retry (rows are the only state
                     // the failure changed). Success arrives via
                     // onAgentSessionsRefreshed instead.
-                    if (status != null && status.startsWith("session/delete failed")
-                            && mSessionsDialog != null && mSessionsDialog.isShowing()) {
-                        rebuildSessionsRows();
+                    if (status != null && status.startsWith("session/delete failed")) {
+                        // The tapped delete did not happen: forget the
+                        // pending-delete marker so no later snapshot
+                        // can misread this session as deleted.
+                        if (mPendingDeleteSessionId != null && status.startsWith(
+                                "session/delete failed ["
+                                        + mPendingDeleteSessionId + "]")) {
+                            mPendingDeleteSessionId = null;
+                        }
+                        if (mSessionsDialog != null && mSessionsDialog.isShowing()) {
+                            rebuildSessionsRows();
+                        }
                     }
                 }
             });
@@ -420,31 +439,29 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     if (mSessionsDialog != null && mSessionsDialog.isShowing()) {
                         rebuildSessionsRows();
                     }
-                    // Active session deleted (#20): it is gone from
-                    // the refreshed list AND the backend no longer
-                    // names it active (cleared on delete, replaced by
-                    // the fresh session it creates). The backend-active
-                    // check keeps a merely pagination-truncated list
-                    // (active beyond the fetched pages, still active)
-                    // from resetting the timeline. Adopt the fresh
-                    // session through the existing new-session poll,
-                    // which resets the timeline and rebinds the
-                    // reducer to the new id.
+                    // Active session deleted (#20): reset only for a
+                    // tap-initiated delete of the shown session that
+                    // the backend has evicted (see ActiveSessionGuard
+                    // — a truncated snapshot during a switch load
+                    // must never qualify). Adopt the fresh session
+                    // through the existing new-session poll, which
+                    // resets the timeline and rebinds the reducer to
+                    // the new id.
                     String active = mActiveSessionId;
-                    if (active != null && sessions != null
-                            && !containsAgentSession(sessions, active)) {
-                        String backendActive = mService == null ? null
-                                : mService.getActiveSamuraSessionId();
-                        if (!active.equals(backendActive)) {
-                            resetTimelineState();
-                            mActiveSessionId = null;
-                            mPollSuccessToast = null;
-                            updateHeaderTitle();
-                            updateComposerState();
-                            updateStatusSubline();
-                            updateConfigChips();
-                            startPollForNewSession(active);
-                        }
+                    String backendActive = mService == null ? null
+                            : mService.getActiveSamuraSessionId();
+                    if (ActiveSessionGuard.shouldResetAfterDelete(
+                            active, mPendingDeleteSessionId, sessions,
+                            backendActive)) {
+                        mPendingDeleteSessionId = null;
+                        resetTimelineState();
+                        mActiveSessionId = null;
+                        mPollSuccessToast = null;
+                        updateHeaderTitle();
+                        updateComposerState();
+                        updateStatusSubline();
+                        updateConfigChips();
+                        startPollForNewSession(active);
                     }
                 }
             });
@@ -2066,15 +2083,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         return rows;
     }
 
-    private static boolean containsAgentSession(List<AgentSessionInfo> sessions,
-                                                String sessionId) {
-        if (sessions == null || sessionId == null) return false;
-        for (AgentSessionInfo info : sessions) {
-            if (info != null && sessionId.equals(info.sessionId)) return true;
-        }
-        return false;
-    }
-
     private void fillSessionsRows(LinearLayout container,
                                   final BottomSheetDialog dialog) {
         container.removeAllViews();
@@ -2147,6 +2155,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     v.setAlpha(0.4f);
                     if (mService != null && info.sessionId != null
                             && !info.sessionId.isEmpty()) {
+                        // Recorded before the binder call so the
+                        // refreshed callback can attribute the coming
+                        // eviction to this tap (ActiveSessionGuard).
+                        mPendingDeleteSessionId = info.sessionId;
                         mService.samuraDeleteSession(info.sessionId);
                     }
                 }
@@ -2164,6 +2176,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void switchToSession(String sessionId) {
+        // A deliberate switch supersedes any in-flight new-session
+        // poll (e.g. one started by deleting the active session
+        // while its fresh replacement is still being created): the
+        // poll must never adopt that fresh session over the user's
+        // chosen one and wipe its replay. The poll's adoption guard
+        // (ActiveSessionGuard.shouldAdoptPolled) is the second line
+        // of defence if a queued run slips through.
+        mPolling = false;
+        mPollSuccessToast = null;
+        mPendingDeleteSessionId = null;
+        mMainHandler.removeCallbacks(mPollRunnable);
         resetTimelineState();
         mActiveSessionId = sessionId;
         mReducer.setSessionId(sessionId);
@@ -2182,6 +2205,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private void startNewSessionFromSheet() {
         if (mService == null) return;
+        mPendingDeleteSessionId = null;
         String previous = mService.getActiveSamuraSessionId();
         resetTimelineState();
         mActiveSessionId = null;

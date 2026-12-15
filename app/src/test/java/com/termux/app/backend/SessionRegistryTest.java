@@ -56,6 +56,9 @@ public class SessionRegistryTest {
         reg.upsert("ses_1", "", "B");
         assertEquals("/home/b", reg.get("ses_1").cwd);
         assertEquals("B", reg.get("ses_1").title);
+        // An empty title never clobbers a known title either.
+        reg.upsert("ses_1", "/home/b", "");
+        assertEquals("B", reg.get("ses_1").title);
         // Unknown id is created (agent-only sessions join the registry).
         reg.upsert("ses_2", "/home/c", "C");
         assertEquals(2, reg.list().size());
