@@ -44,8 +44,11 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -55,6 +58,19 @@ import java.util.Set;
  * mirroring {@link TermuxActivity}; backend callbacks are marshalled to
  * the main thread. Launch always creates a fresh session (design §2.1);
  * previous sessions are reached from the sessions sheet.
+ *
+ * <p>Streaming polish (#21): timeline rows are recycled in place per
+ * item id (no full rebuild per chunk, so the StepDotView halo never
+ * restarts per token); the live item shows a cursor, thoughts show
+ * their duration, and running steps tick elapsed seconds.
+ *
+ * <p>Process-death limitation: if the process dies mid-stream, the
+ * in-flight chunk tail is lost (nothing durable holds it). The session
+ * itself survives in the backend: relaunching and loading the session
+ * from the sheet replays its completed history, and the user continues
+ * manually (Continue, or a fresh prompt). No partial output is silently
+ * presented as complete — a stopped/finished row keeps the {@code
+ * is stopped} marking until a new prompt runs.
  */
 public final class HomeActivity extends AppCompatActivity implements ServiceConnection {
 
@@ -70,6 +86,48 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         View cardView;
         boolean answered;
         PendingPermission(String requestId) { this.requestId = requestId; }
+    }
+
+    /** Recycled row views for one timeline slot (single item or a
+     *  shell-activity fold), bound in place on every render. */
+    private static final class ItemViewHolder {
+        View root;
+        TimelineReducer.Item item;
+        // USER / AGENT: root text itself or its bubble.
+        TextView textView;
+        // THOUGHT / shell fold.
+        TextView labelView;
+        TextView chevronView;
+        TextView bodyView;
+        // TOOL.
+        StepDotView dotView;
+        View lineView;
+        TextView titleView;
+        TextView elapsedView;
+        TextView detailView;
+        LinearLayout contentView;
+        View actionRowView;
+    }
+
+    private static final class EarlierFoldHolder {
+        View root;
+        TextView labelView;
+        TextView chevronView;
+        LinearLayout expandedView;
+    }
+
+    /** One render slot: a single item, or a run of shell items folded
+     *  into one summary row (keyed by the run's first item). */
+    private static final class Slot {
+        final String key;
+        final List<TimelineReducer.Item> items;
+        final boolean shell;
+
+        Slot(String key, List<TimelineReducer.Item> items, boolean shell) {
+            this.key = key;
+            this.items = items;
+            this.shell = shell;
+        }
     }
 
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
@@ -96,6 +154,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private final Set<String> mHiddenActionRows = new HashSet<>();
     private final Set<String> mExpandedShells = new HashSet<>();
     private View mKeysExtra;
+
+    // Incremental rendering (#21): one recycled holder per slot key, so
+    // a streamed chunk updates only its own row in place.
+    private final Map<String, ItemViewHolder> mItemViews = new LinkedHashMap<>();
+    private final Map<String, ItemViewHolder> mEarlierViews = new LinkedHashMap<>();
+    private EarlierFoldHolder mEarlierFold;
+    private View mContinueRow;
+    private TextView mContinueButton;
+    private boolean mTickerRunning;
 
     private TextView mSessionsButton;
     private TextView mTitleText;
@@ -184,6 +251,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
     };
 
+    /** ~1s cadence refresh of ticking durations (thought label, running
+     *  step elapsed). Started/stopped by {@link #updateTickerState()};
+     *  callbacks are removed on pause/destroy so nothing leaks. */
+    private final Runnable mElapsedTicker = new Runnable() {
+        @Override public void run() {
+            mTickerRunning = false;
+            if (!mResumed || isFinishing() || isDestroyed()) return;
+            refreshTickingDurations();
+            updateTickerState();
+        }
+    };
+
     private final Runnable mToastRunnable = new Runnable() {
         @Override public void run() {
             if (mToast != null) mToast.setVisibility(View.GONE);
@@ -237,8 +316,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 @Override public void run() {
                     if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
                         mInFlight = false;
-                        mStopped = reason != null
+                        boolean cancelled = reason != null
                             && reason.toLowerCase().contains("cancel");
+                        mStopped = cancelled;
+                        mReducer.onPromptFinished(cancelled);
                         updateComposerState();
                         updateStatusSubline();
                         renderTimeline();
@@ -344,12 +425,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         super.onResume();
         mResumed = true;
         tryRegisterListener();
+        updateTickerState();
     }
 
     @Override
     public void onPause() {
         super.onPause();
         mResumed = false;
+        mMainHandler.removeCallbacks(mElapsedTicker);
+        mTickerRunning = false;
         clearListener();
     }
 
@@ -453,29 +537,50 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void onSendClicked() {
         if (mService == null) return;
         if (mInFlight) {
-            // Stop only requests cancellation; onPromptFinished clears
-            // the in-flight state when the prompt actually ends. The
-            // running step's dot flips to the stopped state immediately,
-            // like the mockup's Stop toggle.
-            if (mActiveSessionId != null) {
-                mService.samuraCancelPrompt(mActiveSessionId);
-            }
-            mStopped = true;
-            renderTimeline();
+            requestStop();
             return;
         }
         if (mActiveSessionId == null) return;
         String text = mInput.getText().toString().trim();
         if (text.isEmpty()) return;
+        sendPromptText(text, true);
+    }
+
+    /** Stop parity (#21, mockup {@code li.now.stopped}): cancel the
+     *  in-flight prompt and flip dot/title/status to the stopped state
+     *  immediately. {@code onPromptFinished} later clears the in-flight
+     *  state (and confirms the stopped latch in the reducer). */
+    private void requestStop() {
+        if (mService != null && mActiveSessionId != null) {
+            mService.samuraCancelPrompt(mActiveSessionId);
+        }
+        mStopped = true;
+        mReducer.markCancelled();
+        updateStatusSubline();
+        renderTimeline();
+    }
+
+    /** Continue after stop (#21): resumes generation in the same
+     *  session with context intact, as an ordinary "Continue" prompt
+     *  through the shared send path (local echo + in-flight lifecycle).
+     *  The draft in the composer is left untouched. */
+    private void onContinueClicked() {
+        if (mService == null || mActiveSessionId == null || mInFlight) return;
+        if (!mReducer.canContinue()) return;
+        sendPromptText("Continue", false);
+    }
+
+    private void sendPromptText(String text, boolean clearInput) {
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
         mStopped = false;
+        mReducer.onPromptStarted();
         mReducer.appendLocalUser(text);
         renderTimeline();
         mInFlight = true;
         updateComposerState();
         updateStatusSubline();
-        mInput.setText("");
+        if (clearInput) mInput.setText("");
         mService.samuraSendPrompt(mActiveSessionId, text);
     }
 
@@ -486,9 +591,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setAlpha(hasSession ? 1f : 0.4f);
         mSendButton.setText(mInFlight ? "\u25a0" : "\u2191");
         mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
+        updateContinueRowState();
     }
 
     private String currentStatusText() {
+        // Mockup parity: Stop flips the status subline to "Stopped"
+        // immediately, even while the cancel is still winding down.
+        if (mStopped) return "Stopped";
         if (mInFlight) return "Working";
         if (!mLastStatus.isEmpty()) return mLastStatus;
         if (mPolling || mActiveSessionId == null) return "Starting session";
@@ -509,9 +618,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         boolean show = title != null && total > 0;
         mSessionHeading.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show) mSessionHeading.setText(title);
-        boolean showSub = show && !mLastStatus.isEmpty();
+        String sub = mStopped ? "Stopped" : mLastStatus;
+        boolean showSub = show && !sub.isEmpty();
         mSessionSub.setVisibility(showSub ? View.VISIBLE : View.GONE);
-        if (showSub) mSessionSub.setText(mLastStatus);
+        if (showSub) mSessionSub.setText(sub);
     }
 
     private String registryTitle(String sessionId) {
@@ -594,19 +704,44 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         return button;
     }
 
+    /**
+     * Incremental timeline render (#21): slots are reconciled against
+     * the recycled holders — new slots create views, changed slots
+     * rebind in place (same StepDotView, so its halo never restarts per
+     * token), vanished slots are removed. Auto-scroll only when the
+     * view was already at the bottom.
+     */
     private void renderTimeline() {
         boolean wasAtBottom = !mScrollView.canScrollVertically(1);
         List<TimelineReducer.Item> items = mReducer.getItems();
         List<TimelineReducer.Item> earlier = mReducer.getEarlierItems();
-        mTimelineContainer.removeAllViews();
         boolean empty = items.isEmpty() && earlier.isEmpty();
         mEmptyState.setVisibility(empty ? View.VISIBLE : View.GONE);
         mTimelineContainer.setVisibility(empty ? View.GONE : View.VISIBLE);
-        if (!earlier.isEmpty()) {
-            mTimelineContainer.addView(buildEarlierFold(earlier, !items.isEmpty()));
+
+        // The Continue row is pinned after the last slot; detach it
+        // while slot indices are reconciled, re-attach at the end.
+        if (mContinueRow == null) mContinueRow = buildContinueRow();
+        if (mContinueRow.getParent() == mTimelineContainer) {
+            mTimelineContainer.removeView(mContinueRow);
         }
-        buildTimelineItems(items, mTimelineContainer, true);
+
+        int offset = 0;
+        if (!earlier.isEmpty()) {
+            bindEarlierFold(earlier, !items.isEmpty());
+            offset = 1;
+        } else if (mEarlierFold != null) {
+            detachView(mEarlierFold.root);
+            mEarlierFold = null;
+            mEarlierViews.clear();
+        }
+        reconcileSlots(mTimelineContainer, buildSlots(items), mItemViews, offset, true);
+        if (mContinueRow != null) {
+            mTimelineContainer.addView(mContinueRow);
+        }
+        updateContinueRowState();
         updateHeadingBlock();
+        updateTickerState();
         if (wasAtBottom && !empty) {
             mScrollView.post(new Runnable() {
                 @Override public void run() {
@@ -617,13 +752,33 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     /** Folded replay history (mockup details/summary): a mute 44dp
-     *  summary row that expands to reveal the load-replay items. */
-    private View buildEarlierFold(List<TimelineReducer.Item> earlier, boolean hasLive) {
+     *  summary row that expands to reveal the load-replay items. The
+     *  fold (and its child rows) are recycled like the live timeline. */
+    private void bindEarlierFold(List<TimelineReducer.Item> earlier, boolean hasLive) {
+        if (mEarlierFold == null) {
+            mEarlierFold = createEarlierFold();
+        }
+        EarlierFoldHolder fold = mEarlierFold;
+        setTextIfChanged(fold.labelView, "Earlier: " + earlier.size() + " updates");
+        fold.expandedView.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
+        setTextIfChanged(fold.chevronView, mEarlierExpanded ? "\u2304" : "\u203a");
+        reconcileSlots(fold.expandedView, buildSlots(earlier), mEarlierViews, 0, !hasLive);
+        // Move only when misplaced: detach/attach would restart dots.
+        if (fold.root.getParent() != mTimelineContainer
+                || mTimelineContainer.indexOfChild(fold.root) != 0) {
+            detachView(fold.root);
+            mTimelineContainer.addView(fold.root, 0);
+        }
+    }
+
+    private EarlierFoldHolder createEarlierFold() {
+        final EarlierFoldHolder fold = new EarlierFoldHolder();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setClipChildren(false);
         column.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        fold.root = column;
 
         LinearLayout summary = new LinearLayout(this);
         summary.setOrientation(LinearLayout.HORIZONTAL);
@@ -634,41 +789,55 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         summary.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView label = makeText("Earlier: " + earlier.size() + " updates", 14f, mMuteColor);
-        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+        fold.labelView = makeText("", 14f, mMuteColor);
+        fold.labelView.setLayoutParams(new LinearLayout.LayoutParams(0,
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        summary.addView(label);
+        summary.addView(fold.labelView);
 
-        final TextView chevron = makeText(mEarlierExpanded ? "\u2304" : "\u203a", 18f, mMuteColor);
-        chevron.setGravity(Gravity.CENTER);
-        chevron.setMinimumWidth(dp(44));
-        chevron.setMinimumHeight(dp(44));
-        summary.addView(chevron);
+        fold.chevronView = makeText("\u203a", 18f, mMuteColor);
+        fold.chevronView.setGravity(Gravity.CENTER);
+        fold.chevronView.setMinimumWidth(dp(44));
+        fold.chevronView.setMinimumHeight(dp(44));
+        summary.addView(fold.chevronView);
         column.addView(summary);
 
-        final LinearLayout expandedItems = new LinearLayout(this);
-        expandedItems.setOrientation(LinearLayout.VERTICAL);
-        expandedItems.setClipChildren(false);
-        expandedItems.setLayoutParams(new LinearLayout.LayoutParams(
+        fold.expandedView = new LinearLayout(this);
+        fold.expandedView.setOrientation(LinearLayout.VERTICAL);
+        fold.expandedView.setClipChildren(false);
+        fold.expandedView.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
-        buildTimelineItems(earlier, expandedItems, !hasLive);
-        column.addView(expandedItems);
+        fold.expandedView.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
+        column.addView(fold.expandedView);
 
         summary.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 mEarlierExpanded = !mEarlierExpanded;
-                expandedItems.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
-                chevron.setText(mEarlierExpanded ? "\u2304" : "\u203a");
+                fold.expandedView.setVisibility(
+                    mEarlierExpanded ? View.VISIBLE : View.GONE);
+                fold.chevronView.setText(mEarlierExpanded ? "\u2304" : "\u203a");
             }
         });
-        return column;
+        return fold;
     }
 
-    /** Renders a timeline list, collapsing consecutive execute-kind
-     *  tool items into one "Shell activity" fold (mockup.html:127). */
-    private void buildTimelineItems(List<TimelineReducer.Item> items,
-                                    LinearLayout parent, boolean markLastOverall) {
+    private static void detachView(View view) {
+        if (view == null) return;
+        ViewGroup parent = (ViewGroup) view.getParent();
+        if (parent != null) parent.removeView(view);
+    }
+
+    private static void setTextIfChanged(TextView view, String text) {
+        if (view == null) return;
+        String next = text == null ? "" : text;
+        CharSequence current = view.getText();
+        if (current == null || !next.contentEquals(current)) view.setText(next);
+    }
+
+    /** Groups items into render slots, collapsing consecutive
+     *  execute-kind tool items into one "Shell activity" fold
+     *  (mockup.html:127). */
+    private List<Slot> buildSlots(List<TimelineReducer.Item> items) {
+        List<Slot> slots = new ArrayList<>();
         int i = 0;
         while (i < items.size()) {
             TimelineReducer.Item item = items.get(i);
@@ -678,10 +847,62 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     run.add(items.get(i));
                     i++;
                 }
-                parent.addView(buildShellFold(run));
+                slots.add(new Slot("SHELL:" + itemKey(run.get(0)), run, true));
             } else {
-                parent.addView(buildItemView(item, markLastOverall && i == items.size() - 1));
+                List<TimelineReducer.Item> single = new ArrayList<>();
+                single.add(item);
+                slots.add(new Slot(itemKey(item), single, false));
                 i++;
+            }
+        }
+        return slots;
+    }
+
+    private String itemKey(TimelineReducer.Item item) {
+        if (item.id != null && !item.id.isEmpty()) return item.kind.name() + ":" + item.id;
+        return item.kind.name() + "-" + System.identityHashCode(item);
+    }
+
+    /**
+     * Reconciles {@code slots} into {@code parent} against the recycled
+     * holders in {@code cache}: stale holders are pruned first, then
+     * each slot is bound in place and moved only if its position
+     * actually changed (so unchanged rows, and their dot halos, are
+     * never detached/reattached). {@code offset} reserves leading
+     * non-slot children (the Earlier fold in the live container).
+     * {@code lastIsFinal} marks the last slot item as the overall last
+     * timeline row (its rail line is hidden).
+     */
+    private void reconcileSlots(LinearLayout parent, List<Slot> slots,
+                                Map<String, ItemViewHolder> cache,
+                                int offset, boolean lastIsFinal) {
+        Set<String> desired = new HashSet<>();
+        for (Slot slot : slots) desired.add(slot.key);
+        Iterator<Map.Entry<String, ItemViewHolder>> it = cache.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, ItemViewHolder> entry = it.next();
+            if (!desired.contains(entry.getKey())) {
+                detachView(entry.getValue().root);
+                it.remove();
+            }
+        }
+        for (int i = 0; i < slots.size(); i++) {
+            Slot slot = slots.get(i);
+            ItemViewHolder holder = cache.get(slot.key);
+            if (holder == null) {
+                holder = createHolder(slot);
+                cache.put(slot.key, holder);
+            }
+            boolean isLast = lastIsFinal && i == slots.size() - 1;
+            bindHolder(holder, slot, isLast);
+            int target = offset + i;
+            int childCount = parent.getChildCount();
+            if (holder.root.getParent() != parent) {
+                detachView(holder.root);
+                parent.addView(holder.root, Math.min(target, childCount));
+            } else if (parent.indexOfChild(holder.root) != target) {
+                parent.removeView(holder.root);
+                parent.addView(holder.root, Math.min(target, parent.getChildCount()));
             }
         }
     }
@@ -698,12 +919,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     /** Shell-activity fold: mute summary row expanding to mono
      *  command/output lines on the raised block. */
-    private View buildShellFold(List<TimelineReducer.Item> run) {
+    private ItemViewHolder createShellHolder(final Slot slot) {
+        final ItemViewHolder holder = new ItemViewHolder();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setClipChildren(false);
         column.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        holder.root = column;
 
         LinearLayout summary = new LinearLayout(this);
         summary.setOrientation(LinearLayout.HORIZONTAL);
@@ -714,40 +937,29 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         summary.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView label = makeText("Shell activity", 14f, mMuteColor);
-        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+        holder.labelView = makeText("Shell activity", 14f, mMuteColor);
+        holder.labelView.setLayoutParams(new LinearLayout.LayoutParams(0,
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        summary.addView(label);
+        summary.addView(holder.labelView);
 
-        final TimelineReducer.Item first = run.get(0);
-        final String key = shellKey(first);
-        final boolean expanded = mExpandedShells.contains(key);
-        final TextView chevron = makeText(expanded ? "\u2304" : "\u203a", 18f, mMuteColor);
-        chevron.setGravity(Gravity.CENTER);
-        chevron.setMinimumWidth(dp(44));
-        chevron.setMinimumHeight(dp(44));
-        summary.addView(chevron);
+        final String key = shellKey(slot.items.get(0));
+        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
+        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView.setMinimumWidth(dp(44));
+        holder.chevronView.setMinimumHeight(dp(44));
+        summary.addView(holder.chevronView);
         column.addView(summary);
 
-        StringBuilder lines = new StringBuilder();
-        for (TimelineReducer.Item item : run) {
-            String title = !nullToEmpty(item.title).isEmpty() ? item.title
-                : (!nullToEmpty(item.toolName).isEmpty() ? item.toolName : "shell");
-            if (lines.length() > 0) lines.append('\n');
-            lines.append("$ ").append(title);
-            String output = nullToEmpty(item.body).trim();
-            if (!output.isEmpty()) lines.append('\n').append(output);
-        }
-        final TextView body = makeText(lines.toString(), 12f, mInkColor);
-        body.setTypeface(Typeface.MONOSPACE);
-        body.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
-        body.setPadding(dp(12), dp(12), dp(12), dp(12));
+        holder.bodyView = makeText("", 12f, mInkColor);
+        holder.bodyView.setTypeface(Typeface.MONOSPACE);
+        holder.bodyView.setBackground(
+            ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        holder.bodyView.setPadding(dp(12), dp(12), dp(12), dp(12));
         LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bodyParams.setMargins(0, 0, 0, dp(8));
-        body.setLayoutParams(bodyParams);
-        body.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        column.addView(body);
+        holder.bodyView.setLayoutParams(bodyParams);
+        column.addView(holder.bodyView);
 
         summary.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -757,66 +969,118 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 } else {
                     mExpandedShells.remove(key);
                 }
-                body.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
-                chevron.setText(nowExpanded ? "\u2304" : "\u203a");
+                holder.bodyView.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
+                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
             }
         });
-        return column;
+        return holder;
     }
 
-    private View buildItemView(TimelineReducer.Item item, boolean isLast) {
+    private void bindShellHolder(ItemViewHolder holder, Slot slot) {
+        holder.item = slot.items.get(0);
+        StringBuilder lines = new StringBuilder();
+        for (TimelineReducer.Item item : slot.items) {
+            String title = !nullToEmpty(item.title).isEmpty() ? item.title
+                : (!nullToEmpty(item.toolName).isEmpty() ? item.toolName : "shell");
+            if (lines.length() > 0) lines.append('\n');
+            lines.append("$ ").append(title);
+            String output = nullToEmpty(item.body).trim();
+            if (!output.isEmpty()) lines.append('\n').append(output);
+        }
+        setTextIfChanged(holder.bodyView, lines.toString());
+        boolean expanded = mExpandedShells.contains(shellKey(slot.items.get(0)));
+        holder.bodyView.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+    }
+
+    private ItemViewHolder createHolder(Slot slot) {
+        if (slot.shell) return createShellHolder(slot);
+        TimelineReducer.Item item = slot.items.get(0);
         switch (item.kind) {
             case USER:
-                return buildUserView(item);
+                return createUserHolder();
             case AGENT:
-                return buildAgentView(item);
+                return createAgentHolder();
             case THOUGHT:
-                return buildThoughtView(item);
+                return createThoughtHolder(item);
             case TOOL:
             default:
-                return buildToolView(item, isLast);
+                return createToolHolder();
         }
     }
 
-    private View buildUserView(TimelineReducer.Item item) {
+    private void bindHolder(ItemViewHolder holder, Slot slot, boolean isLast) {
+        if (slot.shell) {
+            bindShellHolder(holder, slot);
+            return;
+        }
+        TimelineReducer.Item item = slot.items.get(0);
+        switch (item.kind) {
+            case USER:
+                holder.item = item;
+                setTextIfChanged(holder.textView, nullToEmpty(item.body));
+                break;
+            case AGENT:
+                holder.item = item;
+                setTextIfChanged(holder.textView, mReducer.displayBody(item));
+                break;
+            case THOUGHT:
+                bindThoughtHolder(holder, item);
+                break;
+            case TOOL:
+            default:
+                bindToolHolder(holder, item, isLast);
+                break;
+        }
+    }
+
+    private ItemViewHolder createUserHolder() {
+        ItemViewHolder holder = new ItemViewHolder();
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.END);
         row.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         row.setPadding(0, dp(8), 0, dp(8));
+        holder.root = row;
 
-        TextView bubble = makeText(nullToEmpty(item.body), 14f, mInkColor);
-        bubble.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sent_background));
-        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+        holder.textView = makeText("", 14f, mInkColor);
+        holder.textView.setBackground(
+            ContextCompat.getDrawable(this, R.drawable.home_sent_background));
+        holder.textView.setPadding(dp(14), dp(10), dp(14), dp(10));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.gravity = Gravity.END;
         params.setMargins(dp(40), 0, 0, 0);
-        bubble.setLayoutParams(params);
-        row.addView(bubble);
-        return row;
+        holder.textView.setLayoutParams(params);
+        row.addView(holder.textView);
+        return holder;
     }
 
-    private View buildAgentView(TimelineReducer.Item item) {
-        TextView text = makeText(nullToEmpty(item.body), 15f, mInkColor);
-        text.setLayoutParams(new LinearLayout.LayoutParams(
+    private ItemViewHolder createAgentHolder() {
+        ItemViewHolder holder = new ItemViewHolder();
+        holder.textView = makeText("", 15f, mInkColor);
+        holder.textView.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        text.setPadding(0, dp(2), 0, dp(14));
-        return text;
+        holder.textView.setPadding(0, dp(2), 0, dp(14));
+        holder.root = holder.textView;
+        return holder;
     }
 
-    private View buildThoughtView(final TimelineReducer.Item item) {
+    private ItemViewHolder createThoughtHolder(TimelineReducer.Item item) {
+        final ItemViewHolder holder = new ItemViewHolder();
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         column.setPadding(0, dp(4), 0, dp(10));
+        holder.root = column;
 
         final String key = thoughtKey(item);
-        final boolean expanded = mExpandedThoughts.contains(key);
 
         // Details/summary row: 44dp mute label, chevron pinned right.
+        // Collapsed by default (mockup details), label carries the
+        // thought duration once timed ("Thought · 4s").
         LinearLayout summary = new LinearLayout(this);
         summary.setOrientation(LinearLayout.HORIZONTAL);
         summary.setGravity(Gravity.CENTER_VERTICAL);
@@ -826,30 +1090,31 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         summary.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView label = makeText("Thought", 14f, mMuteColor);
-        label.setLayoutParams(new LinearLayout.LayoutParams(0,
+        holder.labelView = makeText("Thought", 14f, mMuteColor);
+        holder.labelView.setLayoutParams(new LinearLayout.LayoutParams(0,
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        summary.addView(label);
+        summary.addView(holder.labelView);
 
-        final TextView chevron = makeText(expanded ? "\u2304" : "\u203a", 18f, mMuteColor);
-        chevron.setGravity(Gravity.CENTER);
-        chevron.setMinimumWidth(dp(44));
-        chevron.setMinimumHeight(dp(44));
-        summary.addView(chevron);
+        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
+        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView.setMinimumWidth(dp(44));
+        holder.chevronView.setMinimumHeight(dp(44));
+        summary.addView(holder.chevronView);
         column.addView(summary);
 
         // Expanded body follows the mockup pre block: raised, 12dp
         // radius, 12dp padding, mono 12sp.
-        final TextView body = makeText(nullToEmpty(item.body), 12f, mInkColor);
-        body.setTypeface(Typeface.MONOSPACE);
-        body.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
-        body.setPadding(dp(12), dp(12), dp(12), dp(12));
+        holder.bodyView = makeText("", 12f, mInkColor);
+        holder.bodyView.setTypeface(Typeface.MONOSPACE);
+        holder.bodyView.setBackground(
+            ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        holder.bodyView.setPadding(dp(12), dp(12), dp(12), dp(12));
         LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bodyParams.setMargins(0, 0, 0, dp(8));
-        body.setLayoutParams(bodyParams);
-        body.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        column.addView(body);
+        holder.bodyView.setLayoutParams(bodyParams);
+        holder.bodyView.setVisibility(View.GONE);
+        column.addView(holder.bodyView);
 
         summary.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -859,11 +1124,27 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 } else {
                     mExpandedThoughts.remove(key);
                 }
-                body.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
-                chevron.setText(nowExpanded ? "\u2304" : "\u203a");
+                holder.bodyView.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
+                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
             }
         });
-        return column;
+        return holder;
+    }
+
+    private void bindThoughtHolder(ItemViewHolder holder, TimelineReducer.Item item) {
+        holder.item = item;
+        setTextIfChanged(holder.labelView, thoughtLabel(item, System.currentTimeMillis()));
+        setTextIfChanged(holder.bodyView, mReducer.displayBody(item));
+        boolean expanded = mExpandedThoughts.contains(thoughtKey(item));
+        holder.bodyView.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+    }
+
+    private String thoughtLabel(TimelineReducer.Item item, long nowMs) {
+        if (item.hasDuration()) {
+            return "Thought \u00b7 " + TimelineReducer.formatDuration(item.durationMs(nowMs));
+        }
+        return "Thought";
     }
 
     private String thoughtKey(TimelineReducer.Item item) {
@@ -871,35 +1152,35 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         return "thought-" + System.identityHashCode(item);
     }
 
-    private View buildToolView(TimelineReducer.Item item, boolean isLast) {
+    private ItemViewHolder createToolHolder() {
+        final ItemViewHolder holder = new ItemViewHolder();
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
         row.setClipChildren(false);
+        holder.root = row;
+
         FrameLayout rail = new FrameLayout(this);
         rail.setClipChildren(false);
         rail.setLayoutParams(new LinearLayout.LayoutParams(dp(30),
             ViewGroup.LayoutParams.MATCH_PARENT));
 
-        View line = new View(this);
-        line.setBackgroundColor(mLineColor);
-        line.setVisibility(isLast ? View.GONE : View.VISIBLE);
+        holder.lineView = new View(this);
+        holder.lineView.setBackgroundColor(mLineColor);
         FrameLayout.LayoutParams lineParams = new FrameLayout.LayoutParams(dp(1),
             ViewGroup.LayoutParams.MATCH_PARENT);
         lineParams.gravity = Gravity.LEFT | Gravity.TOP;
         lineParams.setMargins(dp(9), dp(22), 0, 0);
-        line.setLayoutParams(lineParams);
-        rail.addView(line);
+        holder.lineView.setLayoutParams(lineParams);
+        rail.addView(holder.lineView);
 
-        StepDotView dot = new StepDotView(this);
-        dot.setState(dotStateFor(item.status));
+        holder.dotView = new StepDotView(this);
         FrameLayout.LayoutParams dotParams = new FrameLayout.LayoutParams(dp(37), dp(26));
         dotParams.gravity = Gravity.LEFT | Gravity.TOP;
         dotParams.setMargins(-dp(7), -dp(1), 0, 0);
-        dot.setLayoutParams(dotParams);
-        rail.addView(dot);
+        holder.dotView.setLayoutParams(dotParams);
+        rail.addView(holder.dotView);
         row.addView(rail);
 
         LinearLayout content = new LinearLayout(this);
@@ -908,44 +1189,99 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         content.setLayoutParams(contentParams);
         content.setPadding(0, 0, 0, dp(22));
+        holder.contentView = content;
+
+        // Fixed child order (title, elapsed, body, detail, actions);
+        // optional rows start GONE and are shown/hidden by bind.
+        holder.titleView = makeText("", 15f, mInkColor);
+        holder.titleView.setTypeface(MEDIUM);
+        holder.titleView.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        content.addView(holder.titleView);
+
+        holder.elapsedView = makeText("", 12f, mMuteColor);
+        LinearLayout.LayoutParams elapsedParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elapsedParams.setMargins(0, dp(2), 0, 0);
+        holder.elapsedView.setLayoutParams(elapsedParams);
+        holder.elapsedView.setVisibility(View.GONE);
+        content.addView(holder.elapsedView);
+
+        holder.bodyView = makeText("", 13.5f, mMuteColor);
+        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bodyParams.setMargins(0, dp(2), 0, 0);
+        holder.bodyView.setLayoutParams(bodyParams);
+        holder.bodyView.setVisibility(View.GONE);
+        content.addView(holder.bodyView);
+
+        holder.detailView = makeText("", 12f, mInkColor);
+        holder.detailView.setTypeface(Typeface.MONOSPACE);
+        holder.detailView.setBackground(
+            ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        holder.detailView.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailParams.setMargins(0, dp(8), 0, 0);
+        holder.detailView.setLayoutParams(detailParams);
+        holder.detailView.setVisibility(View.GONE);
+        content.addView(holder.detailView);
+
+        row.addView(content);
+        return holder;
+    }
+
+    private void bindToolHolder(ItemViewHolder holder, TimelineReducer.Item item,
+                                boolean isLast) {
+        holder.item = item;
+        holder.lineView.setVisibility(isLast ? View.GONE : View.VISIBLE);
+        // setState is a no-op for an unchanged state, so rebinding the
+        // same running row never restarts the breathing halo.
+        holder.dotView.setState(dotStateFor(item.status));
 
         String title = !nullToEmpty(item.title).isEmpty() ? item.title
             : (!nullToEmpty(item.toolName).isEmpty() ? item.toolName : "Tool");
-        TextView titleView = makeText(title, 15f, mInkColor);
-        titleView.setTypeface(MEDIUM);
-        titleView.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        content.addView(titleView);
-
-        if (!nullToEmpty(item.body).isEmpty()) {
-            TextView bodyView = makeText(item.body, 13.5f, mMuteColor);
-            LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            bodyParams.setMargins(0, dp(2), 0, 0);
-            bodyView.setLayoutParams(bodyParams);
-            content.addView(bodyView);
+        // Mockup parity: the live step title flips to "... is stopped".
+        if (mStopped && item.status == TimelineReducer.Status.RUNNING) {
+            title = title + " is stopped";
         }
+        setTextIfChanged(holder.titleView, title);
 
-        if (!nullToEmpty(item.detail).isEmpty()) {
-            TextView detailView = makeText(item.detail, 12f, mInkColor);
-            detailView.setTypeface(Typeface.MONOSPACE);
-            detailView.setBackground(
-                ContextCompat.getDrawable(this, R.drawable.home_detail_background));
-            detailView.setPadding(dp(12), dp(12), dp(12), dp(12));
-            LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            detailParams.setMargins(0, dp(8), 0, 0);
-            detailView.setLayoutParams(detailParams);
-            content.addView(detailView);
+        bindElapsed(holder.elapsedView, item, System.currentTimeMillis());
+
+        String body = nullToEmpty(item.body);
+        setTextIfChanged(holder.bodyView, body);
+        holder.bodyView.setVisibility(body.isEmpty() ? View.GONE : View.VISIBLE);
+
+        String detail = nullToEmpty(item.detail);
+        setTextIfChanged(holder.detailView, detail);
+        holder.detailView.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
+
+        boolean showActions = item.status == TimelineReducer.Status.RUNNING
+            && mInFlight && !mStopped
+            && !mHiddenActionRows.contains(actionRowKey(item));
+        if (showActions && holder.actionRowView == null) {
+            holder.actionRowView = buildActionRow(item);
+            holder.contentView.addView(holder.actionRowView);
+        } else if (!showActions && holder.actionRowView != null) {
+            detachView(holder.actionRowView);
+            holder.actionRowView = null;
         }
+    }
 
-        if (item.status == TimelineReducer.Status.RUNNING && mInFlight
-                && !mHiddenActionRows.contains(actionRowKey(item))) {
-            content.addView(buildActionRow(item));
+    /** Elapsed label for a tool row: ticking while pending/running,
+     *  frozen at its final duration afterwards; hidden when untimed. */
+    private void bindElapsed(TextView elapsedView, TimelineReducer.Item item, long nowMs) {
+        boolean timed = item.hasDuration()
+            && (item.status == TimelineReducer.Status.PENDING
+                || item.status == TimelineReducer.Status.RUNNING
+                || item.status == TimelineReducer.Status.DONE
+                || item.status == TimelineReducer.Status.FAILED);
+        elapsedView.setVisibility(timed ? View.VISIBLE : View.GONE);
+        if (timed) {
+            setTextIfChanged(elapsedView,
+                TimelineReducer.formatDuration(item.durationMs(nowMs)));
         }
-
-        row.addView(content);
-        return row;
     }
 
     /** Mockup dot classes: done/bad filled, part half-clay for pending,
@@ -972,7 +1308,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     /** Live-step actions (mockup .acts): background collapses the row
-     *  locally; Stop cancels the prompt (dot flips via mStopped). */
+     *  locally with toast feedback; Stop cancels the prompt (dot, title
+     *  and status flip via {@link #requestStop()}). */
     private View buildActionRow(final TimelineReducer.Item item) {
         LinearLayout acts = new LinearLayout(this);
         acts.setOrientation(LinearLayout.HORIZONTAL);
@@ -990,7 +1327,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         background.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 mHiddenActionRows.add(actionRowKey(item));
-                renderTimeline();
+                View acts = (View) v.getParent();
+                if (acts != null) acts.setVisibility(View.GONE);
+                showToast("Moved to background");
             }
         });
         acts.addView(background);
@@ -1001,11 +1340,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         stop.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (mService != null && mActiveSessionId != null) {
-                    mService.samuraCancelPrompt(mActiveSessionId);
-                }
-                mStopped = true;
-                renderTimeline();
+                requestStop();
             }
         });
         acts.addView(stop);
@@ -1320,8 +1655,91 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         startPollForNewSession(previous);
     }
 
+    /** Continue pill row, pinned under the last timeline item so it
+     *  sits next to the partial output it resumes (same pill idiom as
+     *  the mockup .acts row). Shown only in the reducer's stopped,
+     *  finished state with a live session; see {@link #onContinueClicked()}. */
+    private View buildContinueRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.setMargins(0, dp(6), 0, dp(22));
+        row.setLayoutParams(rowParams);
+        row.setVisibility(View.GONE);
+
+        mContinueButton = makeText("Continue", 14f, mInkColor);
+        styleActionPill(mContinueButton);
+        mContinueButton.setContentDescription("Continue");
+        mContinueButton.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mContinueButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onContinueClicked(); }
+        });
+        row.addView(mContinueButton);
+        return row;
+    }
+
+    private void updateContinueRowState() {
+        if (mContinueRow == null || mContinueButton == null) return;
+        boolean show = mReducer.canContinue()
+            && mActiveSessionId != null && mService != null;
+        mContinueRow.setVisibility(show ? View.VISIBLE : View.GONE);
+        boolean enabled = show && !mInFlight;
+        mContinueButton.setEnabled(enabled);
+        mContinueButton.setAlpha(enabled ? 1f : 0.4f);
+    }
+
+    private boolean needsTicker() {
+        return needsTickerIn(mItemViews) || needsTickerIn(mEarlierViews);
+    }
+
+    private boolean needsTickerIn(Map<String, ItemViewHolder> cache) {
+        for (ItemViewHolder holder : cache.values()) {
+            TimelineReducer.Item item = holder.item;
+            if (item == null || !item.hasDuration() || item.endedMs > 0) continue;
+            if (item.kind == TimelineReducer.Kind.THOUGHT && item.streaming) return true;
+            if (item.kind == TimelineReducer.Kind.TOOL && holder.elapsedView != null
+                    && (item.status == TimelineReducer.Status.RUNNING
+                        || item.status == TimelineReducer.Status.PENDING)) return true;
+        }
+        return false;
+    }
+
+    private void updateTickerState() {
+        if (mTickerRunning || !mResumed || isFinishing() || isDestroyed()) return;
+        if (!needsTicker()) return;
+        mTickerRunning = true;
+        mMainHandler.postDelayed(mElapsedTicker, 1000);
+    }
+
+    private void refreshTickingDurations() {
+        refreshTickingIn(mItemViews);
+        refreshTickingIn(mEarlierViews);
+    }
+
+    private void refreshTickingIn(Map<String, ItemViewHolder> cache) {
+        long now = System.currentTimeMillis();
+        for (ItemViewHolder holder : cache.values()) {
+            TimelineReducer.Item item = holder.item;
+            if (item == null) continue;
+            if (item.kind == TimelineReducer.Kind.THOUGHT && holder.labelView != null) {
+                setTextIfChanged(holder.labelView, thoughtLabel(item, now));
+            } else if (item.kind == TimelineReducer.Kind.TOOL
+                    && holder.elapsedView != null) {
+                bindElapsed(holder.elapsedView, item, now);
+            }
+        }
+    }
+
     private void resetTimelineState() {
         mReducer.reset();
+        mMainHandler.removeCallbacks(mElapsedTicker);
+        mTickerRunning = false;
+        mItemViews.clear();
+        mEarlierViews.clear();
+        mEarlierFold = null;
+        if (mTimelineContainer != null) mTimelineContainer.removeAllViews();
         clearPermissionCards();
         mExpandedThoughts.clear();
         mHiddenActionRows.clear();
