@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -218,6 +219,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // a switch target (see ActiveSessionGuard). Cleared on switch,
     // on delete failure, and when consumed.
     private String mPendingDeleteSessionId;
+    // True after a delete-caused reset to a backend with no active
+    // session: the subline stays "No session" (not "Starting
+    // session") and no poll churns for a session that will never
+    // arrive. Cleared on explicit new/switch and on poll adoption.
+    private boolean mIntentionallyNoSession;
     private ViewGroup mScrollContent;
     private TextView mSessionHeading;
     private TextView mSessionSub;
@@ -247,6 +253,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mActiveSessionId, current, mPollPreviousId)) {
                 mActiveSessionId = current;
                 mPolling = false;
+                mIntentionallyNoSession = false;
                 // Anything streamed in while the active id was unknown
                 // may belong to the previous session: start clean.
                 resetTimelineState();
@@ -457,11 +464,24 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         resetTimelineState();
                         mActiveSessionId = null;
                         mPollSuccessToast = null;
+                        if (backendActive == null) {
+                            // Intentionally session-less: the deleted
+                            // active session is not replaced (backend
+                            // suppression). No poll churn — composer
+                            // stays disabled, empty state shows, and
+                            // the subline reads "No session" until an
+                            // explicit new/switch clears the flag.
+                            mIntentionallyNoSession = true;
+                            mPolling = false;
+                            mMainHandler.removeCallbacks(mPollRunnable);
+                        }
                         updateHeaderTitle();
                         updateComposerState();
                         updateStatusSubline();
                         updateConfigChips();
-                        startPollForNewSession(active);
+                        if (backendActive != null) {
+                            startPollForNewSession(active);
+                        }
                     }
                 }
             });
@@ -862,6 +882,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      *  The session is captured at show time and re-checked on click: a
      *  stale picker can never switch the now-active session. Selecting
      *  the current value just dismisses. */
+    /** Transparent sheet window plus the samura_bg rounded container,
+     *  so the material default (white) window/container corners never
+     *  show. Content roots must stay transparent — only the container
+     *  drawable paints. Call after setContentView, before show. */
+    private void styleSheet(BottomSheetDialog dialog) {
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+        View sheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
+        if (sheet != null) sheet.setBackgroundResource(R.drawable.sheet_background);
+    }
+
     private void showConfigPicker(final String configId) {
         if (mService == null || mActiveSessionId == null || mPendingConfig != null) return;
         final String pickerSessionId = mActiveSessionId;
@@ -879,8 +911,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         });
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setBackground(
-            ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
+
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
 
         String headingText = option.name != null && !option.name.isEmpty()
@@ -907,6 +938,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         content.addView(list);
 
         dialog.setContentView(content);
+        styleSheet(dialog);
         dialog.show();
     }
 
@@ -1017,6 +1049,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // immediately, even while the cancel is still winding down.
         if (mStopped) return "Stopped";
         if (mInFlight) return "Working";
+        if (mIntentionallyNoSession && mActiveSessionId == null) return "No session";
         if (!mLastStatus.isEmpty()) return mLastStatus;
         if (mPolling || mActiveSessionId == null) return "Starting session";
         return "Idle";
@@ -2005,9 +2038,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         content.addView(newButton);
 
         ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
         scrollView.addView(content);
         dialog.setContentView(scrollView);
+        styleSheet(dialog);
         dialog.show();
         // Refresh on open: the rows above are the cached snapshot;
         // onAgentSessionsRefreshed rebuilds them once the agent's
@@ -2132,9 +2165,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // >=44dp touch target inside the >=58dp row. Clickable
             // children consume their own taps, so the row's switch
             // listener never fires. The sheet stays open: success
-            // rebuilds the rows without the entry (and, for the
-            // active session, the backend's fresh session takes over
-            // via the poll in onAgentSessionsRefreshed); failure
+            // rebuilds the rows without the entry (for the active
+            // session the screen goes session-less — no replacement
+            // is created, see onAgentSessionsRefreshed); failure
             // rebuilds them re-enabled via the onStatus hook.
             TextView deleteButton = makeText("Delete", 13f, mBadColor);
             deleteButton.setTypeface(MEDIUM);
@@ -2186,6 +2219,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mPolling = false;
         mPollSuccessToast = null;
         mPendingDeleteSessionId = null;
+        mIntentionallyNoSession = false;
         mMainHandler.removeCallbacks(mPollRunnable);
         resetTimelineState();
         mActiveSessionId = sessionId;
@@ -2206,6 +2240,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void startNewSessionFromSheet() {
         if (mService == null) return;
         mPendingDeleteSessionId = null;
+        mIntentionallyNoSession = false;
         String previous = mService.getActiveSamuraSessionId();
         resetTimelineState();
         mActiveSessionId = null;
@@ -2339,7 +2374,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         final BottomSheetDialog dialog = new BottomSheetDialog(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setBackground(ContextCompat.getDrawable(this, R.drawable.home_sheet_background));
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
 
         // Title/bar/text are filled by updateContextSheet() from the
@@ -2387,6 +2421,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         });
 
         dialog.setContentView(content);
+        styleSheet(dialog);
         updateContextSheet();
         dialog.show();
     }
