@@ -58,6 +58,7 @@ import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BottomStick;
 import com.termux.app.home.ConfigChips;
+import com.termux.app.home.MarkdownListMarker;
 import com.termux.app.home.MarkdownParser;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.RingView;
@@ -1947,11 +1948,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         SpannableStringBuilder sb = new SpannableStringBuilder();
         String prefix = "";
         if (segment.kind == MarkdownParser.SegmentKind.LIST_ITEM) {
-            prefix = segment.task
-                    ? (segment.checked ? "\u2611  " : "\u2610  ")
-                    : segment.ordered
-                            ? segment.number + ".  "
-                            : "\u2022  ";
+            prefix = MarkdownListMarker.prefix(segment.task,
+                    segment.checked, segment.ordered, segment.number);
             int markerStart = sb.length();
             sb.append(prefix);
             sb.setSpan(new ForegroundColorSpan(
@@ -1960,16 +1958,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         boolean hasLink = appendMarkdownSpans(sb, segment.spans);
         if (!prefix.isEmpty()) {
-            // True hanging indent (#28 fix loop 1): the negative
-            // first-line margin pulls the marker line back to the
-            // text edge while wrapped lines keep the full marker
-            // indent, aligning continuations under the item text.
-            // (Standard(0, markerWidth) indented everything by the
-            // marker width, wraps included, aligning them under
-            // the bullet instead.)
+            // True hanging indent (#39; geometry in MarkdownListMarker):
+            // LeadingMarginSpan shifts a line's start right by its
+            // margin from the view's left edge (first line vs. rest).
+            // Standard(0, markerWidth) puts the marker at the edge --
+            // visible -- with the item text right after it at
+            // markerWidth, and indents wrapped lines by markerWidth so
+            // they align under the item text. The previous
+            // Standard(-markerWidth, markerWidth) shifted the first
+            // line markerWidth left of the edge, clipping the whole
+            // marker (zero left padding here) -- bullets, numbers and
+            // task glyphs were invisible.
             int markerWidth = Math.round(view.getPaint().measureText(prefix));
             if (markerWidth > 0 && sb.length() > 0) {
-                sb.setSpan(new LeadingMarginSpan.Standard(-markerWidth, markerWidth),
+                sb.setSpan(new LeadingMarginSpan.Standard(
+                                MarkdownListMarker.firstLineMarginPx(markerWidth),
+                                MarkdownListMarker.restLineMarginPx(markerWidth)),
                         0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
         }
