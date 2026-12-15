@@ -63,6 +63,21 @@ public final class SamuraBackend {
      */
     static final long[] DEFAULT_TITLE_REFRESH_DELAYS_MS = {2000L, 10000L};
 
+    /**
+     * Bounded delays for the during-prompt title refresh (#40): the
+     * same session/list attempts, but scheduled shortly after prompt
+     * START instead of after completion, so a semantic title the
+     * agent assigns mid-generation reaches the header/heading while
+     * the prompt is still in flight — the finish-time attempts above
+     * stay as the backstop. Two attempts per prompt, measured from
+     * prompt start, keep the extra list traffic bounded (never
+     * per-chunk); a semantic title landing stops later attempts (see
+     * {@code hasSemanticTitleLocked}). Tests override
+     * {@link #titleRefreshInFlightDelaysMs} with short delays.
+     */
+    static final long[] DEFAULT_TITLE_REFRESH_IN_FLIGHT_DELAYS_MS =
+            {3000L, 12000L};
+
     /** Seam over {@link BinaryProvisioner} (fake in tests). */
     public interface BinaryPort {
         BinaryProvisioner.Result ensureInstalled();
@@ -133,6 +148,14 @@ public final class SamuraBackend {
      * ones. Read under {@code lock} at schedule time.
      */
     long[] titleRefreshDelaysMs = DEFAULT_TITLE_REFRESH_DELAYS_MS.clone();
+    /**
+     * During-prompt (#40) title-refresh delays, measured from prompt
+     * start; package-visible for tests like
+     * {@link #titleRefreshDelaysMs}. Read under {@code lock} at
+     * schedule time.
+     */
+    long[] titleRefreshInFlightDelaysMs =
+            DEFAULT_TITLE_REFRESH_IN_FLIGHT_DELAYS_MS.clone();
     /** Lazily created daemon scheduler for title refreshes; guarded by
      *  {@code lock}, shut down in {@link #stop()}. */
     private ScheduledExecutorService titleRefreshScheduler;
@@ -670,6 +693,12 @@ public final class SamuraBackend {
             return;
         }
         final AcpHandle promptHandle = h;
+        // #40: schedule the bounded during-prompt title refreshes
+        // before sending, so the delays are measured from prompt
+        // start and a semantic title assigned mid-generation lands
+        // while this prompt is still in flight. One scheduling per
+        // prompt call -- never per streamed chunk.
+        scheduleTitleRefreshDuringPrompt(promptHandle, sessionId);
         h.client().prompt(sessionId, text, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 onPromptDone(promptHandle, sessionId,
@@ -688,13 +717,29 @@ public final class SamuraBackend {
     /**
      * Prompt-completion exit (#24): notify first (the driver clears its
      * in-flight state), then schedule the bounded post-prompt title
-     * refreshes on the handle the prompt ran on. The dead-handle path
-     * in {@link #sendPrompt} deliberately does not come through here:
-     * there is no live handle to refresh against.
+     * refreshes on the handle the prompt ran on — retained as the
+     * backstop for titles that only land at/after completion (#40).
+     * The dead-handle path in {@link #sendPrompt} deliberately does
+     * not come through here: there is no live handle to refresh
+     * against.
      */
     private void onPromptDone(AcpHandle h, String sessionId, String reason) {
         listener.onPromptFinished(sessionId, reason);
-        scheduleTitleRefreshAfterPrompt(h);
+        scheduleTitleRefreshAfterPrompt(h, sessionId);
+    }
+
+    /** #40 during-prompt attempts: scheduled at prompt start (from
+     *  {@link #sendPrompt}), measured from prompt start, so a title
+     *  assigned mid-generation lands while the prompt is in flight. */
+    private void scheduleTitleRefreshDuringPrompt(final AcpHandle h,
+                                                  final String sessionId) {
+        scheduleTitleRefresh(h, sessionId, true);
+    }
+
+    /** #24 finish-time backstop attempts, measured from completion. */
+    private void scheduleTitleRefreshAfterPrompt(final AcpHandle h,
+                                                 final String sessionId) {
+        scheduleTitleRefresh(h, sessionId, false);
     }
 
     /**
@@ -708,14 +753,26 @@ public final class SamuraBackend {
      * instead of emitting a spurious "acp not running" status; the
      * refresh's own generation guard supersedes attempts overtaken by
      * a delete/creation/newer refresh.
+     *
+     * <p>Semantic-title guard (#40): scheduling is skipped entirely
+     * when the session already carries a semantic title, and each
+     * attempt re-checks at fire time, so attempts stop once a refresh
+     * lands the title (already-titled sessions incur no extra list
+     * traffic or visible churn). Attempts stay bounded: the
+     * configured delays per prompt phase, scheduled once per prompt
+     * call, never per streamed chunk.
      */
-    private void scheduleTitleRefreshAfterPrompt(final AcpHandle h) {
+    private void scheduleTitleRefresh(final AcpHandle h,
+                                      final String sessionId,
+                                      final boolean duringPrompt) {
         if (h == null) return;
         final long[] delays;
         final ScheduledExecutorService scheduler;
         synchronized (lock) {
             if (!running) return;
-            delays = titleRefreshDelaysMs;
+            if (hasSemanticTitleLocked(sessionId)) return;
+            delays = duringPrompt ? titleRefreshInFlightDelaysMs
+                    : titleRefreshDelaysMs;
             scheduler = titleRefreshSchedulerLocked();
         }
         if (delays == null) return;
@@ -725,6 +782,7 @@ public final class SamuraBackend {
                     @Override public void run() {
                         synchronized (lock) {
                             if (!running || handle != h || !h.isAlive()) return;
+                            if (hasSemanticTitleLocked(sessionId)) return;
                         }
                         refreshAgentSessions(h);
                     }
@@ -734,6 +792,45 @@ public final class SamuraBackend {
                 // is going away, so dropping the attempt is correct.
             }
         }
+    }
+
+    /**
+     * Caller holds {@code lock}. True when the session's latest known
+     * title (registry first, then the cached agent snapshot the
+     * registry is merged from) is semantic: present and not the
+     * server placeholder shape. Unknown sessions, missing titles, and
+     * placeholders are not semantic, so their refresh attempts proceed.
+     */
+    private boolean hasSemanticTitleLocked(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        String title = null;
+        if (registry != null) {
+            SessionRegistry.SessionInfo info = registry.get(sessionId);
+            if (info != null) title = info.title;
+        }
+        if (title == null) {
+            for (AgentSessionInfo info : agentSessions) {
+                if (sessionId.equals(info.sessionId)) {
+                    title = info.title;
+                    break;
+                }
+            }
+        }
+        return title != null && !title.isEmpty() && !isPlaceholderTitle(title);
+    }
+
+    /**
+     * The server placeholder shape {@code New session - <ISO-8601
+     * timestamp>}, mirroring {@code SessionTitle.isPlaceholder} in the
+     * home (UI) package: the backend layer deliberately does not
+     * depend on that UI helper, and the shape is a fixed server-side
+     * protocol constant. Keep the two in step if the placeholder
+     * shape ever changes.
+     */
+    private static boolean isPlaceholderTitle(String title) {
+        if (title == null || !title.startsWith("New session - ")) return false;
+        String remainder = title.substring("New session - ".length());
+        return remainder.matches("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*");
     }
 
     /** Caller holds {@code lock}. Lazily creates the daemon scheduler
