@@ -54,6 +54,7 @@ import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.BinaryProvisioner;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.EnvBuilder;
+import com.termux.app.backend.Projects;
 import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
@@ -310,6 +311,30 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         return mSamuraBackend == null
             ? Collections.<ConfigOptionInfo>emptyList()
             : mSamuraBackend.getConfigOptions(sessionId);
+    }
+
+    public List<Projects.Entry> getSamuraProjects() {
+        return mSamuraBackend == null
+            ? Collections.<Projects.Entry>emptyList()
+            : mSamuraBackend.listProjects();
+    }
+
+    public String getSamuraActiveProjectPath() {
+        return mSamuraBackend == null ? null : mSamuraBackend.getActiveProjectPath();
+    }
+
+    public String getSamuraActiveProjectCwd() {
+        return mSamuraBackend == null
+            ? TermuxConstants.TERMUX_HOME_DIR_PATH
+            : mSamuraBackend.activeProjectCwd();
+    }
+
+    public boolean samuraSetActiveProject(String path) {
+        return mSamuraBackend != null && mSamuraBackend.setActiveProject(path);
+    }
+
+    public String takeSamuraProjectNotice() {
+        return mSamuraBackend == null ? null : mSamuraBackend.takeActiveProjectNotice();
     }
 
     public void samuraSetConfigOption(String sessionId, String configId, String value) {

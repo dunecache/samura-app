@@ -55,6 +55,7 @@ import com.termux.R;
 import com.termux.app.backend.AgentSessionInfo;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
+import com.termux.app.backend.Projects;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BodyTap;
@@ -266,6 +267,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private boolean mSessionInitDone;
 
     private String mActiveSessionId;
+    private String mActiveProjectPath;
+    private String mActiveProjectNotice;
     private boolean mInFlight;
     private boolean mPolling;
     private String mPollPreviousId;
@@ -912,6 +915,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         Logger.logDebug(LOG_TAG, "onServiceDisconnected");
         mService = null;
         mListenerRegistered = false;
+        mActiveProjectPath = null;
+        mActiveProjectNotice = null;
         updateComposerState();
         updateConfigChips();
     }
@@ -933,10 +938,19 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (mService == null || !mResumed || mListenerRegistered) return;
         mService.setSamuraBackendListener(mBackendListener);
         mListenerRegistered = true;
+        refreshActiveProjectFromService();
         // Requests that arrived while paused/backgrounded were dropped
         // for this driver; re-present them from the backend snapshot
         // (deduped by requestId in addPermissionCard).
         presentPendingPermissionSnapshots();
+    }
+
+    private void refreshActiveProjectFromService() {
+        if (mService == null) return;
+        mActiveProjectPath = mService.getSamuraActiveProjectPath();
+        String notice = mService.takeSamuraProjectNotice();
+        if (notice != null) mActiveProjectNotice = notice;
+        updateHeaderTitle();
     }
 
     private void clearListener() {
@@ -967,7 +981,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         mSessionInitDone = true;
         String previous = mService.getActiveSamuraSessionId();
-        mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
+        mService.samuraNewSession(mService.getSamuraActiveProjectCwd());
+        refreshActiveProjectFromService();
         startPollForNewSession(previous);
     }
 
@@ -1393,7 +1408,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void updateHeaderTitle() {
-        mTitleText.setText(nameForSession(mActiveSessionId));
+        String display = nameForSession(mActiveSessionId);
+        if (mActiveProjectPath != null && !mActiveProjectPath.isEmpty()) {
+            String project = Projects.shortName(mActiveProjectPath,
+                    TermuxConstants.TERMUX_HOME_DIR_PATH);
+            if (!"Home".equals(project)) display = display + " · " + project;
+        }
+        mTitleText.setText(display);
         updateHeadingBlock();
     }
 
@@ -3819,7 +3840,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateStatusSubline();
         updateConfigChips();
         mPollSuccessToast = "New session started";
-        mService.samuraNewSession(TermuxConstants.TERMUX_HOME_DIR_PATH);
+        mService.samuraNewSession(mService.getSamuraActiveProjectCwd());
+        refreshActiveProjectFromService();
         startPollForNewSession(previous);
     }
 
