@@ -35,11 +35,13 @@ public final class SessionRegistry {
     private static final String KEY_SESSIONS = "sessions.v1";
     private static final String KEY_ACTIVE = "sessions.active.v1";
     private static final String KEY_SUPPRESS_AUTO_CREATE = "sessions.suppressAutoCreate.v1";
+    private static final String KEY_REMEMBERED_MODEL = "sessions.rememberedModel.v1";
 
     private final StringStore store;
     private final Map<String, SessionInfo> byId = new LinkedHashMap<>();
     private String activeId;
     private boolean suppressAutoCreate;
+    private String rememberedModelId;
 
     public SessionRegistry(StringStore store) {
         this.store = store;
@@ -49,6 +51,7 @@ public final class SessionRegistry {
         byId.clear();
         activeId = null;
         suppressAutoCreate = false;
+        rememberedModelId = null;
         if (store == null) return;
         try {
             String raw = store.get(KEY_SESSIONS);
@@ -66,10 +69,14 @@ public final class SessionRegistry {
             String active = store.get(KEY_ACTIVE);
             if (active != null && byId.containsKey(active)) activeId = active;
             suppressAutoCreate = "true".equals(store.get(KEY_SUPPRESS_AUTO_CREATE));
+            String remembered = store.get(KEY_REMEMBERED_MODEL);
+            rememberedModelId = remembered != null && !remembered.isEmpty()
+                    ? remembered : null;
         } catch (Exception corrupt) {
             byId.clear();
             activeId = null;
             suppressAutoCreate = false;
+            rememberedModelId = null;
         }
     }
 
@@ -87,6 +94,7 @@ public final class SessionRegistry {
             store.put(KEY_SESSIONS, arr.toString());
             store.put(KEY_ACTIVE, activeId);
             store.put(KEY_SUPPRESS_AUTO_CREATE, suppressAutoCreate ? "true" : "false");
+            store.put(KEY_REMEMBERED_MODEL, rememberedModelId);
         } catch (Exception ignored) {
         }
     }
@@ -165,5 +173,20 @@ public final class SessionRegistry {
 
     public synchronized void setSuppressAutoCreate(boolean suppressAutoCreate) {
         this.suppressAutoCreate = suppressAutoCreate;
+    }
+
+    /**
+     * Last manually selected model (#36), persisted via {@link #save()}
+     * like the active id; only agent-confirmed switches update it.
+     * {@code null} when nothing is remembered.
+     */
+    public synchronized String getRememberedModelId() {
+        return rememberedModelId;
+    }
+
+    /** {@code null}/empty clears the remembered model. */
+    public synchronized void setRememberedModelId(String modelId) {
+        this.rememberedModelId = modelId == null || modelId.isEmpty()
+                ? null : modelId;
     }
 }

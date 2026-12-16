@@ -30,6 +30,10 @@ import java.util.function.Consumer;
  */
 public final class SamuraBackend {
 
+    /** Config id of the agent's model option; mirrors ConfigChips.ID_MODEL
+     *  without taking a dependency on the home package. */
+    static final String MODEL_CONFIG_ID = "model";
+
     /** Floor between provisioning attempts: a failed download must never
      *  tight-loop a metered connection (design §3). */
     public static final long DEFAULT_PROVISION_RETRY_MS = 60_000L;
@@ -376,6 +380,10 @@ public final class SamuraBackend {
                             failConfigSet(sessionId, configId,
                                     "connection changed before agent confirmed");
                         } else if (stored != null) {
+                            if (MODEL_CONFIG_ID.equals(configId)) {
+                                registry.setRememberedModelId(value);
+                                registry.save();
+                            }
                             listener.onConfigChanged(sessionId, stored);
                         } else {
                             failConfigSet(sessionId, configId,
@@ -1142,11 +1150,70 @@ public final class SamuraBackend {
                     stored = storeConfigOptionsLocked(sessionId, result.configOptions);
                 }
                 if (stored != null) listener.onConfigChanged(result.sessionId, stored);
+                // #36: start on the last manually selected model, applied
+                // internally after the server defaults are stored/shown;
+                // the chip settles only on agent confirmation.
+                applyRememberedModel(h, result.sessionId, stored);
                 // Titles only ever arrive via session/list (#20), so a
                 // fresh session's entry is picked up by this refresh.
                 refreshAgentSessions(h);
             }
         }, errorConsumer("session/new failed: "));
+    }
+
+    /**
+     * Fire-and-forget #36 apply for a just-created session: when a model
+     * is remembered, offer it, and the new session's options neither show
+     * it current nor offer it, surface a readable status and leave the
+     * session on the server default (the remembered value is kept).
+     */
+    private void applyRememberedModel(final AcpHandle h, final String sessionId,
+                                      List<ConfigOptionInfo> stored) {
+        final String remembered = registry.getRememberedModelId();
+        if (remembered == null || remembered.isEmpty()) return;
+        ConfigOptionInfo model = ConfigOptionInfo.findById(stored, MODEL_CONFIG_ID);
+        boolean offered = false;
+        if (model != null) {
+            for (ConfigOptionInfo.ConfigOptionValue option : model.options) {
+                if (remembered.equals(option.value)) {
+                    offered = true;
+                    break;
+                }
+            }
+        }
+        if (!offered) {
+            listener.onStatus("remembered model unavailable: " + remembered);
+            return;
+        }
+        if (remembered.equals(model.currentValue)) return;
+        h.client().setConfigOption(sessionId, MODEL_CONFIG_ID, remembered,
+                new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject r) {
+                        List<ConfigOptionInfo> confirmed;
+                        synchronized (lock) {
+                            if (handle != h) return;
+                            confirmed = storeConfigOptionsLocked(sessionId,
+                                    ConfigOptionInfo.parseResult(r));
+                        }
+                        if (confirmed != null) {
+                            listener.onConfigChanged(sessionId, confirmed);
+                        } else {
+                            listener.onStatus("remembered model unavailable: "
+                                    + remembered);
+                        }
+                    }
+                }, new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject error) {
+                        synchronized (lock) {
+                            if (handle != h) return;
+                        }
+                        String message = error == null ? "unknown error"
+                                : error.optString("message", error.toString());
+                        listener.onStatus(
+                                "session/set_config_option failed [" + sessionId
+                                        + "]: " + message);
+                    }
+                });
     }
 
     private void startWatcher() {

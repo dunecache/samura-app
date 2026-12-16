@@ -99,6 +99,30 @@ public class SessionRegistryTest {
     }
 
     @Test
+    public void rememberedModelRoundTripsAndClears() {
+        MemStore store = new MemStore();
+        SessionRegistry reg = new SessionRegistry(store);
+        reg.load();
+        assertNull(reg.getRememberedModelId());
+        reg.setRememberedModelId("google/gemini-2.5-flash-lite");
+        assertEquals("google/gemini-2.5-flash-lite", reg.getRememberedModelId());
+        reg.save();
+
+        SessionRegistry reg2 = new SessionRegistry(store);
+        reg2.load();
+        assertEquals("google/gemini-2.5-flash-lite", reg2.getRememberedModelId());
+        reg2.setRememberedModelId(null);
+        assertNull(reg2.getRememberedModelId());
+        reg2.save();
+        SessionRegistry reg3 = new SessionRegistry(store);
+        reg3.load();
+        assertNull(reg3.getRememberedModelId());
+        reg3.setRememberedModelId("google/gemini-3.5-flash-lite");
+        reg3.setRememberedModelId("");
+        assertNull(reg3.getRememberedModelId());
+    }
+
+    @Test
     public void corruptStoreLoadsEmpty() {
         MemStore store = new MemStore();
         store.put("sessions.v1", "{not json!!!");

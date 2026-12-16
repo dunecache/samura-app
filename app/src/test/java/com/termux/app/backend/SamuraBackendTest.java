@@ -1511,6 +1511,232 @@ public class SamuraBackendTest {
     }
 
     @Test
+    public void manualModelSwitchConfirmedRemembersModelForNewSessions()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial config changed callback",
+                    () -> listener.configChangedSessions.contains(sid));
+            assertNull(registry.getRememberedModelId());
+            backend.setConfigOption(sid, "model", "google/gemini-2.5-flash-lite");
+            await("remembered model after confirmed switch", () ->
+                    "google/gemini-2.5-flash-lite".equals(
+                            registry.getRememberedModelId()));
+            assertEquals("google/gemini-2.5-flash-lite",
+                    store.map.get("sessions.rememberedModel.v1"));
+            backend.setConfigOption(sid, "mode", "plan");
+            await("mode switch confirmed", () ->
+                    "plan".equals(currentValueOf(backend.getConfigOptions(sid), "mode")));
+            assertEquals("google/gemini-2.5-flash-lite",
+                    registry.getRememberedModelId());
+            backend.setConfigOption(sid, "model", "google/gemini-3.5-flash-lite");
+            await("remembered model updated by later manual switch", () ->
+                    "google/gemini-3.5-flash-lite".equals(
+                            registry.getRememberedModelId()));
+            assertEquals("google/gemini-3.5-flash-lite",
+                    store.map.get("sessions.rememberedModel.v1"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void manualModelSwitchFailureLeavesRememberedModelUnchanged()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial config changed callback",
+                    () -> listener.configChangedSessions.contains(sid));
+            factory.server(0).setConfigError = true;
+            backend.setConfigOption(sid, "model", "google/gemini-2.5-flash-lite");
+            await("model switch failure status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/set_config_option failed [")
+                            && s.contains(sid)
+                            && s.contains("set_config boom")));
+            Thread.sleep(250);
+            assertNull(registry.getRememberedModelId());
+            assertNull(store.map.get("sessions.rememberedModel.v1"));
+            assertEquals("google/gemini-3.5-flash-lite",
+                    currentValueOf(backend.getConfigOptions(sid), "model"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void newSessionAppliesRememberedModelAndConfirmsChip()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            await("initial config captured",
+                    () -> !backend.getConfigOptions(
+                            backend.getActiveSessionId()).isEmpty());
+            registry.setRememberedModelId("google/gemini-2.5-flash-lite");
+            factory.server(0).modelValue = "google/gemini-3.5-flash-lite";
+            final int setConfigBefore = factory.server(0).setConfigParams.size();
+            backend.newSession("/tmp/sam-bt-home");
+            await("new active session", () -> {
+                String active = backend.getActiveSessionId();
+                return active != null && !active.equals("ses_1");
+            });
+            final String newSid = backend.getActiveSessionId();
+            await("remembered model applied to new session", () ->
+                    "google/gemini-2.5-flash-lite".equals(
+                            currentValueOf(backend.getConfigOptions(newSid),
+                                    "model")));
+            await("apply confirmed via onConfigChanged", () ->
+                    listener.configChangedSessions.contains(newSid)
+                            && "google/gemini-2.5-flash-lite".equals(
+                                    currentValueOf(
+                                            listener.configChangedOptions.get(
+                                                    listener.configChangedOptions.size() - 1),
+                                            "model")));
+            List<JSONObject> sent = factory.server(0).setConfigParams;
+            assertEquals(setConfigBefore + 1, sent.size());
+            JSONObject forwarded = sent.get(sent.size() - 1);
+            assertEquals(newSid, forwarded.optString("sessionId", ""));
+            assertEquals("model", forwarded.optString("configId", ""));
+            assertEquals("google/gemini-2.5-flash-lite",
+                    forwarded.optString("value", ""));
+            assertTrue(listener.configFailedIds.isEmpty());
+            assertEquals("google/gemini-2.5-flash-lite",
+                    registry.getRememberedModelId());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void newSessionWithUnavailableRememberedModelStaysOnServerDefault()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            await("initial config captured",
+                    () -> !backend.getConfigOptions(
+                            backend.getActiveSessionId()).isEmpty());
+            registry.setRememberedModelId("vendor/missing-model");
+            factory.server(0).modelValue = "google/gemini-3.5-flash-lite";
+            final int setConfigBefore = factory.server(0).setConfigParams.size();
+            backend.newSession("/tmp/sam-bt-home");
+            await("unavailable status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains(
+                            "remembered model unavailable: vendor/missing-model")));
+            await("new active session usable", () -> {
+                String active = backend.getActiveSessionId();
+                return active != null && !active.equals("ses_1")
+                        && !backend.getConfigOptions(active).isEmpty();
+            });
+            final String newSid = backend.getActiveSessionId();
+            Thread.sleep(250);
+            assertEquals(setConfigBefore, factory.server(0).setConfigParams.size());
+            assertEquals("google/gemini-3.5-flash-lite",
+                    currentValueOf(backend.getConfigOptions(newSid), "model"));
+            assertEquals("vendor/missing-model", registry.getRememberedModelId());
+            assertTrue(listener.configFailedIds.isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void newSessionWithRememberedModelAlreadyCurrentSkipsApply()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            await("initial config captured",
+                    () -> !backend.getConfigOptions(
+                            backend.getActiveSessionId()).isEmpty());
+            registry.setRememberedModelId("google/gemini-3.5-flash-lite");
+            factory.server(0).modelValue = "google/gemini-3.5-flash-lite";
+            final int setConfigBefore = factory.server(0).setConfigParams.size();
+            backend.newSession("/tmp/sam-bt-home");
+            await("new active session", () -> {
+                String active = backend.getActiveSessionId();
+                return active != null && !active.equals("ses_1")
+                        && !backend.getConfigOptions(active).isEmpty();
+            });
+            final String newSid = backend.getActiveSessionId();
+            Thread.sleep(250);
+            assertEquals(setConfigBefore, factory.server(0).setConfigParams.size());
+            assertEquals("google/gemini-3.5-flash-lite",
+                    currentValueOf(backend.getConfigOptions(newSid), "model"));
+            assertFalse(listener.statuses.stream().anyMatch(s ->
+                    s.contains("remembered model unavailable")));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void newSessionApplyFailureStaysOnServerDefaultWithStatus()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            await("initial config captured",
+                    () -> !backend.getConfigOptions(
+                            backend.getActiveSessionId()).isEmpty());
+            registry.setRememberedModelId("google/gemini-2.5-flash-lite");
+            factory.server(0).modelValue = "google/gemini-3.5-flash-lite";
+            factory.server(0).setConfigError = true;
+            backend.newSession("/tmp/sam-bt-home");
+            await("apply failure status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/set_config_option failed [")
+                            && s.contains("set_config boom")));
+            await("new active session", () -> {
+                String active = backend.getActiveSessionId();
+                return active != null && !active.equals("ses_1");
+            });
+            final String newSid = backend.getActiveSessionId();
+            Thread.sleep(250);
+            assertEquals("google/gemini-3.5-flash-lite",
+                    currentValueOf(backend.getConfigOptions(newSid), "model"));
+            assertTrue(listener.configFailedIds.isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
     public void setConfigOptionErrorLeavesStateUnchanged() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
