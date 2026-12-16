@@ -1041,7 +1041,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         setTextIfChanged(mEffortChip, effortText);
 
         boolean hasSession = mActiveSessionId != null && mService != null;
-        boolean idle = hasSession && mPendingConfig == null;
+        boolean idle = hasSession && mPendingConfig == null && !mInFlight;
         ConfigOptionInfo mode = ConfigChips.findById(options, ConfigChips.ID_MODE);
         ConfigOptionInfo model = ConfigChips.findById(options, ConfigChips.ID_MODEL);
         ConfigOptionInfo effort = ConfigChips.findById(options, ConfigChips.ID_EFFORT);
@@ -1066,7 +1066,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      *  here; it changes only when the agent confirms (onConfigChanged),
      *  and stays on the old value while the request is in flight. */
     private void onModeChipClicked() {
-        if (mService == null || mActiveSessionId == null || mPendingConfig != null) return;
+        if (mService == null || mActiveSessionId == null || mPendingConfig != null || mInFlight) return;
         refreshConfigOptionsFromService();
         String target = ConfigChips.nextModeValue(
                 ConfigChips.findById(mActiveConfigOptions, ConfigChips.ID_MODE));
@@ -1078,7 +1078,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      *  the chips until its correlated confirmation (value now current) or
      *  its correlated failure callback. */
     private void requestConfigChange(String configId, String value) {
-        if (mService == null || mActiveSessionId == null || mPendingConfig != null) return;
+        if (mService == null || mActiveSessionId == null || mPendingConfig != null || mInFlight) return;
         if (value == null || value.isEmpty()) return;
         String sessionId = mActiveSessionId;
         mPendingConfig = new ConfigChips.PendingSwitch(sessionId, configId, value);
@@ -1143,7 +1143,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void showConfigPicker(final String configId) {
-        if (mService == null || mActiveSessionId == null || mPendingConfig != null) return;
+        if (mService == null || mActiveSessionId == null || mPendingConfig != null || mInFlight) return;
         final String pickerSessionId = mActiveSessionId;
         refreshConfigOptionsFromService();
         final ConfigOptionInfo option = ConfigChips.findById(
@@ -1264,6 +1264,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             holder.row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     dialog.dismiss();
+                    // #42: a mid-prompt tap just closes the sheet (selection ignored, no switch).
+                    if (mInFlight) return;
                     // Stale-picker guard: never switch a different session
                     // than the one this picker was shown for.
                     if (!sessionId.equals(mActiveSessionId)) return;
