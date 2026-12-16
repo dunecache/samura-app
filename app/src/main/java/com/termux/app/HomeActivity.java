@@ -79,6 +79,7 @@ import com.termux.shared.termux.TermuxConstants;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -349,6 +350,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // on dismiss.
     private BottomSheetDialog mSessionsDialog;
     private LinearLayout mSessionsRows;
+    private LinearLayout mProjectRows;
     // Session the user tapped Delete on, recorded at tap time so the
     // active-deleted reset in onAgentSessionsRefreshed can tell a
     // genuine delete eviction apart from a snapshot that merely omits
@@ -3497,6 +3499,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private void showSessionsSheet() {
         if (mService == null) return;
+        refreshActiveProjectFromService();
         final BottomSheetDialog dialog = new BottomSheetDialog(this);
         mSessionsDialog = dialog;
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
@@ -3504,6 +3507,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 if (mSessionsDialog == dialog) {
                     mSessionsDialog = null;
                     mSessionsRows = null;
+                    mProjectRows = null;
                 }
             }
         });
@@ -3529,6 +3533,21 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSessionsRows = rows;
         fillSessionsRows(rows, dialog);
         content.addView(rows);
+
+        TextView projectLabel = makeText("Project for new sessions", 13f, mMuteColor);
+        LinearLayout.LayoutParams projectLabelParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        projectLabelParams.setMargins(0, dp(14), 0, dp(6));
+        projectLabel.setLayoutParams(projectLabelParams);
+        content.addView(projectLabel);
+
+        LinearLayout projectRows = new LinearLayout(this);
+        projectRows.setOrientation(LinearLayout.VERTICAL);
+        projectRows.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mProjectRows = projectRows;
+        fillProjectRows(projectRows);
+        content.addView(projectRows);
 
         TextView newButton = makeText(getString(R.string.home_new_session), 15f, mBgColor);
         newButton.setTypeface(MEDIUM);
@@ -3634,10 +3653,91 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
     }
 
+    /**
+     * Project rows for the sessions sheet (#31): Home plus the project
+     * directories under the app-home projects root, leaf-dotted at the
+     * active project. Tapping a row persists it as the active project
+     * for new sessions; the sheet stays open. An unselectable tap (the
+     * directory vanished since the sheet opened) leaves the current
+     * selection untouched and says so, rather than wiping a valid pick.
+     */
+    private void fillProjectRows(LinearLayout container) {
+        container.removeAllViews();
+        if (mActiveProjectNotice != null) {
+            TextView notice = makeText(mActiveProjectNotice, 12f, mMuteColor);
+            LinearLayout.LayoutParams noticeParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            noticeParams.setMargins(0, 0, 0, dp(4));
+            notice.setLayoutParams(noticeParams);
+            container.addView(notice);
+        }
+        if (mService == null) return;
+        List<Projects.Entry> entries = mService.getSamuraProjects();
+        final String activePath = mService.getSamuraActiveProjectPath();
+        final File homeDir = new File(TermuxConstants.TERMUX_HOME_DIR_PATH);
+        for (final Projects.Entry entry : entries) {
+            final boolean active = entry.home
+                    ? (activePath == null || activePath.isEmpty()
+                            || Projects.isHome(activePath, homeDir))
+                    : entry.path.equals(activePath);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(58));
+            row.setPadding(dp(12), dp(8), dp(12), dp(8));
+            row.setClickable(true);
+            row.setFocusable(true);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.setMargins(0, 0, 0, dp(4));
+            row.setLayoutParams(rowParams);
+
+            View dot = new View(this);
+            dot.setBackground(circleDrawable(active ? mLeafColor : mLineColor));
+            LinearLayout.LayoutParams dotParams =
+                new LinearLayout.LayoutParams(dp(8), dp(8));
+            dotParams.setMargins(0, 0, dp(12), 0);
+            dot.setLayoutParams(dotParams);
+            row.addView(dot);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            texts.addView(makeText(entry.name, 15f, mInkColor));
+            texts.addView(makeText(entry.path, 12f, mMuteColor));
+            row.addView(texts);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (mService == null) return;
+                    if (mService.samuraSetActiveProject(entry.path)) {
+                        // Discard a fallback notice that was raised before
+                        // this selection: the user just fixed the cause.
+                        mService.takeSamuraProjectNotice();
+                        mActiveProjectNotice = null;
+                        refreshActiveProjectFromService();
+                        if (mProjectRows != null) fillProjectRows(mProjectRows);
+                        showToast("Project: " + Projects.shortName(
+                                entry.path, TermuxConstants.TERMUX_HOME_DIR_PATH));
+                    } else {
+                        // The row died between open and tap: keep the
+                        // previous selection and rebuild (the stale row
+                        // drops out) instead of claiming success.
+                        showToast("Project unavailable");
+                        if (mProjectRows != null) fillProjectRows(mProjectRows);
+                    }
+                }
+            });
+            container.addView(row);
+        }
+    }
+
     private void dismissSessionsSheet() {
         BottomSheetDialog dialog = mSessionsDialog;
         mSessionsDialog = null;
         mSessionsRows = null;
+        mProjectRows = null;
         if (dialog != null) {
             try {
                 dialog.dismiss();
