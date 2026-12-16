@@ -149,6 +149,7 @@ public class SamuraBackendTest {
         final Writer out;
         final List<String> methods = new CopyOnWriteArrayList<>();
         final List<JSONObject> setConfigParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> newSessionParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> listParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> deleteParams = new CopyOnWriteArrayList<>();
         /** Agent-side session store behind session/list + session/delete. */
@@ -323,6 +324,10 @@ public class SamuraBackendTest {
                 int seq = newSeq.incrementAndGet();
                 String newId = seq == 1 ? sessionId : sessionId + "_n" + seq;
                 JSONObject newParams = msg.optJSONObject("params");
+                if (newParams != null) {
+                    try { newSessionParams.add(new JSONObject(newParams.toString())); }
+                    catch (Exception ignored) {}
+                }
                 addAgentSessionIfAbsent(newId,
                         newParams == null ? "" : newParams.optString("cwd", ""));
                 send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\""
@@ -2298,6 +2303,175 @@ public class SamuraBackendTest {
             assertNull(registry.get("ses_other"));
             assertNull(indexOfSession(backend.getAgentSessions(), "ses_other"));
             assertEquals("ses_1", backend.getActiveSessionId());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    private static final String TEST_HOME = "/tmp/sam-bt-home";
+
+    private static File uniqueProject(String name) {
+        File dir = new File(new File(TEST_HOME, "projects"),
+                name + "-" + System.nanoTime());
+        assertTrue(dir.mkdirs());
+        return dir;
+    }
+
+    @Test
+    public void coldStartAutoCreatedSessionUsesActiveProject() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        File project = uniqueProject("cold");
+        try {
+            registry.setActiveProjectPath(project.getAbsolutePath());
+            SamuraBackend backend = backend(events, factory, registry, listener);
+            try {
+                backend.start();
+                await("active session", () -> backend.getActiveSessionId() != null);
+                assertEquals(1, factory.server(0).newSessionParams.size());
+                assertEquals(project.getAbsolutePath(),
+                        factory.server(0).newSessionParams.get(0).optString("cwd", ""));
+                assertNull(backend.takeActiveProjectNotice());
+            } finally { backend.stop(); }
+        } finally { project.delete(); new File(TEST_HOME, "projects").delete(); }
+    }
+
+    @Test
+    public void newSessionForwardsActiveProjectCwd() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        File project = uniqueProject("sheet");
+        try {
+            registry.setActiveProjectPath(project.getAbsolutePath());
+            SamuraBackend backend = backend(events, factory, registry, listener);
+            try {
+                backend.start();
+                await("active session", () -> backend.getActiveSessionId() != null);
+                backend.newSession(backend.activeProjectCwd());
+                await("second session", () -> {
+                    String a = backend.getActiveSessionId();
+                    return a != null && !a.equals("ses_1");
+                });
+                List<JSONObject> sent = factory.server(0).newSessionParams;
+                assertEquals(project.getAbsolutePath(),
+                        sent.get(sent.size() - 1).optString("cwd", ""));
+            } finally { backend.stop(); }
+        } finally { project.delete(); new File(TEST_HOME, "projects").delete(); }
+    }
+
+    @Test
+    public void missingActiveProjectFallsBackToHomeWithOneShotNotice()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        String gone = new File(new File(TEST_HOME, "projects"),
+                "gone-" + System.nanoTime()).getAbsolutePath();
+        registry.setActiveProjectPath(gone);
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            assertEquals(TEST_HOME,
+                    factory.server(0).newSessionParams.get(0).optString("cwd", ""));
+            assertEquals(SamuraBackend.PROJECT_UNAVAILABLE_NOTICE,
+                    backend.takeActiveProjectNotice());
+            assertNull(backend.takeActiveProjectNotice());
+            assertNull(registry.getActiveProjectPath());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void setActiveProjectRejectsUnselectableKeepingPrevious()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        File project = uniqueProject("sel");
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            assertTrue(backend.setActiveProject(project.getAbsolutePath()));
+            assertEquals(project.getAbsolutePath(), backend.getActiveProjectPath());
+            assertFalse(backend.setActiveProject("/tmp/outside-" + System.nanoTime()));
+            assertEquals(project.getAbsolutePath(), backend.getActiveProjectPath());
+            assertTrue(backend.setActiveProject(TEST_HOME));
+            assertNull(backend.getActiveProjectPath());
+            List<Projects.Entry> listed = backend.listProjects();
+            assertTrue(listed.get(0).home);
+            boolean hasProject = false;
+            for (Projects.Entry e : listed) {
+                if (e.path.equals(project.getAbsolutePath())) hasProject = true;
+            }
+            assertTrue(hasProject);
+            boolean hasRejected = false;
+            for (Projects.Entry e : backend.listProjects()) {
+                hasRejected |= e.path.contains("outside-");
+            }
+            assertFalse(hasRejected);
+        } finally {
+            backend.stop();
+            project.delete();
+            new File(TEST_HOME, "projects").delete();
+        }
+    }
+
+    @Test
+    public void existingSessionLoadKeepsRecordedCwd() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        File project = uniqueProject("existing");
+        try {
+            registry.setActiveProjectPath(project.getAbsolutePath());
+            registry.put(new SessionRegistry.SessionInfo("ses_old", "/tmp/old-cwd", null));
+            registry.setActive("ses_old");
+            registry.save();
+            SamuraBackend backend = backend(events, factory, registry, listener);
+            try {
+                backend.start();
+                await("session loaded", () -> factory.server(0).methods.contains("session/load"));
+                assertTrue(factory.server(0).newSessionParams.isEmpty());
+                boolean found = false;
+                for (JSONObject e : factory.server(0).agentSessions) {
+                    if ("ses_old".equals(e.optString("sessionId", ""))) {
+                        assertEquals("/tmp/old-cwd", e.optString("cwd", ""));
+                        found = true;
+                    }
+                }
+                assertTrue(found);
+            } finally { backend.stop(); }
+        } finally { project.delete(); new File(TEST_HOME, "projects").delete(); }
+    }
+
+    @Test
+    public void explicitNewSessionCwdStillVerbatim() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            backend.newSession("/tmp/explicit-cwd");
+            await("second session", () -> {
+                String a = backend.getActiveSessionId();
+                return a != null && !a.equals("ses_1");
+            });
+            List<JSONObject> sent = factory.server(0).newSessionParams;
+            assertEquals("/tmp/explicit-cwd", sent.get(sent.size() - 1).optString("cwd", ""));
+            assertNull(registry.getActiveProjectPath());
         } finally {
             backend.stop();
         }

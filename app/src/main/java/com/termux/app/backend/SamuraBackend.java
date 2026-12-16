@@ -34,6 +34,10 @@ public final class SamuraBackend {
      *  without taking a dependency on the home package. */
     static final String MODEL_CONFIG_ID = "model";
 
+    /** One-shot notice surfaced when the stored active project disappears. */
+    static final String PROJECT_UNAVAILABLE_NOTICE =
+            "Previous project unavailable — using Home";
+
     /** Floor between provisioning attempts: a failed download must never
      *  tight-loop a metered connection (design §3). */
     public static final long DEFAULT_PROVISION_RETRY_MS = 60_000L;
@@ -127,6 +131,7 @@ public final class SamuraBackend {
 
     private volatile boolean running;
     private volatile AcpHandle handle;
+    private volatile String pendingProjectNotice;
     private volatile long nextRetryAtMs;
     private volatile boolean provisioningHalted;
     /** Per-session agent-confirmed config options; guarded by {@code lock}. */
@@ -333,6 +338,63 @@ public final class SamuraBackend {
             return;
         }
         createNewSession(h, cwd);
+    }
+
+    private File projectsRoot() {
+        return new File(homeDir, "projects");
+    }
+
+    private Projects.Resolution resolveActiveProjectLocked() {
+        String stored = registry.getActiveProjectPath();
+        Projects.Resolution res = Projects.resolve(stored, homeDir, projectsRoot());
+        if (res.fellBack) {
+            registry.setActiveProjectPath(null);
+            registry.save();
+            pendingProjectNotice = PROJECT_UNAVAILABLE_NOTICE;
+        }
+        return res;
+    }
+
+    public String activeProjectCwd() {
+        synchronized (lock) {
+            return resolveActiveProjectLocked().path;
+        }
+    }
+
+    public String takeActiveProjectNotice() {
+        synchronized (lock) {
+            String n = pendingProjectNotice;
+            pendingProjectNotice = null;
+            return n;
+        }
+    }
+
+    public String getActiveProjectPath() {
+        synchronized (lock) {
+            resolveActiveProjectLocked();
+            return registry.getActiveProjectPath();
+        }
+    }
+
+    public boolean setActiveProject(String path) {
+        synchronized (lock) {
+            if (path == null || path.isEmpty() || Projects.isHome(path, homeDir)) {
+                registry.setActiveProjectPath(null);
+                registry.save();
+                return true;
+            }
+            if (!Projects.isSelectable(path, homeDir, projectsRoot())) return false;
+            registry.setActiveProjectPath(path);
+            registry.save();
+            return true;
+        }
+    }
+
+    public List<Projects.Entry> listProjects() {
+        synchronized (lock) {
+            resolveActiveProjectLocked();
+            return Projects.list(homeDir, projectsRoot());
+        }
     }
 
     /** Stored agent-confirmed config options for a session; empty when the
@@ -933,6 +995,9 @@ public final class SamuraBackend {
                     consecutiveProvisionRuntimeFailures = 0;
                     consecutiveInitFailures = 0;
                 }
+                synchronized (lock) {
+                    resolveActiveProjectLocked();
+                }
                 loadOrNew(h);
                 refreshAgentSessions(h);
                 pruneOldVersions(provisioned.binary);
@@ -1118,11 +1183,11 @@ public final class SamuraBackend {
                 }
             }, new Consumer<JSONObject>() {
                 @Override public void accept(JSONObject e) {
-                    createNewSession(h, homeDir.getPath());
+                    createNewSession(h, activeProjectCwd());
                 }
             });
         } else {
-            createNewSession(h, homeDir.getPath());
+            createNewSession(h, activeProjectCwd());
         }
     }
 
