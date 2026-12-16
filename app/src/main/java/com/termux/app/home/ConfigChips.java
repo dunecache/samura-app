@@ -114,6 +114,24 @@ public final class ConfigChips {
     }
 
     /**
+     * True while any chip still lacks an agent-confirmed value (#43).
+     * Effort is model-dependent and may be legitimately absent (spike
+     * #18), so callers must bound any retry loop on this predicate
+     * rather than chase it forever.
+     */
+    public static boolean hasUnknownChip(List<ConfigOptionInfo> options) {
+        return UNKNOWN.equals(modeLabel(options))
+                || UNKNOWN.equals(modelLabel(options))
+                || UNKNOWN.equals(effortLabel(options));
+    }
+
+    /** Chip alpha: full only when enabled and confirmed; unknown chips
+     *  render dimmed as loading, disabled chips keep the dimmed look. */
+    public static float chipAlpha(boolean enabled, boolean unknown) {
+        return enabled && !unknown ? 1f : 0.5f;
+    }
+
+    /**
      * Value the mode chip should switch to: the other of build/plan when
      * the current value is one of them, otherwise the first option that is
      * not current. {@code null} when no switch is possible (no mode option,

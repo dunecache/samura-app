@@ -154,4 +154,52 @@ public class ConfigChipsTest {
         assertNull(ConfigChips.findById(confirmedOptions(), "missing"));
         assertNull(ConfigChips.findById(null, "mode"));
     }
+
+    @Test
+    public void hasUnknownChipTrueWhenAnyChipUnconfirmed() {
+        // #43: drives the bounded chip-refresh loop; null/empty options
+        // mean every chip is unknown.
+        assertEquals(true, ConfigChips.hasUnknownChip(null));
+        assertEquals(true, ConfigChips.hasUnknownChip(Collections.emptyList()));
+        // Any single unconfirmed chip keeps the predicate true.
+        List<ConfigOptionInfo> noModel = Arrays.asList(
+            option("effort", "high", new String[][]{{"high", "High"}}),
+            option("mode", "plan", new String[][]{{"plan", "Plan"}}));
+        assertEquals(true, ConfigChips.hasUnknownChip(noModel));
+        List<ConfigOptionInfo> noMode = Arrays.asList(
+            option("model", "google/x", new String[][]{{"google/x", "google/X"}}),
+            option("effort", "high", new String[][]{{"high", "High"}}));
+        assertEquals(true, ConfigChips.hasUnknownChip(noMode));
+        // Empty current value is unknown even when the option exists.
+        List<ConfigOptionInfo> emptyCurrent = Arrays.asList(
+            option("model", "", new String[][]{{"google/x", "google/X"}}),
+            option("effort", "high", new String[][]{{"high", "High"}}),
+            option("mode", "plan", new String[][]{{"plan", "Plan"}}));
+        assertEquals(true, ConfigChips.hasUnknownChip(emptyCurrent));
+    }
+
+    @Test
+    public void hasUnknownChipTrueWhenOnlyEffortAbsent() {
+        // Effort is model-dependent and may be legitimately absent
+        // (spike #18): the predicate stays true, so callers must bound
+        // any retry loop instead of chasing effort forever (#43).
+        List<ConfigOptionInfo> noEffort = Arrays.asList(
+            option("model", "google/x", new String[][]{{"google/x", "google/X"}}),
+            option("mode", "build", new String[][]{{"build", "Build"}}));
+        assertEquals("\u2014", ConfigChips.effortLabel(noEffort));
+        assertEquals(true, ConfigChips.hasUnknownChip(noEffort));
+    }
+
+    @Test
+    public void hasUnknownChipFalseWhenAllConfirmed() {
+        assertEquals(false, ConfigChips.hasUnknownChip(confirmedOptions()));
+    }
+
+    @Test
+    public void chipAlphaDimsUnknownAndDisabled() {
+        assertEquals(1f, ConfigChips.chipAlpha(true, false), 0f);
+        assertEquals(0.5f, ConfigChips.chipAlpha(true, true), 0f);
+        assertEquals(0.5f, ConfigChips.chipAlpha(false, false), 0f);
+        assertEquals(0.5f, ConfigChips.chipAlpha(false, true), 0f);
+    }
 }

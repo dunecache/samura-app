@@ -124,6 +124,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private static final int POLL_INTERVAL_MS = 300;
     private static final int POLL_MAX_ATTEMPTS = 50; // ~15 s fast window
     private static final int POLL_SLOW_INTERVAL_MS = 2000;
+    // Bounded chip-refresh window (#43): at the 300 ms poll cadence this
+    // covers ~12 s of backend load/new latency. Bounded because effort
+    // is model-dependent and may never be confirmed (spike #18).
+    private static final int CHIP_REFRESH_MAX_ATTEMPTS = 40;
     private static final Typeface MEDIUM =
         Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
@@ -266,6 +270,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private boolean mPolling;
     private String mPollPreviousId;
     private int mPollAttempts;
+    private int mChipRefreshAttempts;
+    private boolean mChipRefreshPending;
     private String mLastStatus = "";
     private String mLastSentText = "";
     private boolean mEarlierExpanded;
@@ -417,6 +423,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 return;
             }
             mMainHandler.postDelayed(this, POLL_INTERVAL_MS);
+        }
+    };
+
+    /** Bounded re-read of backend-cached confirmed options while any
+     *  chip is still UNKNOWN (#43). Self-arms from updateConfigChips();
+     *  the attempt counter is reset only on session transitions
+     *  (resetTimelineState / service connect), never on re-arm, so the
+     *  bound applies. Stops when all chips confirm, on pause/destroy,
+     *  or when the attempt bound is exhausted. */
+    private final Runnable mChipRefreshRunnable = new Runnable() {
+        @Override public void run() {
+            mChipRefreshPending = false;
+            if (!mResumed || isFinishing() || isDestroyed()) return;
+            mChipRefreshAttempts++;
+            if (mChipRefreshAttempts > CHIP_REFRESH_MAX_ATTEMPTS) return;
+            updateConfigChips();
         }
     };
 
@@ -831,6 +853,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mResumed = true;
         tryRegisterListener();
         updateTickerState();
+        updateConfigChips();
     }
 
     @Override
@@ -839,12 +862,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mResumed = false;
         mMainHandler.removeCallbacks(mElapsedTicker);
         mTickerRunning = false;
+        mMainHandler.removeCallbacks(mChipRefreshRunnable);
+        mChipRefreshPending = false;
         clearListener();
     }
 
     @Override
     public void onDestroy() {
         Logger.logDebug(LOG_TAG, "onDestroy");
+        mMainHandler.removeCallbacks(mChipRefreshRunnable);
+        mChipRefreshPending = false;
         mMainHandler.removeCallbacksAndMessages(null);
         if (mScrollView != null) {
             mScrollView.removeCallbacks(mScrollToBottomRunnable);
@@ -874,6 +901,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     public void onServiceConnected(ComponentName name, IBinder service) {
         Logger.logDebug(LOG_TAG, "onServiceConnected");
         mService = ((TermuxService.LocalBinder) service).service;
+        mChipRefreshAttempts = 0;
         tryRegisterListener();
         updateConfigChips();
         handleSessionOnConnect();
@@ -1046,19 +1074,37 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         ConfigOptionInfo model = ConfigChips.findById(options, ConfigChips.ID_MODEL);
         ConfigOptionInfo effort = ConfigChips.findById(options, ConfigChips.ID_EFFORT);
         applyChipState(mModeChip, idle && ConfigChips.nextModeValue(mode) != null,
-                "Mode: " + modeText);
+                ConfigChips.UNKNOWN.equals(modeText), "Mode: " + modeText);
         applyChipState(mModelChip, idle && model != null && !model.options.isEmpty(),
-                "Model: " + modelText);
+                ConfigChips.UNKNOWN.equals(modelText), "Model: " + modelText);
         applyChipState(mEffortChip, idle && effort != null && !effort.options.isEmpty(),
-                "Effort: " + effortText);
+                ConfigChips.UNKNOWN.equals(effortText), "Effort: " + effortText);
+        if (ConfigChips.hasUnknownChip(options)) {
+            armChipRetry();
+        } else {
+            mMainHandler.removeCallbacks(mChipRefreshRunnable);
+            mChipRefreshPending = false;
+        }
     }
 
-    private static void applyChipState(TextView chip, boolean enabled,
+    /** Posts the next bounded chip-refresh run if not already pending
+     *  and the attempt bound has not been exhausted. Never resets the
+     *  attempt counter (session transitions do that), so re-arming from
+     *  updateConfigChips cannot defeat the bound. */
+    private void armChipRetry() {
+        if (mChipRefreshPending || !mResumed || isFinishing() || isDestroyed()) return;
+        if (mChipRefreshAttempts >= CHIP_REFRESH_MAX_ATTEMPTS) return;
+        mMainHandler.removeCallbacks(mChipRefreshRunnable);
+        mChipRefreshPending = true;
+        mMainHandler.postDelayed(mChipRefreshRunnable, POLL_INTERVAL_MS);
+    }
+
+    private static void applyChipState(TextView chip, boolean enabled, boolean unknown,
                                        String contentDescription) {
         chip.setEnabled(enabled);
         chip.setClickable(enabled);
         chip.setFocusable(enabled);
-        chip.setAlpha(enabled ? 1f : 0.5f);
+        chip.setAlpha(ConfigChips.chipAlpha(enabled, unknown));
         chip.setContentDescription(contentDescription);
     }
 
@@ -3903,6 +3949,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mLastStatus = "";
         mPendingConfig = null;
         mActiveConfigOptions = null;
+        mChipRefreshAttempts = 0;
+        mMainHandler.removeCallbacks(mChipRefreshRunnable);
+        mChipRefreshPending = false;
         dismissConfigPicker();
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         mInFlight = false;
