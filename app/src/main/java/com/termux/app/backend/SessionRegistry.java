@@ -36,12 +36,14 @@ public final class SessionRegistry {
     private static final String KEY_ACTIVE = "sessions.active.v1";
     private static final String KEY_SUPPRESS_AUTO_CREATE = "sessions.suppressAutoCreate.v1";
     private static final String KEY_REMEMBERED_MODEL = "sessions.rememberedModel.v1";
+    private static final String KEY_ACTIVE_PROJECT = "sessions.activeProject.v1";
 
     private final StringStore store;
     private final Map<String, SessionInfo> byId = new LinkedHashMap<>();
     private String activeId;
     private boolean suppressAutoCreate;
     private String rememberedModelId;
+    private String activeProjectPath;
 
     public SessionRegistry(StringStore store) {
         this.store = store;
@@ -52,6 +54,7 @@ public final class SessionRegistry {
         activeId = null;
         suppressAutoCreate = false;
         rememberedModelId = null;
+        activeProjectPath = null;
         if (store == null) return;
         try {
             String raw = store.get(KEY_SESSIONS);
@@ -72,11 +75,15 @@ public final class SessionRegistry {
             String remembered = store.get(KEY_REMEMBERED_MODEL);
             rememberedModelId = remembered != null && !remembered.isEmpty()
                     ? remembered : null;
+            String activeProject = store.get(KEY_ACTIVE_PROJECT);
+            activeProjectPath = activeProject != null && !activeProject.isEmpty()
+                    ? activeProject : null;
         } catch (Exception corrupt) {
             byId.clear();
             activeId = null;
             suppressAutoCreate = false;
             rememberedModelId = null;
+            activeProjectPath = null;
         }
     }
 
@@ -95,6 +102,7 @@ public final class SessionRegistry {
             store.put(KEY_ACTIVE, activeId);
             store.put(KEY_SUPPRESS_AUTO_CREATE, suppressAutoCreate ? "true" : "false");
             store.put(KEY_REMEMBERED_MODEL, rememberedModelId);
+            store.put(KEY_ACTIVE_PROJECT, activeProjectPath);
         } catch (Exception ignored) {
         }
     }
@@ -188,5 +196,19 @@ public final class SessionRegistry {
     public synchronized void setRememberedModelId(String modelId) {
         this.rememberedModelId = modelId == null || modelId.isEmpty()
                 ? null : modelId;
+    }
+
+    /**
+     * Active project directory (#31), persisted via {@link #save()} like
+     * the active id. {@code null} when unset.
+     */
+    public synchronized String getActiveProjectPath() {
+        return activeProjectPath;
+    }
+
+    /** {@code null}/empty clears the active project path. */
+    public synchronized void setActiveProjectPath(String path) {
+        this.activeProjectPath = path == null || path.isEmpty()
+                ? null : path;
     }
 }

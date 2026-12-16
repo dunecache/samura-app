@@ -131,4 +131,35 @@ public class SessionRegistryTest {
         assertTrue(reg.list().isEmpty());
         assertNull(reg.getActiveId());
     }
+
+    @Test public void activeProjectPersistsRoundTrip() {
+        MemStore store = new MemStore();
+        SessionRegistry first = new SessionRegistry(store);
+        first.setActiveProjectPath("/data/home/projects/api");
+        first.save();
+        SessionRegistry second = new SessionRegistry(store);
+        second.load();
+        assertEquals("/data/home/projects/api", second.getActiveProjectPath());
+    }
+
+    @Test public void activeProjectClearOnNullAndEmpty() {
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        registry.setActiveProjectPath("/tmp/p");
+        registry.setActiveProjectPath(null);
+        assertNull(registry.getActiveProjectPath());
+        registry.setActiveProjectPath("/tmp/p");
+        registry.setActiveProjectPath("");
+        assertNull(registry.getActiveProjectPath());
+    }
+
+    @Test public void activeProjectClearedOnCorruptLoad() {
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        registry.setActiveProjectPath("/tmp/p");
+        registry.save();
+        store.map.put("sessions.v1", "{not-json");
+        SessionRegistry reloaded = new SessionRegistry(store);
+        reloaded.load();
+        assertNull(reloaded.getActiveProjectPath());
+    }
 }
