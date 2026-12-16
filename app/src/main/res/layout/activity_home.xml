@@ -252,7 +252,9 @@
                     android:inputType="textCapSentences"
                     android:maxLines="1"
                     android:textColor="@color/samura_ink"
+                    android:textColorHighlight="@color/samura_highlight"
                     android:textColorHint="@color/samura_mute"
+                    android:textCursorDrawable="@drawable/home_cursor"
                     android:textSize="15sp" />
 
                 <TextView

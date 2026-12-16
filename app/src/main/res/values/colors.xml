@@ -9,4 +9,6 @@
     <color name="samura_leaf">#a3b588</color>
     <color name="samura_clay">#d0a868</color>
     <color name="samura_bad">#d58a7c</color>
+    <!-- samura_leaf at 35% opacity: text selection highlight in the composer. -->
+    <color name="samura_highlight">#59a3b588</color>
 </resources>
