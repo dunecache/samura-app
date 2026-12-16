@@ -998,8 +998,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mBottomStick.resetToStuck();
         mReducer.onPromptStarted();
         mReducer.appendLocalUser(text);
-        renderTimeline();
         mInFlight = true;
+        renderTimeline();
         updateComposerState();
         updateStatusSubline();
         if (clearInput) mInput.setText("");
@@ -2404,6 +2404,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.errorSwitchButton.setVisibility(View.GONE);
         holder.errorSwitchButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (mInFlight) return;
                 showConfigPicker(ConfigChips.ID_MODEL);
             }
         });
@@ -2417,6 +2418,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.errorTerminalButton.setVisibility(View.GONE);
         holder.errorTerminalButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (mInFlight) return;
                 Intent intent = new Intent(HomeActivity.this, TermuxActivity.class);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 try {
