@@ -63,6 +63,7 @@ import com.termux.app.home.ConfigChips;
 import com.termux.app.home.MarkdownListMarker;
 import com.termux.app.home.MarkdownParser;
 import com.termux.app.home.PendingPermissions;
+import com.termux.app.home.PromptError;
 import com.termux.app.home.RingView;
 import com.termux.app.home.SessionTitle;
 import com.termux.app.home.SessionsSheetSizing;
@@ -195,6 +196,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView taskChevronView;
         String taskSummaryText;
         TimelineReducer.Item markdownOwner;
+        // ERROR (#error-display): dedicated fields so the pooled-
+        // holder reset in bindErrorHolder is auditable field by field.
+        TextView errorLabelView;
+        TextView errorGuidanceView;
+        TextView errorCleanedView;
+        TextView errorDetailView;
+        View errorActionsRow;
+        TextView errorRetryButton;
+        TextView errorSwitchButton;
+        TextView errorTerminalButton;
+        TextView errorDetailsToggle;
         // Expanded-body tap record (#30): raw down/up of the
         // in-flight gesture on this holder's body views, fed to
         // BodyTap.isTap by the click handler. Written by a
@@ -255,6 +267,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private String mPollPreviousId;
     private int mPollAttempts;
     private String mLastStatus = "";
+    private String mLastSentText = "";
     private boolean mEarlierExpanded;
     private boolean mStopped;
     private String mPollSuccessToast;
@@ -266,6 +279,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // Manually expanded task cards (#35); absent = collapsed by
     // default while pending/running/done. Same latch semantics.
     private final Set<String> mExpandedTasks = new HashSet<>();
+    // Manually expanded error-card details (#error-display), keyed by
+    // item.id; absent = collapsed. Same latch semantics as above.
+    private final Set<String> mExpandedErrorDetails = new HashSet<>();
     private View mKeysExtra;
 
     // Incremental rendering (#21): one recycled holder per slot key, so
@@ -475,10 +491,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     boolean staleConfigFailure = failedSession != null
                             && mActiveSessionId != null
                             && !failedSession.equals(mActiveSessionId);
-                    if (!staleConfigFailure) {
+                    // Prompt errors live only in the timeline (#error-display):
+                    // the header subline is state-only (Working/Idle/Stopped),
+                    // so filtered statuses never land in mLastStatus and do
+                    // not re-derive it. The dead-handle "acp not running"
+                    // string is filtered only while a prompt is in flight;
+                    // outside a prompt it keeps its header feedback. A
+                    // filtered prompt error clears mLastStatus instead in
+                    // onPromptFinished, so the subline falls through to Idle.
+                    boolean filteredPromptError = PromptError.isPromptErrorStatus(status)
+                            || ("acp not running".equals(status) && mInFlight);
+                    if (!staleConfigFailure && !filteredPromptError) {
                         mLastStatus = status == null ? "" : status;
                     }
-                    updateStatusSubline();
+                    if (!filteredPromptError) {
+                        updateStatusSubline();
+                    }
                     // A failed delete leaves its row in place: rebuild
                     // the open sheet so the tapped Delete button is
                     // re-enabled for a retry (rows are the only state
@@ -640,6 +668,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             && reason.toLowerCase().contains("cancel");
                         mStopped = cancelled;
                         mReducer.onPromptFinished(cancelled);
+                        boolean errorFinish = reason != null && !cancelled
+                            && !PromptError.isNormalStopReason(reason)
+                            && sessionId != null && sessionId.equals(mActiveSessionId);
+                        if (errorFinish) {
+                            String raw = reason.startsWith("prompt error: ")
+                                ? reason.substring("prompt error: ".length()) : reason;
+                            PromptError.Kind kind = PromptError.classify(raw);
+                            mReducer.appendPromptError(kind, PromptError.clean(raw), raw, mLastSentText);
+                            mLastStatus = "";
+                        }
                         updateComposerState();
                         updateStatusSubline();
                         renderTimeline();
@@ -951,6 +989,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void sendPromptText(String text, boolean clearInput) {
+        mLastSentText = text;
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
         mStopped = false;
@@ -1687,6 +1726,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 return createAgentHolder();
             case THOUGHT:
                 return createThoughtHolder(item);
+            case ERROR:
+                return createErrorHolder();
             case TOOL:
             default:
                 return createToolHolder();
@@ -1709,6 +1750,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 break;
             case THOUGHT:
                 bindThoughtHolder(holder, item);
+                break;
+            case ERROR:
+                bindErrorHolder(holder, item);
                 break;
             case TOOL:
             default:
@@ -2291,6 +2335,208 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private String thoughtKey(TimelineReducer.Item item) {
         if (item.id != null && !item.id.isEmpty()) return item.id;
         return "thought-" + System.identityHashCode(item);
+    }
+
+    private ItemViewHolder createErrorHolder() {
+        final ItemViewHolder holder = new ItemViewHolder();
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        column.setPadding(0, dp(4), 0, dp(10));
+        holder.root = column;
+
+        holder.errorLabelView = makeText("", 14f, mClayColor);
+        holder.errorLabelView.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        column.addView(holder.errorLabelView);
+
+        holder.errorGuidanceView = makeText("", 14f, mInkColor);
+        holder.errorGuidanceView.setTextIsSelectable(true);
+        LinearLayout.LayoutParams guidanceParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        guidanceParams.setMargins(0, dp(2), 0, 0);
+        holder.errorGuidanceView.setLayoutParams(guidanceParams);
+        column.addView(holder.errorGuidanceView);
+
+        holder.errorCleanedView = makeText("", 14f, mMuteColor);
+        holder.errorCleanedView.setTextIsSelectable(true);
+        LinearLayout.LayoutParams cleanedParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cleanedParams.setMargins(0, dp(2), 0, 0);
+        holder.errorCleanedView.setLayoutParams(cleanedParams);
+        holder.errorCleanedView.setVisibility(View.GONE);
+        column.addView(holder.errorCleanedView);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionsParams.setMargins(0, dp(10), 0, 0);
+        actions.setLayoutParams(actionsParams);
+        holder.errorActionsRow = actions;
+
+        holder.errorRetryButton = makeText("Retry", 14f, mInkColor);
+        styleActionPill(holder.errorRetryButton);
+        holder.errorRetryButton.setContentDescription("Retry");
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        retryParams.setMargins(0, 0, dp(8), 0);
+        holder.errorRetryButton.setLayoutParams(retryParams);
+        holder.errorRetryButton.setVisibility(View.GONE);
+        holder.errorRetryButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mService == null || mActiveSessionId == null || mInFlight) return;
+                TimelineReducer.Item current = holder.item;
+                if (current == null || nullToEmpty(current.retryText).isEmpty()) return;
+                sendPromptText(current.retryText, false);
+            }
+        });
+        actions.addView(holder.errorRetryButton);
+
+        holder.errorSwitchButton = makeText("Switch model", 14f, mInkColor);
+        styleActionPill(holder.errorSwitchButton);
+        holder.errorSwitchButton.setContentDescription("Switch model");
+        LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        switchParams.setMargins(0, 0, dp(8), 0);
+        holder.errorSwitchButton.setLayoutParams(switchParams);
+        holder.errorSwitchButton.setVisibility(View.GONE);
+        holder.errorSwitchButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showConfigPicker(ConfigChips.ID_MODEL);
+            }
+        });
+        actions.addView(holder.errorSwitchButton);
+
+        holder.errorTerminalButton = makeText("Open terminal", 14f, mInkColor);
+        styleActionPill(holder.errorTerminalButton);
+        holder.errorTerminalButton.setContentDescription("Open terminal");
+        holder.errorTerminalButton.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        holder.errorTerminalButton.setVisibility(View.GONE);
+        holder.errorTerminalButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Intent intent = new Intent(HomeActivity.this, TermuxActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                try {
+                    startActivity(intent);
+                } catch (Exception e) {
+                    showToast("Could not open terminal");
+                }
+            }
+        });
+        actions.addView(holder.errorTerminalButton);
+        actions.setVisibility(View.GONE);
+        column.addView(actions);
+
+        holder.errorDetailsToggle = makeText("Details \u203a", 14f, mMuteColor);
+        holder.errorDetailsToggle.setGravity(Gravity.CENTER_VERTICAL);
+        holder.errorDetailsToggle.setMinimumHeight(dp(44));
+        holder.errorDetailsToggle.setClickable(true);
+        holder.errorDetailsToggle.setFocusable(true);
+        holder.errorDetailsToggle.setVisibility(View.GONE);
+        holder.errorDetailsToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                TimelineReducer.Item current = holder.item;
+                if (current == null || current.id == null || current.id.isEmpty()) return;
+                if (mExpandedErrorDetails.contains(current.id)) {
+                    mExpandedErrorDetails.remove(current.id);
+                } else {
+                    mExpandedErrorDetails.add(current.id);
+                }
+                bindErrorHolder(holder, current);
+            }
+        });
+        column.addView(holder.errorDetailsToggle);
+
+        holder.errorDetailView = makeText("", 12f, mInkColor);
+        holder.errorDetailView.setTypeface(Typeface.MONOSPACE);
+        holder.errorDetailView.setBackground(
+            ContextCompat.getDrawable(this, R.drawable.home_detail_background));
+        holder.errorDetailView.setPadding(dp(12), dp(12), dp(12), dp(12));
+        holder.errorDetailView.setTextIsSelectable(true);
+        LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailParams.setMargins(0, 0, 0, dp(8));
+        holder.errorDetailView.setLayoutParams(detailParams);
+        holder.errorDetailView.setVisibility(View.GONE);
+        column.addView(holder.errorDetailView);
+        return holder;
+    }
+
+    private void bindErrorHolder(ItemViewHolder holder, TimelineReducer.Item item) {
+        holder.item = item;
+        PromptError.Kind kind = item == null ? null : item.errorKind;
+        String label = PromptError.label(kind);
+        setTextIfChanged(holder.errorLabelView, "\u25cf " + label);
+        holder.errorLabelView.setVisibility(View.VISIBLE);
+
+        String body = item == null ? "" : nullToEmpty(item.body);
+        String detail = item == null ? "" : nullToEmpty(item.detail);
+        String guidanceText;
+        String cleanedText = "";
+        boolean showCleaned = false;
+        if (kind == PromptError.Kind.GENERIC || kind == null) {
+            guidanceText = body;
+        } else {
+            guidanceText = PromptError.guidance(kind);
+            if (!body.isEmpty() && !body.equals(guidanceText)
+                    && guidanceText.indexOf(body) < 0) {
+                cleanedText = body;
+                showCleaned = true;
+            }
+        }
+        setTextIfChanged(holder.errorGuidanceView, guidanceText);
+        holder.errorGuidanceView.setVisibility(
+            guidanceText.isEmpty() ? View.GONE : View.VISIBLE);
+        setTextIfChanged(holder.errorCleanedView, cleanedText);
+        holder.errorCleanedView.setVisibility(showCleaned ? View.VISIBLE : View.GONE);
+
+        String retryText = item == null ? "" : nullToEmpty(item.retryText);
+        boolean showRetry = !retryText.isEmpty();
+        ConfigOptionInfo model = ConfigChips.findById(
+            mActiveConfigOptions, ConfigChips.ID_MODEL);
+        boolean showSwitch = kind == PromptError.Kind.LIMIT
+            && model != null && !model.options.isEmpty();
+        boolean showTerminal = kind == PromptError.Kind.UNAUTHENTICATED;
+        boolean showActions = showRetry || showSwitch || showTerminal;
+        holder.errorRetryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        holder.errorSwitchButton.setVisibility(showSwitch ? View.VISIBLE : View.GONE);
+        holder.errorTerminalButton.setVisibility(showTerminal ? View.VISIBLE : View.GONE);
+        holder.errorActionsRow.setVisibility(showActions ? View.VISIBLE : View.GONE);
+
+        boolean retryEnabled = showRetry && !mInFlight
+            && mActiveSessionId != null && mService != null;
+        boolean switchEnabled = showSwitch && !mInFlight && mPendingConfig == null;
+        boolean terminalEnabled = showTerminal && !mInFlight;
+        setErrorPillState(holder.errorRetryButton, retryEnabled);
+        setErrorPillState(holder.errorSwitchButton, switchEnabled);
+        setErrorPillState(holder.errorTerminalButton, terminalEnabled);
+
+        String visibleText = guidanceText;
+        if (showCleaned) {
+            visibleText = visibleText.isEmpty() ? cleanedText
+                : visibleText + "\n" + cleanedText;
+        }
+        boolean showDetails = !detail.isEmpty() && !detail.equals(visibleText);
+        boolean expanded = item != null && item.id != null
+            && mExpandedErrorDetails.contains(item.id);
+        setTextIfChanged(holder.errorDetailView, detail);
+        holder.errorDetailView.setVisibility(
+            showDetails && expanded ? View.VISIBLE : View.GONE);
+        holder.errorDetailsToggle.setVisibility(showDetails ? View.VISIBLE : View.GONE);
+        holder.errorDetailsToggle.setText(expanded ? "Details \u2304" : "Details \u203a");
+        holder.errorDetailsToggle.setEnabled(showDetails);
+        holder.errorDetailsToggle.setAlpha(showDetails ? 1f : 0.4f);
+    }
+
+    private static void setErrorPillState(TextView pill, boolean enabled) {
+        if (pill == null) return;
+        pill.setEnabled(enabled);
+        pill.setClickable(enabled);
+        pill.setFocusable(enabled);
+        pill.setAlpha(enabled ? 1f : 0.4f);
     }
 
     private ItemViewHolder createToolHolder() {
@@ -3633,6 +3879,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mExpandedShells.clear();
         mExpandedWrites.clear();
         mExpandedTasks.clear();
+        mExpandedErrorDetails.clear();
         mEarlierExpanded = false;
         mStopped = false;
         // A session transition abandons any in-flight config switch and
