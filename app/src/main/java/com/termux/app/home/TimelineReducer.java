@@ -26,7 +26,7 @@ import java.util.Set;
  */
 public final class TimelineReducer {
 
-    public enum Kind { USER, AGENT, THOUGHT, TOOL }
+    public enum Kind { USER, AGENT, THOUGHT, TOOL, ERROR }
 
     public enum Status { PENDING, RUNNING, DONE, FAILED, NONE }
 
@@ -90,6 +90,12 @@ public final class TimelineReducer {
          *  after {@code body} in the expanded subagent card; never a
          *  parent transcript item. */
         public String childBody;
+        /** Prompt provider error classification (#error-display):
+         *  set only on {@code ERROR} items; null elsewhere. */
+        public PromptError.Kind errorKind;
+        /** Original prompt text to resend on retry (#error-display):
+         *  set only on {@code ERROR} items; "" elsewhere. */
+        public String retryText;
         /** Last child-tool line appended (consecutive-duplicate guard
          *  for repeated child in_progress updates). */
         String lastChildLine;
@@ -120,6 +126,7 @@ public final class TimelineReducer {
             this.taskDescription = "";
             this.childSessionId = "";
             this.childBody = "";
+            this.retryText = "";
             this.lastChildLine = "";
         }
 
@@ -154,6 +161,9 @@ public final class TimelineReducer {
     private final Clock clock;
     private boolean promptInFlight;
     private boolean stopped;
+    /** Monotonic seq for prompt-error item ids; deliberately NOT
+     *  cleared by {@link #reset()} so ids stay unique per reducer. */
+    private long promptErrorSeq;
 
     public TimelineReducer() {
         this(SYSTEM_CLOCK);
@@ -283,6 +293,21 @@ public final class TimelineReducer {
         item.body = text;
         item.status = Status.NONE;
         item.localEcho = true;
+        items.add(item);
+    }
+
+    /** Appends a failed-prompt error card (#error-display). Finishes any
+     *  live chunk stream first so no cursor lands on the card, mirroring
+     *  {@link #appendLocalUser}. Null text fields read as "". */
+    public synchronized void appendPromptError(PromptError.Kind kind, String cleaned,
+            String raw, String retryText) {
+        finishStreamingChunks(null);
+        Item item = new Item(Kind.ERROR, "prompt-error-" + promptErrorSeq++);
+        item.body = nullToEmpty(cleaned);
+        item.detail = nullToEmpty(raw);
+        item.status = Status.FAILED;
+        item.errorKind = kind;
+        item.retryText = nullToEmpty(retryText);
         items.add(item);
     }
 

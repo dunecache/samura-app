@@ -10,6 +10,7 @@ import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
@@ -1133,5 +1134,58 @@ public class TimelineReducerTest {
         reducer.apply(childShellPending());
         assertEquals("unregistered child output dropped, not leaked",
             1, reducer.getItems().size());
+    }
+
+    // --- Prompt error items (#error-display) ---
+
+    @Test
+    public void promptErrorAppendsSingleFailedErrorItemAfterUserItem() {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        reducer.appendLocalUser("hello");
+        reducer.appendPromptError(PromptError.Kind.RATE_LIMITED, "too busy", "raw-429", "hello");
+        List<TimelineReducer.Item> items = reducer.getItems();
+        assertEquals(2, items.size());
+        TimelineReducer.Item err = items.get(1);
+        assertEquals(TimelineReducer.Kind.ERROR, err.kind);
+        assertEquals(TimelineReducer.Status.FAILED, err.status);
+        assertEquals("too busy", err.body);
+        assertEquals("raw-429", err.detail);
+        assertEquals(PromptError.Kind.RATE_LIMITED, err.errorKind);
+        assertEquals("hello", err.retryText);
+        assertTrue(err.id.startsWith("prompt-error-"));
+    }
+
+    @Test
+    public void promptErrorIdsStayUniqueAcrossAppendsAndReset() {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        reducer.appendPromptError(PromptError.Kind.GENERIC, "a", "a", "");
+        String firstId = reducer.getItems().get(0).id;
+        reducer.appendPromptError(PromptError.Kind.GENERIC, "b", "b", "");
+        String secondId = reducer.getItems().get(1).id;
+        assertNotEquals(firstId, secondId);
+        reducer.reset();
+        assertTrue(reducer.getItems().isEmpty());
+        reducer.appendPromptError(PromptError.Kind.GENERIC, "c", "c", "");
+        assertNotEquals(secondId, reducer.getItems().get(0).id);
+    }
+
+    @Test
+    public void cancelledPromptFinishAddsNoErrorItem() {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        reducer.appendLocalUser("hi");
+        reducer.onPromptFinished(true);
+        assertEquals(1, reducer.getItems().size());
+        assertEquals(TimelineReducer.Kind.USER, reducer.getItems().get(0).kind);
+    }
+
+    @Test
+    public void promptErrorNullsAreSafe() {
+        TimelineReducer reducer = new TimelineReducer(new FakeClock(1000));
+        reducer.appendPromptError(null, null, null, null);
+        TimelineReducer.Item err = reducer.getItems().get(0);
+        assertEquals("", err.body);
+        assertEquals("", err.detail);
+        assertEquals("", err.retryText);
+        assertEquals(TimelineReducer.Kind.ERROR, err.kind);
     }
 }
