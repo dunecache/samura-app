@@ -45,9 +45,11 @@ public class ProjectActionsTest {
         assertEquals(0, ProjectRowSwipe.clampDx(-30f, reveal));
         assertEquals(56, ProjectRowSwipe.clampDx(56f, reveal));
         assertFalse(ProjectRowSwipe.shouldOpen(55f, reveal));
-        assertTrue(ProjectRowSwipe.shouldOpen(56f, reveal));
+        // "Past half" is strict: exactly half springs closed.
+        assertFalse(ProjectRowSwipe.shouldOpen(56f, reveal));
+        assertTrue(ProjectRowSwipe.shouldOpen(57f, reveal));
         assertTrue(ProjectRowSwipe.shouldClose(55f, reveal));
-        assertFalse(ProjectRowSwipe.shouldClose(56f, reveal));
+        assertTrue(ProjectRowSwipe.shouldClose(56f, reveal));
         assertEquals(0.5f, ProjectRowSwipe.OPEN_THRESHOLD, 0.0001f);
     }
 }

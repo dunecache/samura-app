@@ -154,7 +154,7 @@ public class ProjectsTest {
                     Projects.rewriteCwd(apiPath + "/src", apiPath, webPath));
             assertEquals(home.getAbsolutePath(),
                     Projects.rewriteCwd(home.getAbsolutePath(), apiPath, webPath));
-            assertEquals(apiPath, Projects.rewriteCwd(null, apiPath, webPath));
+            assertNull(Projects.rewriteCwd(null, apiPath, webPath));
             assertEquals(webPath + "/deep/nest",
                     Projects.rewriteCwd(apiPath + "/deep/nest/", apiPath, webPath));
         } finally { deleteTree(root); }
