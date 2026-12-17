@@ -180,6 +180,20 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             updateNotification();
         }
 
+        @Override public void onElicitationRequest(String requestId, String sessionId,
+                                                   JSONObject schema, JSONObject raw) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onElicitationRequest(requestId, sessionId, schema, raw);
+            JSONObject params = raw == null ? null : raw.optJSONObject("params");
+            String title = params == null ? "" : params.optString("message", "");
+            mAgentStatus.elicitationRequested(sessionId, requestId, title);
+            mTurnWakeLockPolicy.onElicitationRequested(sessionId, requestId);
+            applyTurnWakeLock();
+            postAttention(sessionId, requestId, AgentAttention.Event.QUESTION,
+                    title, null);
+            updateNotification();
+        }
+
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onPromptFinished(sessionId, stopReasonOrError);
@@ -342,6 +356,13 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             : mSamuraBackend.pendingPermissionSnapshots();
     }
 
+    /** Pending form-elicitation snapshots for (re)presentation by the driver. */
+    public List<JSONObject> getSamuraPendingElicitationSnapshots() {
+        return mSamuraBackend == null
+            ? Collections.<JSONObject>emptyList()
+            : mSamuraBackend.pendingElicitationSnapshots();
+    }
+
     public void samuraNewSession(String cwd) {
         if (mSamuraBackend != null) mSamuraBackend.newSession(cwd);
     }
@@ -399,18 +420,34 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         mAgentStatus.permissionAnswered(sessionId, requestId);
         mTurnWakeLockPolicy.onPermissionAnswered(sessionId, requestId);
         applyTurnWakeLock();
-        reconcileAfterPermissionAnswer(sessionId);
+        reconcileAfterAnswer(sessionId);
+        updateNotification();
+    }
+
+    public void samuraAnswerElicitation(String requestId, boolean accept, JSONObject content) {
+        String sessionId = elicitationSessionId(requestId);
+        if (mSamuraBackend != null) mSamuraBackend.answerElicitation(requestId, accept, content);
+        mAgentStatus.elicitationAnswered(sessionId, requestId);
+        mTurnWakeLockPolicy.onElicitationAnswered(sessionId, requestId);
+        applyTurnWakeLock();
+        reconcileAfterAnswer(sessionId);
         updateNotification();
     }
 
     /** Reconcile the authoritative snapshot after one answer without
      *  re-posting other sessions' pops. */
-    private void reconcileAfterPermissionAnswer(String answeredSessionId) {
+    private void reconcileAfterAnswer(String answeredSessionId) {
         List<AgentStatus.PendingPermission> parsed =
                 AgentStatus.parseSnapshots(getSamuraPendingPermissionSnapshots());
+        List<AgentStatus.PendingElicitation> elicitations =
+                AgentStatus.parseElicitationSnapshots(getSamuraPendingElicitationSnapshots());
         mAgentStatus.reconcilePermissions(parsed);
+        mAgentStatus.reconcileElicitations(elicitations);
         Set<String> pendingSessions = new HashSet<>();
         for (AgentStatus.PendingPermission entry : parsed) {
+            pendingSessions.add(entry.sessionId);
+        }
+        for (AgentStatus.PendingElicitation entry : elicitations) {
             pendingSessions.add(entry.sessionId);
         }
         AgentNotifier notifier = mAgentNotifier;
@@ -422,7 +459,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         }
         if (!mAgentUiResumed) {
             for (AgentAttention.PendingNotice notice
-                    : AgentAttention.pendingNotices(parsed, true)) {
+                    : AgentAttention.pendingNotices(parsed, elicitations, true)) {
                 if (answeredSessionId != null
                         && !answeredSessionId.equals(notice.sessionId)) {
                     continue;
@@ -495,6 +532,19 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         return null;
     }
 
+    private String elicitationSessionId(String requestId) {
+        String fromStatus = mAgentStatus.sessionForElicitation(requestId);
+        if (fromStatus != null && !fromStatus.isEmpty()) return fromStatus;
+        List<AgentStatus.PendingElicitation> parsed =
+                AgentStatus.parseElicitationSnapshots(getSamuraPendingElicitationSnapshots());
+        for (AgentStatus.PendingElicitation entry : parsed) {
+            if (requestId != null && requestId.equals(entry.requestId)) {
+                return entry.sessionId;
+            }
+        }
+        return null;
+    }
+
     private void postAttention(String sessionId, String requestId,
                                AgentAttention.Event event, String toolTitle,
                                String errorMessage) {
@@ -511,16 +561,22 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     private void reconcilePendingPermissions(boolean away) {
         List<AgentStatus.PendingPermission> parsed =
                 AgentStatus.parseSnapshots(getSamuraPendingPermissionSnapshots());
+        List<AgentStatus.PendingElicitation> elicitations =
+                AgentStatus.parseElicitationSnapshots(getSamuraPendingElicitationSnapshots());
         mAgentStatus.reconcilePermissions(parsed);
+        mAgentStatus.reconcileElicitations(elicitations);
         Set<String> pendingSessions = new HashSet<>();
         for (AgentStatus.PendingPermission entry : parsed) {
+            pendingSessions.add(entry.sessionId);
+        }
+        for (AgentStatus.PendingElicitation entry : elicitations) {
             pendingSessions.add(entry.sessionId);
         }
         if (mAgentNotifier != null) {
             mAgentNotifier.cancelStaleNeedsYou(pendingSessions);
             if (away) {
                 for (AgentAttention.PendingNotice notice
-                        : AgentAttention.pendingNotices(parsed, true)) {
+                        : AgentAttention.pendingNotices(parsed, elicitations, true)) {
                     mAgentNotifier.post(notice.sessionId, notice.requestId,
                             notice.decision.kind, notice.decision.heading,
                             notice.decision.body);
@@ -546,6 +602,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
                     null, message);
         }
         mAgentStatus.clearPendingPermissions();
+        mAgentStatus.clearPendingElicitations();
         if (mAgentNotifier != null) {
             Set<String> handled = new HashSet<>(running);
             mAgentNotifier.cancelStaleNeedsYou(handled);

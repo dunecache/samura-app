@@ -46,6 +46,20 @@ public final class AgentStatus {
         }
     }
 
+    /** Parsed pending-elicitation (question form) snapshot entry. */
+    public static final class PendingElicitation {
+        public final String requestId;
+        public final String sessionId;
+        public final String title;
+
+        public PendingElicitation(String requestId, String sessionId, String title) {
+            this.requestId = requestId;
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.title = title == null || title.trim().isEmpty()
+                    ? "Question" : title;
+        }
+    }
+
     private static final class Pending {
         final String sessionId;
         final String toolTitle;
@@ -56,17 +70,31 @@ public final class AgentStatus {
         }
     }
 
+    private static final class PendingQuestion {
+        final String sessionId;
+        final String title;
+
+        PendingQuestion(String sessionId, String title) {
+            this.sessionId = sessionId;
+            this.title = title;
+        }
+    }
+
     private ProvisioningState.Phase provisioningPhase = ProvisioningState.Phase.BOOTSTRAP;
     /** sessionId insertion order: most recent last. */
     private final LinkedHashMap<String, Boolean> running = new LinkedHashMap<>();
     /** requestId -> pending, most recent last. */
     private final LinkedHashMap<String, Pending> pending = new LinkedHashMap<>();
+    /** requestId -> pending question, most recent last. */
+    private final LinkedHashMap<String, PendingQuestion> pendingQuestions =
+            new LinkedHashMap<>();
     private boolean terminalPresent;
     private boolean terminalError;
     private String terminalSessionId;
     private String terminalSessionTitle;
     private String terminalErrorText;
     private int anonymousPermissionSeq;
+    private int anonymousQuestionSeq;
 
     public synchronized void provisioning(ProvisioningState.Phase phase) {
         if (phase == null) return;
@@ -118,11 +146,46 @@ public final class AgentStatus {
         pending.clear();
     }
 
+    public synchronized void elicitationRequested(String sessionId, String requestId,
+                                                  String title) {
+        String rid = requestId == null || requestId.isEmpty()
+                ? "__anon_q_" + (++anonymousQuestionSeq) : requestId;
+        pendingQuestions.remove(rid);
+        pendingQuestions.put(rid, new PendingQuestion(normalizeSession(sessionId),
+                title == null || title.trim().isEmpty() ? "Question" : title));
+    }
+
+    public synchronized void elicitationAnswered(String sessionId, String requestId) {
+        if (requestId != null && !requestId.isEmpty()) {
+            pendingQuestions.remove(requestId);
+        }
+    }
+
+    /** Replaces pending elicitations with the authoritative ACP snapshot. */
+    public synchronized void reconcileElicitations(List<PendingElicitation> snapshots) {
+        pendingQuestions.clear();
+        if (snapshots == null) return;
+        for (PendingElicitation entry : snapshots) {
+            if (entry == null) continue;
+            String rid = entry.requestId == null || entry.requestId.isEmpty()
+                    ? "__anon_q_" + (++anonymousQuestionSeq) : entry.requestId;
+            pendingQuestions.remove(rid);
+            pendingQuestions.put(rid, new PendingQuestion(normalizeSession(entry.sessionId),
+                    entry.title == null || entry.title.trim().isEmpty()
+                            ? "Question" : entry.title));
+        }
+    }
+
+    public synchronized void clearPendingElicitations() {
+        pendingQuestions.clear();
+    }
+
     public synchronized void promptFinished(String sessionId, boolean failed,
                                             String sessionTitle, String errorMessage) {
         String sid = normalizeSession(sessionId);
         running.remove(sid);
         removePendingForSession(sid);
+        removePendingQuestionsForSession(sid);
         terminalPresent = true;
         terminalError = failed;
         terminalSessionId = sid;
@@ -137,6 +200,7 @@ public final class AgentStatus {
         String sid = normalizeSession(sessionId);
         running.remove(sid);
         removePendingForSession(sid);
+        removePendingQuestionsForSession(sid);
         terminalPresent = false;
         terminalError = false;
         terminalSessionId = null;
@@ -164,19 +228,53 @@ public final class AgentStatus {
         return entry == null ? null : entry.sessionId;
     }
 
+    public synchronized String sessionForElicitation(String requestId) {
+        if (requestId == null) return null;
+        PendingQuestion entry = pendingQuestions.get(requestId);
+        return entry == null ? null : entry.sessionId;
+    }
+
     public synchronized Snapshot snapshot() {
-        if (!pending.isEmpty()) {
-            int count = pending.size();
-            Pending last = null;
-            for (Pending entry : pending.values()) last = entry;
-            String target = last == null || last.sessionId.isEmpty()
-                    ? null : last.sessionId;
-            if (count == 1 && last != null) {
+        if (!pending.isEmpty() || !pendingQuestions.isEmpty()) {
+            int permissionCount = pending.size();
+            int questionCount = pendingQuestions.size();
+            if (permissionCount == 0) {
+                PendingQuestion last = null;
+                for (PendingQuestion entry : pendingQuestions.values()) last = entry;
+                String target = last == null || last.sessionId.isEmpty()
+                        ? null : last.sessionId;
+                if (questionCount == 1) {
+                    return new Snapshot(State.WAITING,
+                            "Waiting for you \u2014 Answer question", target);
+                }
                 return new Snapshot(State.WAITING,
-                        "Waiting for you \u2014 Allow " + last.toolTitle + "?", target);
+                        "Waiting for you \u2014 " + questionCount + " questions", target);
+            }
+            if (questionCount == 0) {
+                Pending last = null;
+                for (Pending entry : pending.values()) last = entry;
+                String target = last == null || last.sessionId.isEmpty()
+                        ? null : last.sessionId;
+                if (permissionCount == 1 && last != null) {
+                    return new Snapshot(State.WAITING,
+                            "Waiting for you \u2014 Allow " + last.toolTitle + "?", target);
+                }
+                return new Snapshot(State.WAITING,
+                        "Waiting for you \u2014 " + permissionCount + " permissions", target);
+            }
+            PendingQuestion lastQuestion = null;
+            for (PendingQuestion entry : pendingQuestions.values()) lastQuestion = entry;
+            String target = lastQuestion == null || lastQuestion.sessionId.isEmpty()
+                    ? null : lastQuestion.sessionId;
+            if (target == null) {
+                Pending lastPermission = null;
+                for (Pending entry : pending.values()) lastPermission = entry;
+                target = lastPermission == null || lastPermission.sessionId.isEmpty()
+                        ? null : lastPermission.sessionId;
             }
             return new Snapshot(State.WAITING,
-                    "Waiting for you \u2014 " + count + " permissions", target);
+                    "Waiting for you \u2014 " + (permissionCount + questionCount)
+                            + " requests", target);
         }
         if (!running.isEmpty()) {
             String target = null;
@@ -223,6 +321,22 @@ public final class AgentStatus {
         return out;
     }
 
+    /** Snapshot-based pending entries from {@code AcpClient.pendingElicitationSnapshots()}. */
+    public static List<PendingElicitation> parseElicitationSnapshots(
+            List<JSONObject> snapshots) {
+        List<PendingElicitation> out = new ArrayList<>();
+        if (snapshots == null) return out;
+        for (JSONObject snap : snapshots) {
+            if (snap == null) continue;
+            String requestId = snap.optString("requestId", "");
+            if (requestId.isEmpty()) continue;
+            String sessionId = snap.optString("sessionId", "");
+            String title = snap.optString("message", "");
+            out.add(new PendingElicitation(requestId, sessionId, title));
+        }
+        return out;
+    }
+
     private void removePendingForSession(String sessionId) {
         if (sessionId == null) return;
         List<String> toRemove = new ArrayList<>();
@@ -230,6 +344,15 @@ public final class AgentStatus {
             if (sessionId.equals(e.getValue().sessionId)) toRemove.add(e.getKey());
         }
         for (String key : toRemove) pending.remove(key);
+    }
+
+    private void removePendingQuestionsForSession(String sessionId) {
+        if (sessionId == null) return;
+        List<String> toRemove = new ArrayList<>();
+        for (Map.Entry<String, PendingQuestion> e : pendingQuestions.entrySet()) {
+            if (sessionId.equals(e.getValue().sessionId)) toRemove.add(e.getKey());
+        }
+        for (String key : toRemove) pendingQuestions.remove(key);
     }
 
     private static String normalizeSession(String sessionId) {

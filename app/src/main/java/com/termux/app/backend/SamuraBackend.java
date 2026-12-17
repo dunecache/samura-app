@@ -112,6 +112,8 @@ public final class SamuraBackend {
         @Override public void onUpdate(JSONObject params) { }
         @Override public void onPermissionRequest(String requestId, String sessionId,
                                                   JSONArray options, JSONObject raw) { }
+        @Override public void onElicitationRequest(String requestId, String sessionId,
+                                                   JSONObject schema, JSONObject raw) { }
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
         @Override public void onConfigChanged(String sessionId,
                                               List<ConfigOptionInfo> options) { }
@@ -333,6 +335,19 @@ public final class SamuraBackend {
         AcpHandle h = handle;
         if (h == null || !h.isAlive()) return Collections.emptyList();
         return h.client().pendingPermissionSnapshots();
+    }
+
+    /** Snapshot of form elicitations still awaiting an answer. */
+    public List<JSONObject> pendingElicitationSnapshots() {
+        AcpHandle h = handle;
+        if (h == null || !h.isAlive()) return Collections.emptyList();
+        return h.client().pendingElicitationSnapshots();
+    }
+
+    /** Answers a pending form elicitation (accept with content, or cancel). */
+    public void answerElicitation(String requestId, boolean accept, JSONObject content) {
+        AcpHandle h = handle;
+        if (h != null) h.client().answerElicitation(requestId, accept, content);
     }
 
     public void newSession(String cwd) {
