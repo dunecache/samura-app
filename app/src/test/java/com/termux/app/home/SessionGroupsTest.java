@@ -47,20 +47,18 @@ public class SessionGroupsTest {
                 SessionGroups.group(sessions, HOME, null);
 
         assertEquals(4, groups.size());
-        // No active project: first project group is the most recently
-        // active (web), then api, then Home, then Other.
-        assertEquals("web", groups.get(0).header);
-        assertEquals("api", groups.get(1).header);
-        assertEquals("Home", groups.get(2).home);
-        assertEquals("Other", groups.get(3).other);
+        // No active project: Home first, then remaining project groups by
+        // most-recent activity (web, then api), then Other.
+        assertEquals("Home", groups.get(0).header);
+        assertEquals("web", groups.get(1).header);
+        assertEquals("api", groups.get(2).header);
+        assertEquals("Other", groups.get(3).header);
         // Nested cwd groups under its project, agent order inside.
-        assertEquals(2, groups.get(1).sessions.size());
-        assertEquals("ses_api", groups.get(1).sessions.get(0).sessionId);
-        assertEquals("ses_api_sub", groups.get(1).sessions.get(1).sessionId);
+        assertEquals(2, groups.get(2).sessions.size());
+        assertEquals("ses_api", groups.get(2).sessions.get(0).sessionId);
+        assertEquals("ses_api_sub", groups.get(2).sessions.get(1).sessionId);
         assertEquals("ses_out", groups.get(3).sessions.get(0).sessionId);
-        assertEquals(HOME, groups.get(2).projectPath == null
-                ? HOME : groups.get(2).projectPath);
-        assertNull(groups.get(2).projectPath);
+        assertNull(groups.get(0).projectPath);
         assertNull(groups.get(3).projectPath);
     }
 
