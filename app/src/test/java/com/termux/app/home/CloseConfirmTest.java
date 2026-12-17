@@ -43,7 +43,7 @@ public class CloseConfirmTest {
         assertFalse(c.onBack(1100L));
     }
 
-    @Test public void freshFirstBackWithoutResetAfterDialogShowsHint() {
+    @Test public void resetAfterDialogShowsHintThenOpensDialogAgain() {
         CloseConfirm c = new CloseConfirm();
         assertFalse(c.onBack(0L));
         assertTrue(c.onBack(100L));
