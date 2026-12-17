@@ -141,11 +141,18 @@ public class BodyTapTest {
             tool("write", "edit", TimelineReducer.Status.RUNNING), true));
         assertFalse(BodyTap.collapsesOnBodyTap(
             tool("write", "edit", TimelineReducer.Status.PENDING), true));
-        // Non-write actions have no collapsed state at all.
-        assertFalse(BodyTap.collapsesOnBodyTap(
-            tool("read", "read", TimelineReducer.Status.DONE), true));
+        // Shell-fold actions have their own fold and no generic
+        // tool-card collapse.
         assertFalse(BodyTap.collapsesOnBodyTap(
             tool("shell", "execute", TimelineReducer.Status.DONE), true));
+        // A generic tool card collapses while running and after
+        // success; a failed tool stays expanded and loud.
+        assertTrue(BodyTap.collapsesOnBodyTap(
+            tool("read", "read", TimelineReducer.Status.RUNNING), true));
+        assertTrue(BodyTap.collapsesOnBodyTap(
+            tool("read", "read", TimelineReducer.Status.DONE), true));
+        assertFalse(BodyTap.collapsesOnBodyTap(
+            tool("read", "read", TimelineReducer.Status.FAILED), true));
         // Agent markdown code fences (#28) are static blocks.
         TimelineReducer.Item agent = new TimelineReducer.Item(
             TimelineReducer.Kind.AGENT, "m1");
@@ -200,6 +207,23 @@ public class BodyTapTest {
         assertFalse(BodyTap.toggle(tasks, key));
         assertFalse(TaskCard.isExpanded(running, tasks.contains(key)));
         assertEquals(0, tasks.size());
+    }
+
+    @Test
+    public void genericToolBodyTapRoundTripOnToolLatch() {
+        Set<String> tools = new HashSet<>();
+        String key = "call_1";
+        TimelineReducer.Item done = tool("read", "read", TimelineReducer.Status.DONE);
+        assertFalse(ToolCollapse.isExpanded(done, tools.contains(key)));
+
+        assertTrue("summary tap expands", BodyTap.toggle(tools, key));
+        assertTrue(ToolCollapse.isExpanded(done, tools.contains(key)));
+        assertTrue(BodyTap.collapsesOnBodyTap(done,
+            ToolCollapse.isExpanded(done, tools.contains(key))));
+
+        assertFalse("body tap collapses", BodyTap.toggle(tools, key));
+        assertFalse(ToolCollapse.isExpanded(done, tools.contains(key)));
+        assertEquals(0, tools.size());
     }
 
     @Test

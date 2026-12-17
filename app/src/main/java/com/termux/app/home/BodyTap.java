@@ -83,7 +83,8 @@ public final class BodyTap {
                                              boolean currentlyExpanded) {
         if (item == null || !currentlyExpanded) return false;
         return WriteCollapse.collapsesByDefault(item)
-            || TaskCard.collapsesByDefault(item);
+            || TaskCard.collapsesByDefault(item)
+            || ToolCollapse.collapsesByDefault(item);
     }
 
     /**
