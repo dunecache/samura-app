@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.service.notification.StatusBarNotification;
 
+import com.termux.R;
 import com.termux.app.backend.AgentAttention;
 import com.termux.app.backend.AgentStatus;
 import com.termux.shared.termux.TermuxConstants.TERMUX_APP.TERMUX_SERVICE;
