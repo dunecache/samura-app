@@ -23,6 +23,25 @@ public final class Projects {
         return new File(homeDir, ROOT_NAME);
     }
 
+    /** The projects root path for a home path (trailing slash trimmed);
+     *  empty when {@code homePath} is null/empty. */
+    public static String rootForPath(String homePath) {
+        if (homePath == null || homePath.isEmpty()) return "";
+        return trimTrailingSlash(homePath) + "/" + ROOT_NAME;
+    }
+
+    /**
+     * True when {@code cwd} is {@code projectPath} itself or inside it
+     * (trailing slashes normalized on both sides).
+     */
+    public static boolean isInside(String cwd, String projectPath) {
+        if (cwd == null || cwd.isEmpty() || projectPath == null
+                || projectPath.isEmpty()) return false;
+        String dir = trimTrailingSlash(projectPath);
+        String path = trimTrailingSlash(cwd);
+        return path.equals(dir) || path.startsWith(dir + "/");
+    }
+
     /**
      * True for a name that can safely become one directory segment under
      * the projects root (#32): trimmed non-empty, at most 64 chars, no

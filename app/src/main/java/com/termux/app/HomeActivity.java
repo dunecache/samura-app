@@ -69,6 +69,7 @@ import com.termux.app.home.ModelPicker;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.PromptError;
 import com.termux.app.home.RingView;
+import com.termux.app.home.SessionGroups;
 import com.termux.app.home.SessionTitle;
 import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
@@ -4173,7 +4174,38 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (sessions.isEmpty()) {
             container.addView(makeText("No sessions yet", 14f, mMuteColor));
         }
-        for (final AgentSessionInfo info : sessions) {
+        // Grouped by project (#33): short-name headers, Home and Other
+        // buckets, active project first then recency. Rows keep agent
+        // order inside their group.
+        List<SessionGroups.Group> groups = SessionGroups.group(sessions,
+                TermuxConstants.TERMUX_HOME_DIR_PATH, mActiveProjectPath);
+        for (final SessionGroups.Group group : groups) {
+            final boolean canSetProject = group.canSetActiveProject();
+            TextView groupHeader = makeText(group.header, 12f, mMuteColor);
+            groupHeader.setAllCaps(true);
+            groupHeader.setMinimumHeight(dp(44));
+            groupHeader.setGravity(Gravity.CENTER_VERTICAL);
+            groupHeader.setPadding(dp(12), dp(8), dp(12), dp(4));
+            if (canSetProject) {
+                groupHeader.setClickable(true);
+                groupHeader.setFocusable(true);
+                groupHeader.setContentDescription(
+                        "Set active project " + group.header);
+                groupHeader.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (mService == null) return;
+                        if (mService.samuraSetActiveProject(group.projectPath)) {
+                            refreshActiveProjectFromService();
+                            rebuildSessionsRows();
+                            showToast("Project: " + group.header);
+                        } else {
+                            showToast("Project unavailable");
+                        }
+                    }
+                });
+            }
+            container.addView(groupHeader);
+            for (final AgentSessionInfo info : group.sessions) {
             boolean active = info.sessionId != null
                     && info.sessionId.equals(mActiveSessionId);
             LinearLayout row = new LinearLayout(this);
@@ -4212,8 +4244,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             final String name = info.title != null && !info.title.isEmpty()
                 ? info.title : shortSessionId(info.sessionId == null ? "" : info.sessionId);
             texts.addView(makeText(name, 15f, mInkColor));
-            String sub = info.cwd != null && !info.cwd.isEmpty() ? info.cwd : "Session";
-            texts.addView(makeText(sub, 12f, mMuteColor));
+            // Only the Other bucket keeps the raw cwd subline: grouped
+            // known projects carry their short name in the header above
+            // (#33); Home is self-evident.
+            if (group.other) {
+                String sub = info.cwd != null && !info.cwd.isEmpty()
+                        ? info.cwd : "Session";
+                texts.addView(makeText(sub, 12f, mMuteColor));
+            }
             row.addView(texts);
 
             // Delete affordance (#20): trailing text button with a
@@ -4260,6 +4298,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 }
             });
             container.addView(row);
+            }
         }
     }
 
