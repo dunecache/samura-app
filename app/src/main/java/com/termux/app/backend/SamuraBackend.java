@@ -915,7 +915,8 @@ public final class SamuraBackend {
         AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
             listener.onStatus("acp not running");
-            listener.onPromptFinished(sessionId, "acp not running");
+            listener.onPromptFinished(sessionId, "acp not running",
+                    BackendListener.PromptOutcome.FAILED);
             return;
         }
         final AcpHandle promptHandle = h;
@@ -928,14 +929,16 @@ public final class SamuraBackend {
         h.client().prompt(sessionId, text, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 onPromptDone(promptHandle, sessionId,
-                    r == null ? "end_turn" : r.optString("stopReason", "end_turn"));
+                    r == null ? "end_turn" : r.optString("stopReason", "end_turn"),
+                    BackendListener.PromptOutcome.SUCCESS);
             }
         }, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject error) {
                 String message = error == null ? "prompt error"
                     : error.optString("message", error.toString());
                 listener.onStatus("prompt error: " + message);
-                onPromptDone(promptHandle, sessionId, message);
+                onPromptDone(promptHandle, sessionId, message,
+                        BackendListener.PromptOutcome.FAILED);
             }
         });
     }
@@ -949,8 +952,9 @@ public final class SamuraBackend {
      * not come through here: there is no live handle to refresh
      * against.
      */
-    private void onPromptDone(AcpHandle h, String sessionId, String reason) {
-        listener.onPromptFinished(sessionId, reason);
+    private void onPromptDone(AcpHandle h, String sessionId, String reason,
+                              BackendListener.PromptOutcome outcome) {
+        listener.onPromptFinished(sessionId, reason, outcome);
         scheduleTitleRefreshAfterPrompt(h, sessionId);
     }
 
@@ -1469,8 +1473,12 @@ public final class SamuraBackend {
                     if (running && (h == null || !h.isAlive())) {
                         if (provisioningHalted) continue;
                         if (System.currentTimeMillis() < nextRetryAtMs) continue;
+                        boolean liveHandleDied = h != null;
                         synchronized (lock) {
                             if (handle == h) handle = null;
+                        }
+                        if (liveHandleDied) {
+                            listener.onBackendHandleLost();
                         }
                         respawnSweep.run();
                         spawnAndInitialize();

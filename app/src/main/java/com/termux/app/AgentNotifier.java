@@ -1,0 +1,216 @@
+package com.termux.app;
+
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.service.notification.StatusBarNotification;
+
+import com.termux.R;
+import com.termux.app.backend.AgentAttention;
+import com.termux.shared.notification.NotificationUtils;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Service-owned agent notifications (#46/#49/#50/#51): per-session
+ * transient pops with a stable tag + id map, and stale-pop
+ * reconciliation on service start.
+ */
+public final class AgentNotifier {
+
+    public static final String CHANNEL_STATUS = "samura_status";
+    public static final String CHANNEL_NEEDS_YOU = "samura_agent_needs_you";
+    public static final String CHANNEL_DONE = "samura_agent_done";
+
+    /** Tag shared by every transient agent pop; the sticky status is untagged. */
+    public static final String TAG = "samura_agent";
+
+    public static final String EXTRA_SESSION_ID = "com.termux.app.agent.session_id";
+    public static final String EXTRA_REQUEST_ID = "com.termux.app.agent.request_id";
+
+    private static final int POP_ID_BASE = 2000;
+    private static final int BRAND_COLOR = 0xFF607D8B;
+
+    public enum PopKind { NEEDS_YOU, DONE }
+
+    private final Context context;
+    private final NotificationManager notificationManager;
+    private final Map<String, Integer> idsBySession = new HashMap<>();
+    private final Map<String, PopKind> kindBySession = new HashMap<>();
+    private final Map<String, String> signatureBySession = new HashMap<>();
+    private int nextId = POP_ID_BASE;
+
+    public AgentNotifier(Context context) {
+        this.context = context.getApplicationContext();
+        this.notificationManager = (NotificationManager) this.context
+                .getSystemService(Context.NOTIFICATION_SERVICE);
+    }
+
+    /** Creates the sticky status channel and both high-importance pop channels. */
+    public static void createChannels(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationUtils.setupNotificationChannel(context, CHANNEL_STATUS,
+                "Samura status", NotificationManager.IMPORTANCE_LOW);
+        NotificationUtils.setupNotificationChannel(context, CHANNEL_NEEDS_YOU,
+                "Needs you", NotificationManager.IMPORTANCE_HIGH);
+        NotificationUtils.setupNotificationChannel(context, CHANNEL_DONE,
+                "Agent done", NotificationManager.IMPORTANCE_HIGH);
+    }
+
+    /** Deep-link intent targeting a session (and optionally a pending request). */
+    public static Intent launchIntent(Context context, String sessionId,
+                                      String requestId) {
+        Intent intent = new Intent(context, HomeActivity.class);
+        intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (sessionId != null && !sessionId.isEmpty()) {
+            intent.putExtra(EXTRA_SESSION_ID, sessionId);
+        }
+        if (requestId != null && !requestId.isEmpty()) {
+            intent.putExtra(EXTRA_REQUEST_ID, requestId);
+        }
+        return intent;
+    }
+
+    public static int pendingIntentFlags() {
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return flags;
+    }
+
+    /**
+     * Cancels any surviving tagged pops (best effort). Called on service
+     * start before posting new ones, and on service destroy. The sticky
+     * foreground status is untagged and is left alone.
+     */
+    public void reconcileOnStart() {
+        List<Integer> known;
+        synchronized (this) {
+            known = new ArrayList<>(idsBySession.values());
+            idsBySession.clear();
+            kindBySession.clear();
+            signatureBySession.clear();
+        }
+        if (notificationManager == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                StatusBarNotification[] active =
+                        notificationManager.getActiveNotifications();
+                if (active != null) {
+                    for (StatusBarNotification sbn : active) {
+                        if (sbn != null && TAG.equals(sbn.getTag())) {
+                            notificationManager.cancel(TAG, sbn.getId());
+                        }
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort reconciliation; fall back to known ids.
+            }
+        }
+        for (Integer id : known) {
+            if (id != null) notificationManager.cancel(TAG, id);
+        }
+    }
+
+    public void cancelAll() {
+        reconcileOnStart();
+    }
+
+    public void cancelSession(String sessionId) {
+        if (sessionId == null) return;
+        Integer id;
+        synchronized (this) {
+            id = idsBySession.remove(sessionId);
+            kindBySession.remove(sessionId);
+            signatureBySession.remove(sessionId);
+        }
+        if (id != null && notificationManager != null) {
+            notificationManager.cancel(TAG, id);
+        }
+    }
+
+    /** Cancels Needs-you pops for sessions no longer in the pending set. */
+    public void cancelStaleNeedsYou(Collection<String> pendingSessions) {
+        List<String> stale = new ArrayList<>();
+        synchronized (this) {
+            for (Map.Entry<String, PopKind> e : kindBySession.entrySet()) {
+                if (e.getValue() == PopKind.NEEDS_YOU
+                        && (pendingSessions == null
+                                || !pendingSessions.contains(e.getKey()))) {
+                    stale.add(e.getKey());
+                }
+            }
+        }
+        for (String sessionId : stale) cancelSession(sessionId);
+    }
+
+    public void post(String sessionId, String requestId,
+                     AgentAttention.Kind kind, String heading, String body) {
+        if (notificationManager == null) return;
+        if (kind == null || kind == AgentAttention.Kind.NONE) return;
+        if (sessionId == null) sessionId = "";
+        final int id;
+        boolean unchanged;
+        String signature = kind + "|"
+                + (requestId == null ? "" : requestId) + "|"
+                + (heading == null ? "" : heading) + "|"
+                + (body == null ? "" : body);
+        synchronized (this) {
+            Integer existing = idsBySession.get(sessionId);
+            if (existing == null) {
+                existing = nextId++;
+                idsBySession.put(sessionId, existing);
+            }
+            id = existing;
+            kindBySession.put(sessionId,
+                    kind == AgentAttention.Kind.NEEDS_YOU
+                            ? PopKind.NEEDS_YOU : PopKind.DONE);
+            unchanged = signature.equals(signatureBySession.get(sessionId));
+            signatureBySession.put(sessionId, signature);
+        }
+        if (unchanged && isActiveAndShowing(id)) return;
+        String channelId = kind == AgentAttention.Kind.NEEDS_YOU
+                ? CHANNEL_NEEDS_YOU : CHANNEL_DONE;
+        Intent launch = launchIntent(context, sessionId, requestId);
+        PendingIntent contentIntent = PendingIntent.getActivity(context, id,
+                launch, pendingIntentFlags());
+        Notification.Builder builder = NotificationUtils.geNotificationBuilder(
+                context, channelId, Notification.PRIORITY_HIGH,
+                "Samura \u00b7 " + heading, body, body,
+                contentIntent, null, NotificationUtils.NOTIFICATION_MODE_SOUND_AND_VIBRATE);
+        if (builder == null) return;
+        builder.setSmallIcon(R.drawable.ic_service_notification);
+        builder.setColor(BRAND_COLOR);
+        builder.setAutoCancel(true);
+        builder.setGroup(TAG);
+        notificationManager.notify(TAG, id, builder.build());
+    }
+
+    /** Guarded API 23+ check so an unchanged re-post does not re-alert a
+     *  still-visible pop (swiped-away or dismissed pops do re-post). */
+    private boolean isActiveAndShowing(int id) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false;
+        try {
+            StatusBarNotification[] active =
+                    notificationManager.getActiveNotifications();
+            if (active == null) return false;
+            for (StatusBarNotification sbn : active) {
+                if (sbn != null && TAG.equals(sbn.getTag())
+                        && sbn.getId() == id) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return false;
+    }
+}

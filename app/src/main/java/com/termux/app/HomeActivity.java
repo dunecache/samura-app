@@ -58,6 +58,7 @@ import com.termux.app.backend.AgentSessionInfo;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.Projects;
+import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BodyTap;
@@ -139,6 +140,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // covers ~12 s of backend load/new latency. Bounded because effort
     // is model-dependent and may never be confirmed (spike #18).
     private static final int CHIP_REFRESH_MAX_ATTEMPTS = 40;
+    private static final long AWAY_DEBOUNCE_MS = 750L;
     private static final Typeface MEDIUM =
         Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
@@ -283,6 +285,47 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private boolean mResumed;
     private boolean mListenerRegistered;
     private boolean mSessionInitDone;
+    private String mPendingDeepLinkSessionId;
+
+    private final Runnable mAwayRunnable = new Runnable() {
+        @Override public void run() {
+            if (!mResumed && mService != null) {
+                mService.setAgentUiResumed(false);
+            }
+        }
+    };
+
+    private final ProvisioningState.Listener mProvisioningListener =
+            new ProvisioningState.Listener() {
+                @Override public void onProvisioningState(
+                        final ProvisioningState.Snapshot snapshot) {
+                    if (snapshot == null) return;
+                    if (snapshot.phase == ProvisioningState.Phase.READY) {
+                        mMainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                if (isFinishing() || isDestroyed()) return;
+                                if (mPendingDeepLinkSessionId != null) {
+                                    handlePendingDeepLinkIfReady();
+                                } else if (!mSessionInitDone) {
+                                    handleSessionOnConnect();
+                                }
+                            }
+                        });
+                    } else if (snapshot.phase == ProvisioningState.Phase.FAILED) {
+                        mMainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                if (isFinishing() || isDestroyed()) return;
+                                if (mPendingDeepLinkSessionId == null) return;
+                                mPendingDeepLinkSessionId = null;
+                                mSessionInitDone = false;
+                                mLastStatus = "Setup failed";
+                                showToast("Setup failed");
+                                updateStatusSubline();
+                            }
+                        });
+                    }
+                }
+            };
 
     private String mActiveSessionId;
     private String mActiveProjectPath;
@@ -413,6 +456,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             if (ActiveSessionGuard.shouldAdoptPolled(
                     mActiveSessionId, current, mPollPreviousId)) {
                 mActiveSessionId = current;
+                pushAgentUiSession();
                 mPolling = false;
                 mIntentionallyNoSession = false;
                 // Anything streamed in while the active id was unknown
@@ -684,6 +728,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         mPendingDeleteSessionId = null;
                         resetTimelineState();
                         mActiveSessionId = null;
+                        pushAgentUiSession();
                         mPollSuccessToast = null;
                         if (backendActive == null) {
                             // Intentionally session-less: the deleted
@@ -741,6 +786,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Logger.logDebug(LOG_TAG, "onCreate");
+        captureDeepLink(getIntent());
 
         setContentView(R.layout.activity_home);
 
@@ -876,10 +922,24 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureDeepLink(intent);
+        if (mService != null) {
+            if (mResumed) mService.setAgentUiResumed(true);
+            mService.acknowledgeAgentStatus();
+        }
+        handlePendingDeepLinkIfReady();
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
         mResumed = true;
+        mMainHandler.removeCallbacks(mAwayRunnable);
         tryRegisterListener();
+        pushUiStateToService();
         updateTickerState();
         updateConfigChips();
     }
@@ -887,17 +947,29 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     @Override
     public void onPause() {
         super.onPause();
+        boolean changing = isChangingConfigurations();
         mResumed = false;
         mMainHandler.removeCallbacks(mElapsedTicker);
         mTickerRunning = false;
         mMainHandler.removeCallbacks(mChipRefreshRunnable);
         mChipRefreshPending = false;
         clearListener();
+        mMainHandler.removeCallbacks(mAwayRunnable);
+        if (mService != null && !changing) {
+            mMainHandler.postDelayed(mAwayRunnable, AWAY_DEBOUNCE_MS);
+        }
     }
 
     @Override
     public void onDestroy() {
         Logger.logDebug(LOG_TAG, "onDestroy");
+        mMainHandler.removeCallbacks(mAwayRunnable);
+        if (mService != null && !isChangingConfigurations()) {
+            mService.setAgentUiResumed(false);
+        }
+        if (mService != null) {
+            mService.getProvisioningState().unsubscribe(mProvisioningListener);
+        }
         mMainHandler.removeCallbacks(mChipRefreshRunnable);
         mChipRefreshPending = false;
         mMainHandler.removeCallbacksAndMessages(null);
@@ -930,6 +1002,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         Logger.logDebug(LOG_TAG, "onServiceConnected");
         mService = ((TermuxService.LocalBinder) service).service;
         mChipRefreshAttempts = 0;
+        mService.getProvisioningState().subscribe(mProvisioningListener);
+        pushUiStateToService();
         tryRegisterListener();
         updateConfigChips();
         handleSessionOnConnect();
@@ -938,6 +1012,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     @Override
     public void onServiceDisconnected(ComponentName name) {
         Logger.logDebug(LOG_TAG, "onServiceDisconnected");
+        if (mService != null) {
+            mService.getProvisioningState().unsubscribe(mProvisioningListener);
+        }
         mService = null;
         mListenerRegistered = false;
         mActiveProjectPath = null;
@@ -978,6 +1055,97 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateHeaderTitle();
     }
 
+    private void pushUiStateToService() {
+        if (mService == null) return;
+        if (mResumed) mService.setAgentUiResumed(true);
+        mService.setAgentUiSession(mActiveSessionId);
+    }
+
+    private void pushAgentUiSession() {
+        if (mService != null) mService.setAgentUiSession(mActiveSessionId);
+    }
+
+    private void captureDeepLink(Intent intent) {
+        if (intent == null) return;
+        String sessionId = intent.getStringExtra(AgentNotifier.EXTRA_SESSION_ID);
+        // Consume the extras so a configuration-change recreation cannot
+        // re-target the session from the original launch intent.
+        intent.removeExtra(AgentNotifier.EXTRA_SESSION_ID);
+        intent.removeExtra(AgentNotifier.EXTRA_REQUEST_ID);
+        if (sessionId == null || sessionId.isEmpty()) return;
+        mPendingDeepLinkSessionId = sessionId;
+    }
+
+    private void handlePendingDeepLinkIfReady() {
+        if (mService == null || mPendingDeepLinkSessionId == null) return;
+        ProvisioningState.Snapshot snapshot =
+                mService.getProvisioningState().snapshot();
+        if (snapshot == null || snapshot.phase != ProvisioningState.Phase.READY) {
+            return;
+        }
+        resolvePendingDeepLink();
+    }
+
+    private boolean isKnownSession(String sessionId) {
+        if (mService == null || sessionId == null) return false;
+        if (sessionId.equals(mService.getActiveSamuraSessionId())) return true;
+        List<SessionRegistry.SessionInfo> persisted = mService.getSamuraSessions();
+        if (persisted != null) {
+            for (SessionRegistry.SessionInfo info : persisted) {
+                if (info != null && sessionId.equals(info.sessionId)) return true;
+            }
+        }
+        List<AgentSessionInfo> agent = mService.getSamuraAgentSessions();
+        if (agent != null) {
+            for (AgentSessionInfo info : agent) {
+                if (info != null && sessionId.equals(info.sessionId)) return true;
+            }
+        }
+        return false;
+    }
+
+    private void resolvePendingDeepLink() {
+        if (mService == null) return;
+        String target = mPendingDeepLinkSessionId;
+        if (target == null) return;
+        mPendingDeepLinkSessionId = null;
+        mSessionInitDone = true;
+        mMainHandler.removeCallbacks(mPollRunnable);
+        mPolling = false;
+        mPollSuccessToast = null;
+        if (target.equals(mActiveSessionId)) {
+            mService.acknowledgeAgentStatus();
+            mService.setAgentUiSession(target);
+            presentPendingPermissionSnapshots();
+            return;
+        }
+        if (!isKnownSession(target)) {
+            fallbackFromUnknownDeepLink();
+            return;
+        }
+        switchToSession(target);
+    }
+
+    private void fallbackFromUnknownDeepLink() {
+        if (mService == null) return;
+        String previous = mService.getActiveSamuraSessionId();
+        mPendingDeleteSessionId = null;
+        mIntentionallyNoSession = false;
+        resetTimelineState();
+        mActiveSessionId = null;
+        pushAgentUiSession();
+        updateHeaderTitle();
+        updateComposerState();
+        updateStatusSubline();
+        updateConfigChips();
+        mLastStatus = "Session not found";
+        showToast("Session not found");
+        updateStatusSubline();
+        mService.samuraNewSession(mService.getSamuraActiveProjectCwd());
+        refreshActiveProjectFromService();
+        startPollForNewSession(previous);
+    }
+
     private void clearListener() {
         if (mService != null && mListenerRegistered) {
             mService.setSamuraBackendListener(null);
@@ -994,6 +1162,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      */
     private void handleSessionOnConnect() {
         if (mService == null) return;
+        if (mPendingDeepLinkSessionId != null) {
+            mSessionInitDone = true;
+            handlePendingDeepLinkIfReady();
+            updateStatusSubline();
+            return;
+        }
         if (mSessionInitDone) {
             // Reconnect after a disconnect stopped the poll (the poll
             // runnable clears mPolling when the service vanished) while
@@ -4958,6 +5132,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mMainHandler.removeCallbacks(mPollRunnable);
         resetTimelineState();
         mActiveSessionId = sessionId;
+        pushAgentUiSession();
         mReducer.setSessionId(sessionId);
         updateHeaderTitle();
         updateComposerState();
@@ -4979,6 +5154,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         String previous = mService.getActiveSamuraSessionId();
         resetTimelineState();
         mActiveSessionId = null;
+        pushAgentUiSession();
         updateHeaderTitle();
         updateComposerState();
         updateStatusSubline();

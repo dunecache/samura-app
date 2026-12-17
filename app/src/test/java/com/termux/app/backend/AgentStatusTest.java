@@ -1,0 +1,209 @@
+package com.termux.app.backend;
+
+import org.json.JSONObject;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+@RunWith(RobolectricTestRunner.class)
+public class AgentStatusTest {
+
+    @Test public void startingToReady() {
+        AgentStatus status = new AgentStatus();
+        assertEquals(AgentStatus.State.STARTING, status.snapshot().state);
+        assertEquals("Starting", status.snapshot().text);
+        status.provisioning(ProvisioningState.Phase.READY);
+        assertEquals(AgentStatus.State.READY, status.snapshot().state);
+        assertEquals("Ready", status.snapshot().text);
+    }
+
+    @Test public void provisioningFailureShowsSetupFailed() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.FAILED);
+        assertEquals(AgentStatus.State.SETUP_FAILED, status.snapshot().state);
+        assertEquals("Setup failed", status.snapshot().text);
+    }
+
+    @Test public void promptStartIsRunning() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        AgentStatus.Snapshot snap = status.snapshot();
+        assertEquals(AgentStatus.State.RUNNING, snap.state);
+        assertEquals("Agent running", snap.text);
+        assertEquals("ses_1", snap.sessionId);
+        assertTrue(status.runningSessionIds().contains("ses_1"));
+    }
+
+    @Test public void permissionRequestIsWaitingWithToolTitle() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.permissionRequested("ses_1", "req_1", "bash");
+        AgentStatus.Snapshot snap = status.snapshot();
+        assertEquals(AgentStatus.State.WAITING, snap.state);
+        assertEquals("Waiting for you \u2014 Allow bash?", snap.text);
+        assertEquals("ses_1", snap.sessionId);
+        assertEquals("ses_1", status.sessionForPermission("req_1"));
+        assertEquals(null, status.sessionForPermission("nope"));
+    }
+
+    @Test public void multiplePermissionsUseCount() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.permissionRequested("ses_1", "req_1", "bash");
+        status.permissionRequested("ses_1", "req_2", "edit");
+        AgentStatus.Snapshot snap = status.snapshot();
+        assertEquals(AgentStatus.State.WAITING, snap.state);
+        assertEquals("Waiting for you \u2014 2 permissions", snap.text);
+    }
+
+    @Test public void answerLastPermissionTurnResumes() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.permissionRequested("ses_1", "req_1", "bash");
+        status.permissionAnswered("ses_1", "req_1");
+        assertEquals(AgentStatus.State.RUNNING, status.snapshot().state);
+        assertEquals("Agent running", status.snapshot().text);
+    }
+
+    @Test public void answerLastPermissionTurnEndsDone() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.permissionRequested("ses_1", "req_1", "bash");
+        status.permissionAnswered("ses_1", "req_1");
+        status.promptFinished("ses_1", false, "Fix tests", null);
+        AgentStatus.Snapshot snap = status.snapshot();
+        assertEquals(AgentStatus.State.DONE, snap.state);
+        assertEquals("Done \u2014 Fix tests", snap.text);
+        assertEquals("ses_1", snap.sessionId);
+    }
+
+    @Test public void finishShowsDoneAndFailureShowsError() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.promptFinished("ses_1", false, "Fix tests", null);
+        assertEquals(AgentStatus.State.DONE, status.snapshot().state);
+
+        AgentStatus failed = new AgentStatus();
+        failed.provisioning(ProvisioningState.Phase.READY);
+        failed.promptStarted("ses_1");
+        failed.promptFinished("ses_1", true, "Fix tests", "rate limited");
+        assertEquals(AgentStatus.State.ERROR, failed.snapshot().state);
+        assertEquals("rate limited", failed.snapshot().text);
+
+        AgentStatus failedFallback = new AgentStatus();
+        failedFallback.provisioning(ProvisioningState.Phase.READY);
+        failedFallback.promptStarted("ses_1");
+        failedFallback.promptFinished("ses_1", true, null, " ");
+        assertEquals(AgentStatus.State.ERROR, failedFallback.snapshot().state);
+        assertEquals("Finished with an error", failedFallback.snapshot().text);
+    }
+
+    @Test public void precedenceWaitingBeatsRunningBeatsSetupFailedBeatsDoneBeatsReady() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.FAILED);
+        status.promptStarted("a");
+        status.promptStarted("b");
+        status.permissionRequested("a", "req_1", "bash");
+        assertEquals(AgentStatus.State.WAITING, status.snapshot().state);
+
+        status.permissionAnswered("a", "req_1");
+        assertEquals(AgentStatus.State.RUNNING, status.snapshot().state);
+
+        status.promptFinished("a", true, "A", "boom");
+        status.promptFinished("b", true, "B", "boom");
+        assertEquals(AgentStatus.State.SETUP_FAILED, status.snapshot().state);
+
+        status.provisioning(ProvisioningState.Phase.READY);
+        assertEquals(AgentStatus.State.ERROR, status.snapshot().state);
+
+        status.acknowledged();
+        assertEquals(AgentStatus.State.READY, status.snapshot().state);
+    }
+
+    @Test public void multipleSessionsOneWaitingOneRunningShowsWaiting() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("a");
+        status.promptStarted("b");
+        status.permissionRequested("a", "req_1", "bash");
+        assertEquals(AgentStatus.State.WAITING, status.snapshot().state);
+        status.permissionAnswered("a", "req_1");
+        assertEquals(AgentStatus.State.RUNNING, status.snapshot().state);
+    }
+
+    @Test public void donePersistsWhileWatchingUntilAcknowledged() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("a");
+        status.promptFinished("a", false, "Session A", null);
+        assertEquals(AgentStatus.State.DONE, status.snapshot().state);
+        assertEquals(AgentStatus.State.DONE, status.snapshot().state);
+        status.acknowledged();
+        assertEquals(AgentStatus.State.READY, status.snapshot().state);
+    }
+
+    @Test public void textFallbacksForToolAndSession() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("a");
+        status.permissionRequested("a", "req_1", "  ");
+        assertEquals("Waiting for you \u2014 Allow tool?", status.snapshot().text);
+
+        AgentStatus done = new AgentStatus();
+        done.provisioning(ProvisioningState.Phase.READY);
+        done.promptStarted("a");
+        done.promptFinished("a", false, null, null);
+        assertEquals("Done \u2014 Session", done.snapshot().text);
+    }
+
+    @Test public void parseSnapshotsReadsRequestSessionAndToolCall() throws Exception {
+        List<JSONObject> raw = new ArrayList<>();
+        JSONObject first = new JSONObject();
+        first.put("requestId", "req_1");
+        first.put("sessionId", "ses_1");
+        JSONObject toolCall = new JSONObject();
+        toolCall.put("title", "Run bash");
+        first.put("toolCall", toolCall);
+        raw.add(first);
+
+        JSONObject second = new JSONObject();
+        second.put("requestId", "");
+        raw.add(second);
+
+        JSONObject third = new JSONObject();
+        third.put("requestId", "req_2");
+        third.put("sessionId", "ses_2");
+        JSONObject nameOnly = new JSONObject();
+        nameOnly.put("name", "edit");
+        third.put("toolCall", nameOnly);
+        raw.add(third);
+
+        List<AgentStatus.PendingPermission> parsed =
+                AgentStatus.parseSnapshots(raw);
+        assertEquals(2, parsed.size());
+        assertEquals("req_1", parsed.get(0).requestId);
+        assertEquals("ses_1", parsed.get(0).sessionId);
+        assertEquals("Run bash", parsed.get(0).toolTitle);
+        assertEquals("req_2", parsed.get(1).requestId);
+        assertEquals("edit", parsed.get(1).toolTitle);
+
+        AgentStatus status = new AgentStatus();
+        status.reconcilePermissions(parsed);
+        assertTrue(status.snapshot().state == AgentStatus.State.WAITING);
+        assertEquals("Waiting for you \u2014 2 permissions", status.snapshot().text);
+        assertTrue(AgentStatus.parseSnapshots(Arrays.asList((JSONObject) null)).isEmpty());
+    }
+}

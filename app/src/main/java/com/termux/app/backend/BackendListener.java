@@ -7,6 +7,10 @@ import java.util.List;
 
 /** Callbacks from the backend (ACP client) to whoever drives the app. */
 public interface BackendListener {
+    /** Explicit prompt outcome supplied by the backend (not inferred
+     *  from the stop-reason string). */
+    enum PromptOutcome { SUCCESS, FAILED }
+
     void onStatus(String status);
 
     /** Raw `session/update` params, passed through uninterpreted. */
@@ -21,6 +25,23 @@ public interface BackendListener {
      * error message on failure.
      */
     void onPromptFinished(String sessionId, String stopReasonOrError);
+
+    /**
+     * Typed prompt-completion callback: {@code outcome} is the backend's
+     * explicit success/failure result. The default delegates to the legacy
+     * two-argument callback so existing drivers keep working.
+     */
+    default void onPromptFinished(String sessionId, String stopReasonOrError,
+                                  PromptOutcome outcome) {
+        onPromptFinished(sessionId, stopReasonOrError);
+    }
+
+    /**
+     * The live ACP handle died (or was invalidated and will be respawned)
+     * without a prompt result; in-flight turns must be treated as failed.
+     */
+    default void onBackendHandleLost() {
+    }
 
     /**
      * Agent-confirmed config options for {@code sessionId} (captured from a

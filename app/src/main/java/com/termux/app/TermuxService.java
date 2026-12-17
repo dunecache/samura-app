@@ -49,7 +49,9 @@ import com.termux.shared.shell.command.ExecutionCommand.ShellCreateMode;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
+import com.termux.app.backend.AgentAttention;
 import com.termux.app.backend.AgentSessionInfo;
+import com.termux.app.backend.AgentStatus;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.BinaryProvisioner;
 import com.termux.app.backend.ConfigOptionInfo;
@@ -58,6 +60,7 @@ import com.termux.app.backend.Projects;
 import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
+import com.termux.app.backend.TurnWakeLockPolicy;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -65,7 +68,9 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.TimeZone;
 
 /**
@@ -125,6 +130,28 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
      */
     private final ProvisioningState mProvisioningState = new ProvisioningState();
 
+    /** Sticky status + pop policy state (#46/#49). */
+    private final AgentStatus mAgentStatus = new AgentStatus();
+    private final TurnWakeLockPolicy mTurnWakeLockPolicy = new TurnWakeLockPolicy();
+    private final Set<String> mUserCancelledSessions =
+            Collections.synchronizedSet(new HashSet<String>());
+    private final Set<String> mHandleLostFailedSessions =
+            Collections.synchronizedSet(new HashSet<String>());
+    private AgentNotifier mAgentNotifier;
+    private PowerManager.WakeLock mTurnWakeLock;
+    private static final long TURN_WAKE_LOCK_TIMEOUT_MS = 3_600_000L;
+    private volatile boolean mServiceDestroyed;
+    private volatile boolean mAgentUiResumed;
+    private volatile String mAgentUiSessionId;
+
+    private final ProvisioningState.Listener mProvisioningListener =
+            new ProvisioningState.Listener() {
+                @Override public void onProvisioningState(ProvisioningState.Snapshot snapshot) {
+                    mAgentStatus.provisioning(snapshot.phase);
+                    updateNotification();
+                }
+            };
+
     /** UI-layer listener registered by whichever activity drives the backend. */
     private volatile BackendListener mBackendDriverListener;
 
@@ -144,11 +171,60 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
                                                   JSONArray options, JSONObject raw) {
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onPermissionRequest(requestId, sessionId, options, raw);
+            String toolTitle = AgentAttention.toolTitleFromRaw(raw);
+            mAgentStatus.permissionRequested(sessionId, requestId, toolTitle);
+            mTurnWakeLockPolicy.onPermissionRequested(sessionId, requestId);
+            applyTurnWakeLock();
+            postAttention(sessionId, requestId, AgentAttention.Event.PERMISSION,
+                    toolTitle, null);
+            updateNotification();
         }
 
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onPromptFinished(sessionId, stopReasonOrError);
+        }
+
+        @Override public void onPromptFinished(String sessionId, String stopReasonOrError,
+                                               PromptOutcome outcome) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) {
+                driver.onPromptFinished(sessionId, stopReasonOrError, outcome);
+            }
+            if (mHandleLostFailedSessions.remove(sessionId)) return;
+            boolean userCancelled = mUserCancelledSessions.remove(sessionId);
+            AgentAttention.Event event = AgentAttention.classifyPromptOutcome(
+                    userCancelled,
+                    outcome == PromptOutcome.FAILED,
+                    stopReasonOrError);
+            mTurnWakeLockPolicy.onPromptFinished(sessionId);
+            applyTurnWakeLock();
+            String title = sessionTitle(sessionId);
+            if (event == AgentAttention.Event.CANCELLED) {
+                mAgentStatus.promptCancelled(sessionId);
+                if (mAgentNotifier != null) {
+                    mAgentNotifier.cancelSession(sessionId);
+                }
+            } else if (event == AgentAttention.Event.FAILED) {
+                mAgentStatus.promptFinished(sessionId, true, title, stopReasonOrError);
+                if (mAgentUiResumed && mAgentNotifier != null) {
+                    mAgentNotifier.cancelSession(sessionId);
+                }
+                postAttention(sessionId, null, AgentAttention.Event.FAILED,
+                        null, stopReasonOrError);
+            } else {
+                mAgentStatus.promptFinished(sessionId, false, title, null);
+                if (mAgentUiResumed && mAgentNotifier != null) {
+                    mAgentNotifier.cancelSession(sessionId);
+                }
+                postAttention(sessionId, null, AgentAttention.Event.FINISHED,
+                        null, null);
+            }
+            updateNotification();
+        }
+
+        @Override public void onBackendHandleLost() {
+            handleBackendHandleLost();
         }
 
         @Override public void onConfigChanged(String sessionId,
@@ -295,15 +371,209 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     }
 
     public void samuraSendPrompt(String sessionId, String text) {
-        if (mSamuraBackend != null) mSamuraBackend.sendPrompt(sessionId, text);
+        if (mSamuraBackend == null) return;
+        mUserCancelledSessions.remove(sessionId);
+        mHandleLostFailedSessions.remove(sessionId);
+        mAgentStatus.promptStarted(sessionId);
+        mTurnWakeLockPolicy.onPromptStarted(sessionId);
+        if (mAgentNotifier != null) mAgentNotifier.cancelSession(sessionId);
+        applyTurnWakeLock();
+        updateNotification();
+        mSamuraBackend.sendPrompt(sessionId, text);
     }
 
     public void samuraCancelPrompt(String sessionId) {
-        if (mSamuraBackend != null) mSamuraBackend.cancelPrompt(sessionId);
+        if (mSamuraBackend == null) return;
+        mUserCancelledSessions.add(sessionId);
+        mSamuraBackend.cancelPrompt(sessionId);
+        mTurnWakeLockPolicy.onPromptFinished(sessionId);
+        applyTurnWakeLock();
+        mAgentStatus.promptCancelled(sessionId);
+        if (mAgentNotifier != null) mAgentNotifier.cancelSession(sessionId);
+        updateNotification();
     }
 
     public void samuraAnswerPermission(String requestId, String optionId) {
+        String sessionId = permissionSessionId(requestId);
         if (mSamuraBackend != null) mSamuraBackend.answerPermission(requestId, optionId);
+        mAgentStatus.permissionAnswered(sessionId, requestId);
+        mTurnWakeLockPolicy.onPermissionAnswered(sessionId, requestId);
+        applyTurnWakeLock();
+        reconcileAfterPermissionAnswer(sessionId);
+        updateNotification();
+    }
+
+    /** Reconcile the authoritative snapshot after one answer without
+     *  re-posting other sessions' pops. */
+    private void reconcileAfterPermissionAnswer(String answeredSessionId) {
+        List<AgentStatus.PendingPermission> parsed =
+                AgentStatus.parseSnapshots(getSamuraPendingPermissionSnapshots());
+        mAgentStatus.reconcilePermissions(parsed);
+        Set<String> pendingSessions = new HashSet<>();
+        for (AgentStatus.PendingPermission entry : parsed) {
+            pendingSessions.add(entry.sessionId);
+        }
+        AgentNotifier notifier = mAgentNotifier;
+        if (notifier == null) return;
+        notifier.cancelStaleNeedsYou(pendingSessions);
+        if (answeredSessionId != null
+                && !pendingSessions.contains(answeredSessionId)) {
+            notifier.cancelSession(answeredSessionId);
+        }
+        if (!mAgentUiResumed) {
+            for (AgentAttention.PendingNotice notice
+                    : AgentAttention.pendingNotices(parsed, true)) {
+                if (answeredSessionId != null
+                        && !answeredSessionId.equals(notice.sessionId)) {
+                    continue;
+                }
+                notifier.post(notice.sessionId, notice.requestId,
+                        notice.decision.kind, notice.decision.heading,
+                        notice.decision.body);
+            }
+        }
+    }
+
+    /** Activity reports whether a HomeActivity is resumed (foreground). */
+    public void setAgentUiResumed(boolean resumed) {
+        mAgentUiResumed = resumed;
+        if (resumed) {
+            mAgentStatus.acknowledged();
+            String shown = mAgentUiSessionId;
+            if (mAgentNotifier != null && shown != null) {
+                mAgentNotifier.cancelSession(shown);
+            }
+            updateNotification();
+        } else {
+            reconcilePendingPermissions(true);
+        }
+    }
+
+    /** Activity reports the session currently shown; clears its pop. */
+    public void setAgentUiSession(String sessionId) {
+        mAgentUiSessionId = sessionId;
+        if (mAgentNotifier != null && sessionId != null) {
+            mAgentNotifier.cancelSession(sessionId);
+        }
+    }
+
+    /** User opened the app from outside / tapped a notification. */
+    public void acknowledgeAgentStatus() {
+        mAgentStatus.acknowledged();
+        updateNotification();
+    }
+
+    private String sessionTitle(String sessionId) {
+        if (sessionId == null) return null;
+        if (mSamuraBackend != null) {
+            for (SessionRegistry.SessionInfo info : mSamuraBackend.getSessions()) {
+                if (info != null && sessionId.equals(info.sessionId)
+                        && info.title != null && !info.title.trim().isEmpty()) {
+                    return info.title;
+                }
+            }
+            for (AgentSessionInfo info : mSamuraBackend.getAgentSessions()) {
+                if (info != null && sessionId.equals(info.sessionId)
+                        && info.title != null && !info.title.trim().isEmpty()) {
+                    return info.title;
+                }
+            }
+        }
+        return null;
+    }
+
+    private String permissionSessionId(String requestId) {
+        String fromStatus = mAgentStatus.sessionForPermission(requestId);
+        if (fromStatus != null && !fromStatus.isEmpty()) return fromStatus;
+        List<AgentStatus.PendingPermission> parsed =
+                AgentStatus.parseSnapshots(getSamuraPendingPermissionSnapshots());
+        for (AgentStatus.PendingPermission entry : parsed) {
+            if (requestId != null && requestId.equals(entry.requestId)) {
+                return entry.sessionId;
+            }
+        }
+        return null;
+    }
+
+    private void postAttention(String sessionId, String requestId,
+                               AgentAttention.Event event, String toolTitle,
+                               String errorMessage) {
+        if (mAgentNotifier == null) return;
+        AgentAttention.Decision decision = AgentAttention.decide(event, toolTitle,
+                sessionTitle(sessionId), errorMessage, mAgentUiResumed);
+        if (decision.kind == AgentAttention.Kind.NONE) return;
+        mAgentNotifier.post(sessionId, requestId, decision.kind,
+                decision.heading, decision.body);
+    }
+
+    /** The foreground or pause path; also used when returning to the app
+     *  (the shown session's pop is cleared, not every pending session). */
+    private void reconcilePendingPermissions(boolean away) {
+        List<AgentStatus.PendingPermission> parsed =
+                AgentStatus.parseSnapshots(getSamuraPendingPermissionSnapshots());
+        mAgentStatus.reconcilePermissions(parsed);
+        Set<String> pendingSessions = new HashSet<>();
+        for (AgentStatus.PendingPermission entry : parsed) {
+            pendingSessions.add(entry.sessionId);
+        }
+        if (mAgentNotifier != null) {
+            mAgentNotifier.cancelStaleNeedsYou(pendingSessions);
+            if (away) {
+                for (AgentAttention.PendingNotice notice
+                        : AgentAttention.pendingNotices(parsed, true)) {
+                    mAgentNotifier.post(notice.sessionId, notice.requestId,
+                            notice.decision.kind, notice.decision.heading,
+                            notice.decision.body);
+                }
+            }
+        }
+        updateNotification();
+    }
+
+    private void handleBackendHandleLost() {
+        List<String> running = mAgentStatus.runningSessionIds();
+        for (String sessionId : running) {
+            mUserCancelledSessions.remove(sessionId);
+            mHandleLostFailedSessions.add(sessionId);
+            mTurnWakeLockPolicy.onPromptFinished(sessionId);
+            String title = sessionTitle(sessionId);
+            String message = "Backend connection lost";
+            mAgentStatus.promptFinished(sessionId, true, title, message);
+            if (mAgentUiResumed && mAgentNotifier != null) {
+                mAgentNotifier.cancelSession(sessionId);
+            }
+            postAttention(sessionId, null, AgentAttention.Event.FAILED,
+                    null, message);
+        }
+        mAgentStatus.clearPendingPermissions();
+        if (mAgentNotifier != null) {
+            Set<String> handled = new HashSet<>(running);
+            mAgentNotifier.cancelStaleNeedsYou(handled);
+        }
+        applyTurnWakeLock();
+        updateNotification();
+    }
+
+    private synchronized void applyTurnWakeLock() {
+        if (mTurnWakeLockPolicy.shouldHold()) {
+            if (mTurnWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm == null) return;
+                PowerManager.WakeLock lock =
+                        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "samura:turn");
+                lock.setReferenceCounted(false);
+                lock.acquire(TURN_WAKE_LOCK_TIMEOUT_MS);
+                mTurnWakeLock = lock;
+                Logger.logInfo(LOG_TAG, "Acquired turn wakelock");
+            }
+        } else if (mTurnWakeLock != null) {
+            try {
+                if (mTurnWakeLock.isHeld()) mTurnWakeLock.release();
+            } catch (RuntimeException ignored) {
+            }
+            mTurnWakeLock = null;
+            Logger.logInfo(LOG_TAG, "Released turn wakelock");
+        }
     }
 
     /** Agent-confirmed config options for a session; empty when unknown. */
@@ -476,7 +746,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
         mShellManager = TermuxShellManager.getShellManager();
 
+        mAgentNotifier = new AgentNotifier(this);
+        mAgentNotifier.reconcileOnStart();
+
         runStartForeground();
+        mProvisioningState.subscribe(mProvisioningListener);
 
         SystemEventReceiver.registerPackageUpdateEvents(this);
 
@@ -539,6 +813,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     @Override
     public void onDestroy() {
         Logger.logVerbose(LOG_TAG, "onDestroy");
+        mServiceDestroyed = true;
 
         if (mSamuraBackend != null) {
             final SamuraBackend backend = mSamuraBackend;
@@ -563,6 +838,14 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         TermuxShellManager.onAppExit(this);
 
         SystemEventReceiver.unregisterPackageUpdateEvents(this);
+
+        mProvisioningState.unsubscribe(mProvisioningListener);
+        mTurnWakeLockPolicy.onServiceDestroy();
+        applyTurnWakeLock();
+        if (mAgentNotifier != null) {
+            mAgentNotifier.cancelAll();
+            mAgentNotifier = null;
+        }
 
         runStopForeground();
     }
@@ -1166,81 +1449,48 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     private Notification buildNotification() {
         Resources res = getResources();
+        AgentStatus.Snapshot snapshot = mAgentStatus.snapshot();
 
-        // Set pending intent to be launched when notification is clicked
-        Intent notificationIntent = TermuxActivity.newInstance(this);
-        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, notificationIntent, 0);
+        Intent notificationIntent = snapshot.sessionId != null
+                ? AgentNotifier.launchIntent(this, snapshot.sessionId, null)
+                : new Intent(this, HomeActivity.class);
+        PendingIntent contentIntent = PendingIntent.getActivity(this, 0,
+                notificationIntent, AgentNotifier.pendingIntentFlags());
 
-
-        // Set notification text
-        int sessionCount = getTermuxSessionsSize();
-        int taskCount = mShellManager.mTermuxTasks.size();
-        String notificationText = sessionCount + " session" + (sessionCount == 1 ? "" : "s");
-        if (taskCount > 0) {
-            notificationText += ", " + taskCount + " task" + (taskCount == 1 ? "" : "s");
-        }
-
-        final boolean wakeLockHeld = mWakeLock != null;
-        if (wakeLockHeld) notificationText += " (wake lock held)";
-
-
-        // Set notification priority
-        // If holding a wake or wifi lock consider the notification of high priority since it's using power,
-        // otherwise use a low priority
-        int priority = (wakeLockHeld) ? Notification.PRIORITY_HIGH : Notification.PRIORITY_LOW;
-
-
-        // Build the notification
-        Notification.Builder builder =  NotificationUtils.geNotificationBuilder(this,
-            TermuxConstants.TERMUX_APP_NOTIFICATION_CHANNEL_ID, priority,
-            TermuxConstants.TERMUX_APP_NAME, notificationText, null,
+        Notification.Builder builder = NotificationUtils.geNotificationBuilder(this,
+            AgentNotifier.CHANNEL_STATUS, Notification.PRIORITY_LOW,
+            res.getString(R.string.application_name), snapshot.text, null,
             contentIntent, null, NotificationUtils.NOTIFICATION_MODE_SILENT);
-        if (builder == null)  return null;
+        if (builder == null) return null;
 
-        // No need to show a timestamp:
         builder.setShowWhen(false);
-
-        // Set notification icon
+        builder.setOnlyAlertOnce(true);
         builder.setSmallIcon(R.drawable.ic_service_notification);
-
-        // Set background color for small notification icon
         builder.setColor(0xFF607D8B);
-
-        // TermuxSessions are always ongoing
         builder.setOngoing(true);
 
-
-        // Set Exit button action
-        Intent exitIntent = new Intent(this, TermuxService.class).setAction(TERMUX_SERVICE.ACTION_STOP_SERVICE);
-        builder.addAction(android.R.drawable.ic_delete, res.getString(R.string.notification_action_exit), PendingIntent.getService(this, 0, exitIntent, 0));
-
-
-        // Set Wakelock button actions
-        String newWakeAction = wakeLockHeld ? TERMUX_SERVICE.ACTION_WAKE_UNLOCK : TERMUX_SERVICE.ACTION_WAKE_LOCK;
-        Intent toggleWakeLockIntent = new Intent(this, TermuxService.class).setAction(newWakeAction);
-        String actionTitle = res.getString(wakeLockHeld ? R.string.notification_action_wake_unlock : R.string.notification_action_wake_lock);
-        int actionIcon = wakeLockHeld ? android.R.drawable.ic_lock_idle_lock : android.R.drawable.ic_lock_lock;
-        builder.addAction(actionIcon, actionTitle, PendingIntent.getService(this, 0, toggleWakeLockIntent, 0));
-
+        Intent stopIntent = new Intent(this, TermuxService.class)
+                .setAction(TERMUX_SERVICE.ACTION_STOP_SERVICE);
+        builder.addAction(android.R.drawable.ic_menu_close_clear_cancel,
+                res.getString(R.string.notification_action_stop),
+                PendingIntent.getService(this, 1, stopIntent,
+                        AgentNotifier.pendingIntentFlags()));
 
         return builder.build();
     }
 
     private void setupNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-
-        NotificationUtils.setupNotificationChannel(this, TermuxConstants.TERMUX_APP_NOTIFICATION_CHANNEL_ID,
-            TermuxConstants.TERMUX_APP_NOTIFICATION_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW);
+        AgentNotifier.createChannels(this);
     }
 
     /** Update the shown foreground service notification after making any changes that affect it. */
     private synchronized void updateNotification() {
-        if (mWakeLock == null && mShellManager.mTermuxSessions.isEmpty() && mShellManager.mTermuxTasks.isEmpty()) {
-            // Exit if we are updating after the user disabled all locks with no sessions or tasks running.
-            requestStopService();
-        } else {
-            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(TermuxConstants.TERMUX_APP_NOTIFICATION_ID, buildNotification());
-        }
+        if (mServiceDestroyed) return;
+        Notification notification = buildNotification();
+        if (notification == null) return;
+        NotificationManager nm =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(TermuxConstants.TERMUX_APP_NOTIFICATION_ID, notification);
     }
 
 

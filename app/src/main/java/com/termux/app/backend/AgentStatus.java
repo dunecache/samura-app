@@ -1,0 +1,242 @@
+package com.termux.app.backend;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Pure sticky-status policy for the foreground notification and #46/#49:
+ * tracks per-session in-flight turns and unanswered permissions, plus
+ * provisioning readiness and the DONE/ERROR terminal state, and derives
+ * one global status by precedence:
+ * WAITING &gt; RUNNING &gt; SETUP_FAILED &gt; DONE/ERROR &gt; READY &gt; STARTING.
+ */
+public final class AgentStatus {
+
+    public enum State { STARTING, READY, RUNNING, WAITING, DONE, ERROR, SETUP_FAILED }
+
+    /** Immutable status view for the notification. */
+    public static final class Snapshot {
+        public final State state;
+        public final String text;
+        /** Session that produced the current state, or null when none. */
+        public final String sessionId;
+
+        Snapshot(State state, String text, String sessionId) {
+            this.state = state;
+            this.text = text;
+            this.sessionId = sessionId;
+        }
+    }
+
+    /** Parsed pending-permission snapshot entry. */
+    public static final class PendingPermission {
+        public final String requestId;
+        public final String sessionId;
+        public final String toolTitle;
+
+        public PendingPermission(String requestId, String sessionId, String toolTitle) {
+            this.requestId = requestId;
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.toolTitle = toolTitle == null || toolTitle.trim().isEmpty()
+                    ? "tool" : toolTitle;
+        }
+    }
+
+    private static final class Pending {
+        final String sessionId;
+        final String toolTitle;
+
+        Pending(String sessionId, String toolTitle) {
+            this.sessionId = sessionId;
+            this.toolTitle = toolTitle;
+        }
+    }
+
+    private ProvisioningState.Phase provisioningPhase = ProvisioningState.Phase.BOOTSTRAP;
+    /** sessionId insertion order: most recent last. */
+    private final LinkedHashMap<String, Boolean> running = new LinkedHashMap<>();
+    /** requestId -> pending, most recent last. */
+    private final LinkedHashMap<String, Pending> pending = new LinkedHashMap<>();
+    private boolean terminalPresent;
+    private boolean terminalError;
+    private String terminalSessionId;
+    private String terminalSessionTitle;
+    private String terminalErrorText;
+    private int anonymousPermissionSeq;
+
+    public synchronized void provisioning(ProvisioningState.Phase phase) {
+        if (phase == null) return;
+        provisioningPhase = phase;
+    }
+
+    public synchronized void promptStarted(String sessionId) {
+        String sid = normalizeSession(sessionId);
+        running.remove(sid);
+        running.put(sid, Boolean.TRUE);
+        terminalPresent = false;
+        terminalSessionId = null;
+        terminalSessionTitle = null;
+        terminalErrorText = null;
+        terminalError = false;
+    }
+
+    public synchronized void permissionRequested(String sessionId, String requestId,
+                                                 String toolTitle) {
+        String rid = requestId == null || requestId.isEmpty()
+                ? "__anon_" + (++anonymousPermissionSeq) : requestId;
+        pending.remove(rid);
+        pending.put(rid, new Pending(normalizeSession(sessionId),
+                toolTitle == null || toolTitle.trim().isEmpty() ? "tool" : toolTitle));
+    }
+
+    public synchronized void permissionAnswered(String sessionId, String requestId) {
+        if (requestId != null && !requestId.isEmpty()) {
+            pending.remove(requestId);
+        }
+    }
+
+    /** Replaces pending permissions with the authoritative ACP snapshot. */
+    public synchronized void reconcilePermissions(List<PendingPermission> snapshots) {
+        pending.clear();
+        if (snapshots == null) return;
+        for (PendingPermission entry : snapshots) {
+            if (entry == null) continue;
+            String rid = entry.requestId == null || entry.requestId.isEmpty()
+                    ? "__anon_" + (++anonymousPermissionSeq) : entry.requestId;
+            pending.remove(rid);
+            pending.put(rid, new Pending(normalizeSession(entry.sessionId),
+                    entry.toolTitle == null || entry.toolTitle.trim().isEmpty()
+                            ? "tool" : entry.toolTitle));
+        }
+    }
+
+    public synchronized void clearPendingPermissions() {
+        pending.clear();
+    }
+
+    public synchronized void promptFinished(String sessionId, boolean failed,
+                                            String sessionTitle, String errorMessage) {
+        String sid = normalizeSession(sessionId);
+        running.remove(sid);
+        removePendingForSession(sid);
+        terminalPresent = true;
+        terminalError = failed;
+        terminalSessionId = sid;
+        terminalSessionTitle = sessionTitle;
+        terminalErrorText = failed
+                ? (errorMessage == null || errorMessage.trim().isEmpty()
+                        ? "Finished with an error" : errorMessage)
+                : null;
+    }
+
+    public synchronized void promptCancelled(String sessionId) {
+        String sid = normalizeSession(sessionId);
+        running.remove(sid);
+        removePendingForSession(sid);
+        terminalPresent = false;
+        terminalError = false;
+        terminalSessionId = null;
+        terminalSessionTitle = null;
+        terminalErrorText = null;
+    }
+
+    /** User opened the app from outside or tapped a notification. */
+    public synchronized void acknowledged() {
+        if (!terminalPresent) return;
+        terminalPresent = false;
+        terminalError = false;
+        terminalSessionId = null;
+        terminalSessionTitle = null;
+        terminalErrorText = null;
+    }
+
+    public synchronized List<String> runningSessionIds() {
+        return new ArrayList<>(running.keySet());
+    }
+
+    public synchronized String sessionForPermission(String requestId) {
+        if (requestId == null) return null;
+        Pending entry = pending.get(requestId);
+        return entry == null ? null : entry.sessionId;
+    }
+
+    public synchronized Snapshot snapshot() {
+        if (!pending.isEmpty()) {
+            int count = pending.size();
+            Pending last = null;
+            for (Pending entry : pending.values()) last = entry;
+            String target = last == null || last.sessionId.isEmpty()
+                    ? null : last.sessionId;
+            if (count == 1 && last != null) {
+                return new Snapshot(State.WAITING,
+                        "Waiting for you \u2014 Allow " + last.toolTitle + "?", target);
+            }
+            return new Snapshot(State.WAITING,
+                    "Waiting for you \u2014 " + count + " permissions", target);
+        }
+        if (!running.isEmpty()) {
+            String target = null;
+            for (String sid : running.keySet()) {
+                if (!sid.isEmpty()) target = sid;
+            }
+            return new Snapshot(State.RUNNING, "Agent running", target);
+        }
+        if (provisioningPhase == ProvisioningState.Phase.FAILED) {
+            return new Snapshot(State.SETUP_FAILED, "Setup failed", null);
+        }
+        if (terminalPresent) {
+            if (terminalError) {
+                String text = terminalErrorText == null || terminalErrorText.isEmpty()
+                        ? "Finished with an error" : terminalErrorText;
+                return new Snapshot(State.ERROR, text,
+                        emptyToNull(terminalSessionId));
+            }
+            String title = terminalSessionTitle == null
+                    || terminalSessionTitle.trim().isEmpty()
+                    ? "Session" : terminalSessionTitle;
+            return new Snapshot(State.DONE, "Done \u2014 " + title,
+                    emptyToNull(terminalSessionId));
+        }
+        if (provisioningPhase == ProvisioningState.Phase.READY) {
+            return new Snapshot(State.READY, "Ready", null);
+        }
+        return new Snapshot(State.STARTING, "Starting", null);
+    }
+
+    /** Snapshot-based pending entries from {@code AcpClient.pendingPermissionSnapshots()}. */
+    public static List<PendingPermission> parseSnapshots(List<JSONObject> snapshots) {
+        List<PendingPermission> out = new ArrayList<>();
+        if (snapshots == null) return out;
+        for (JSONObject snap : snapshots) {
+            if (snap == null) continue;
+            String requestId = snap.optString("requestId", "");
+            if (requestId.isEmpty()) continue;
+            String sessionId = snap.optString("sessionId", "");
+            String toolTitle = AgentAttention.toolTitleFromToolCall(
+                    snap.optJSONObject("toolCall"));
+            out.add(new PendingPermission(requestId, sessionId, toolTitle));
+        }
+        return out;
+    }
+
+    private void removePendingForSession(String sessionId) {
+        if (sessionId == null) return;
+        List<String> toRemove = new ArrayList<>();
+        for (Map.Entry<String, Pending> e : pending.entrySet()) {
+            if (sessionId.equals(e.getValue().sessionId)) toRemove.add(e.getKey());
+        }
+        for (String key : toRemove) pending.remove(key);
+    }
+
+    private static String normalizeSession(String sessionId) {
+        return sessionId == null ? "" : sessionId;
+    }
+
+    private static String emptyToNull(String value) {
+        return value == null || value.isEmpty() ? null : value;
+    }
+}
