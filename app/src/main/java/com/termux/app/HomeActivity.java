@@ -35,7 +35,9 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -81,6 +83,7 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -1242,15 +1245,232 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         list.setHasFixedSize(true);
         list.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
-        list.setAdapter(new ConfigPickerAdapter(
-                dialog, pickerSessionId, configId, option));
-        int currentIndex = ConfigChips.indexOfCurrent(option);
-        if (currentIndex >= 0) layoutManager.scrollToPosition(currentIndex);
+        final boolean modelPicker = ConfigChips.ID_MODEL.equals(configId);
+        if (modelPicker) {
+            // #45: search field above a Recent + provider-groups list.
+            // Autofocused with the keyboard up; the IME action only
+            // hides the keyboard (the sheet stays).
+            EditText search = new EditText(this);
+            search.setSingleLine();
+            search.setHint("Search models");
+            search.setTextColor(mInkColor);
+            search.setHintTextColor(mMuteColor);
+            search.setBackground(ContextCompat.getDrawable(this,
+                R.drawable.home_composer_background));
+            search.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            searchParams.setMargins(0, 0, 0, dp(10));
+            search.setLayoutParams(searchParams);
+            search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+            search.setInputType(EditorInfo.TYPE_CLASS_TEXT);
+            search.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+                @Override public boolean onEditorAction(TextView v, int actionId,
+                        android.view.KeyEvent event) {
+                    InputMethodManager imm = (InputMethodManager)
+                            getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null && v.getWindowToken() != null) {
+                        imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+                    }
+                    return true;
+                }
+            });
+            content.addView(search);
+            final ModelPickerAdapter adapter = new ModelPickerAdapter(
+                    dialog, pickerSessionId, option);
+            list.setAdapter(adapter);
+            search.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                    adapter.setQuery(s == null ? "" : s.toString());
+                }
+                @Override public void afterTextChanged(android.text.Editable s) { }
+            });
+            search.requestFocus();
+        } else {
+            list.setAdapter(new ConfigPickerAdapter(
+                    dialog, pickerSessionId, configId, option));
+            int currentIndex = ConfigChips.indexOfCurrent(option);
+            if (currentIndex >= 0) layoutManager.scrollToPosition(currentIndex);
+        }
         content.addView(list);
 
         dialog.setContentView(content);
+        if (modelPicker && dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
         styleSheet(dialog);
         dialog.show();
+    }
+
+    /** Section-aware picker for the model option (#45): a search query
+     *  switches between Recent + provider groups and flat results, with
+     *  an honest no-match row. Row visuals and the confirmed-only switch
+     *  path are identical to {@link ConfigPickerAdapter}. */
+    private final class ModelPickerAdapter
+            extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
+
+        private static final int VIEW_HEADER = 0;
+        private static final int VIEW_ROW = 1;
+
+        private final BottomSheetDialog dialog;
+        private final String sessionId;
+        private final List<ConfigOptionInfo.ConfigOptionValue> values;
+        private final String currentValue;
+        private final List<ModelPicker.Row> rows =
+                new ArrayList<ModelPicker.Row>();
+        private String query = "";
+
+        ModelPickerAdapter(BottomSheetDialog dialog, String sessionId,
+                           ConfigOptionInfo option) {
+            this.dialog = dialog;
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.values = new ArrayList<>(option.options);
+            this.currentValue = option.currentValue == null ? "" : option.currentValue;
+            rebuild();
+        }
+
+        /** Rebuilds the flat rows for a new query (main thread; the list
+         *  source is a few hundred values at most). */
+        void setQuery(String query) {
+            this.query = query == null ? "" : query;
+            rebuild();
+            notifyDataSetChanged();
+        }
+
+        private void rebuild() {
+            rows.clear();
+            if (query.trim().isEmpty()) {
+                List<String> recent = mService == null
+                        ? Collections.<String>emptyList()
+                        : mService.getSamuraRecentModelIds();
+                rows.addAll(ModelPicker.sections(values, recent));
+                return;
+            }
+            List<ConfigOptionInfo.ConfigOptionValue> hits =
+                    ModelPicker.searchResults(values, query);
+            if (hits.isEmpty()) {
+                ModelPicker.Row none = ModelPicker.noResultsRow(query);
+                if (none != null) rows.add(none);
+                return;
+            }
+            for (ConfigOptionInfo.ConfigOptionValue hit : hits) {
+                rows.add(ModelPicker.Row.value(hit));
+            }
+        }
+
+        @Override public int getItemViewType(int position) {
+            ModelPicker.Row row = rows.get(position);
+            return row != null && row.isHeader() ? VIEW_HEADER : VIEW_ROW;
+        }
+
+        @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent,
+                int viewType) {
+            if (viewType == VIEW_HEADER) {
+                TextView header = makeText("", 12f, mMuteColor);
+                header.setAllCaps(true);
+                header.setMinimumHeight(dp(44));
+                header.setGravity(Gravity.CENTER_VERTICAL);
+                header.setPadding(dp(12), dp(8), dp(12), dp(4));
+                return new HeaderHolder(header);
+            }
+            LinearLayout row = new LinearLayout(HomeActivity.this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(58));
+            row.setPadding(dp(12), dp(8), dp(12), dp(8));
+            row.setClickable(true);
+            row.setFocusable(true);
+            RecyclerView.LayoutParams rowParams = new RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.bottomMargin = dp(4);
+            row.setLayoutParams(rowParams);
+
+            View dot = new View(HomeActivity.this);
+            LinearLayout.LayoutParams dotParams =
+                new LinearLayout.LayoutParams(dp(8), dp(8));
+            dotParams.setMargins(0, 0, dp(12), 0);
+            dot.setLayoutParams(dotParams);
+            row.addView(dot);
+
+            LinearLayout texts = new LinearLayout(HomeActivity.this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView label = makeText("", 15f, mInkColor);
+            texts.addView(label);
+            TextView valueView = makeText("", 12f, mMuteColor);
+            valueView.setVisibility(View.GONE);
+            texts.addView(valueView);
+            row.addView(texts);
+            return new ModelRowHolder(row, dot, label, valueView);
+        }
+
+        @Override public void onBindViewHolder(RecyclerView.ViewHolder holder,
+                final int position) {
+            final ModelPicker.Row row = rows.get(position);
+            if (holder instanceof HeaderHolder) {
+                TextView header = (TextView) holder.itemView;
+                header.setText(row.header);
+                return;
+            }
+            ModelRowHolder rowHolder = (ModelRowHolder) holder;
+            final ConfigOptionInfo.ConfigOptionValue valueOption = row.value;
+            final boolean selectable = !valueOption.value.isEmpty();
+            final boolean current = selectable && valueOption.value.equals(currentValue);
+            rowHolder.label.setText(valueOption.label);
+            rowHolder.label.setTypeface(current ? MEDIUM : Typeface.DEFAULT);
+            if (selectable && !valueOption.label.equals(valueOption.value)) {
+                rowHolder.valueView.setText(valueOption.value);
+                rowHolder.valueView.setVisibility(View.VISIBLE);
+            } else {
+                rowHolder.valueView.setVisibility(View.GONE);
+            }
+            rowHolder.dot.setBackground(circleDrawable(
+                    current ? mLeafColor : mLineColor));
+            rowHolder.row.setBackground(current
+                    ? ContextCompat.getDrawable(
+                            HomeActivity.this, R.drawable.home_raised_radius16)
+                    : null);
+            rowHolder.row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (!selectable) return; // no-match marker row
+                    dialog.dismiss();
+                    if (mInFlight) return;
+                    if (!sessionId.equals(mActiveSessionId)) return;
+                    if (!current) requestConfigChange(
+                            ConfigChips.ID_MODEL, valueOption.value);
+                }
+            });
+        }
+
+        @Override public int getItemCount() {
+            return rows.size();
+        }
+
+        final class ModelRowHolder extends RecyclerView.ViewHolder {
+            final LinearLayout row;
+            final View dot;
+            final TextView label;
+            final TextView valueView;
+
+            ModelRowHolder(LinearLayout row, View dot, TextView label,
+                           TextView valueView) {
+                super(row);
+                this.row = row;
+                this.dot = dot;
+                this.label = label;
+                this.valueView = valueView;
+            }
+        }
+
+        static final class HeaderHolder extends RecyclerView.ViewHolder {
+            HeaderHolder(TextView header) {
+                super(header);
+            }
+        }
     }
 
     /** Lazy row binding for the config picker: identical row visuals and
