@@ -179,6 +179,8 @@
         android:layout_marginBottom="12dp"
         android:clickable="true"
         android:contentDescription="Jump to latest"
+        android:drawableStart="@drawable/ic_arrow_down"
+        android:drawablePadding="6dp"
         android:focusable="true"
         android:minHeight="44dp"
         android:text="Latest"
