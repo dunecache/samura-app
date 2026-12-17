@@ -1004,6 +1004,44 @@ public class TimelineReducerTest {
     }
 
     @Test
+    public void subagentCompletionChunkStripsWrapperAndRoutesTrailing()
+            throws Exception {
+        FakeClock clock = new FakeClock(1000);
+        TimelineReducer reducer = new TimelineReducer(clock);
+        reducer.apply(subagentPending());
+        reducer.apply(subagentInProgress());
+        reducer.apply(subagentAck());
+        TimelineReducer.Item card = reducer.getItems().get(0);
+
+        clock.now = 9000;
+        // Exact captured delivery chunk
+        // (spike/fixtures-bionic/prompt_subagent_done.json).
+        reducer.apply(wrap(obj("sessionUpdate", "agent_message_chunk",
+            "messageId", "msg_done",
+            "content", obj("type", "text", "text",
+                "<subagent id=\"ses_child\">\n"
+                + "The subagent has gone idle.\n\n"
+                + "Session output:\nPONG\n</subagent>\nDONE"))));
+        assertEquals("card plus one parent continuation item",
+                2, reducer.getItems().size());
+        assertEquals(TimelineReducer.Status.DONE, card.status);
+        assertEquals("clean session output, no tags or marker",
+                "PONG", card.childBody);
+        TimelineReducer.Item parent = reducer.getItems().get(1);
+        assertEquals(TimelineReducer.Kind.AGENT, parent.kind);
+        assertEquals("DONE", parent.body);
+
+        // A plain later chunk of the SAME messageId keeps routing into
+        // the card (no extra parent item, no duplication).
+        reducer.apply(wrap(obj("sessionUpdate", "agent_message_chunk",
+            "messageId", "msg_done",
+            "content", obj("type", "text", "text", " (verified)"))));
+        assertEquals(2, reducer.getItems().size());
+        assertEquals("PONG (verified)", card.childBody);
+        assertEquals("DONE", parent.body);
+    }
+
+    @Test
     public void subagentTagWithoutKnownSessionStaysParentChunk()
             throws Exception {
         TimelineReducer reducer = new TimelineReducer();

@@ -229,7 +229,7 @@ public final class TimelineReducer {
                 // instead of becoming a parent message.
                 Item routed = subagentCompletionCard(update);
                 if (routed != null) {
-                    appendChildText(routed, chunkText(update));
+                    routeSubagentCompletion(routed, update);
                 } else {
                     Item item = findOrCreateChunk(Kind.AGENT, update.optString("messageId", ""));
                     item.body = nullToEmpty(item.body) + chunkText(update);
@@ -813,6 +813,32 @@ public final class TimelineReducer {
     private void appendChildText(Item card, String text) {
         if (text == null || text.isEmpty()) return;
         card.childBody = nullToEmpty(card.childBody) + text;
+    }
+
+    /**
+     * Routes a completion chunk into its card cleanly (#41): only the
+     * wrapper's session output lands in {@code childBody} (tags and the
+     * "Session output:" marker stripped), and any parent continuation
+     * text after {@code </subagent>} in the SAME chunk becomes a normal
+     * parent agent message instead of hiding inside the card. An
+     * incomplete chunk (no closing tag) keeps the raw-append fallback so
+     * partial tags never duplicate as the stream continues.
+     */
+    private void routeSubagentCompletion(Item card, JSONObject update) {
+        String text = chunkText(update);
+        SubagentMessage.Split split = SubagentMessage.parseFirst(text,
+                card.childSessionId);
+        if (split == null) {
+            appendChildText(card, text);
+            return;
+        }
+        if (!split.body.isEmpty()) appendChildText(card, split.body);
+        if (!split.trailing.isEmpty()) {
+            Item parent = findOrCreateChunk(Kind.AGENT,
+                    update.optString("messageId", ""));
+            parent.body = nullToEmpty(parent.body) + split.trailing;
+            noteChunk(parent);
+        }
     }
 
     /** Best-effort {@code <subagent>} completion detection (#35 round
