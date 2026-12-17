@@ -66,6 +66,8 @@ import com.termux.app.home.ConfigChips;
 import com.termux.app.home.MarkdownListMarker;
 import com.termux.app.home.MarkdownParser;
 import com.termux.app.home.ModelPicker;
+import com.termux.app.home.ProjectActions;
+import com.termux.app.home.ProjectRowSwipe;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.PromptError;
 import com.termux.app.home.RingView;
@@ -4113,7 +4115,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             if (event.getRawX() - downX <= slop) return false;
                             swiping = true;
                             closeOpenSwipeRow(v);
-                            container.requestDisallowInterceptTouchedEvent(true);
+                            container.requestDisallowInterceptTouchEvent(true);
                         }
                         float dxTotal = event.getRawX() - downX
                                 + (wasOpen ? revealWidth : 0);
