@@ -171,6 +171,7 @@ public class SamuraBackendTest {
         final AtomicInteger newSeq = new AtomicInteger();
         final boolean promptError;
         final String sessionId;
+        volatile String promptStopReason = "end_turn";
         volatile boolean initError;
         volatile boolean silentInit;
         /** When set (#24), a prompt stamps this semantic title onto the
@@ -219,6 +220,10 @@ public class SamuraBackendTest {
         private synchronized void send(String line) throws Exception {
             out.write(line + "\n");
             out.flush();
+        }
+
+        void sendLine(String line) throws Exception {
+            send(line);
         }
 
         /** Spike-#18-shaped refreshed list for the server's current values. */
@@ -462,7 +467,8 @@ public class SamuraBackendTest {
                                         + ",\"error\":{\"code\":-32003,\"message\":\"quota test error\"}}");
                                 } else {
                                     send("{\"jsonrpc\":\"2.0\",\"id\":" + promptId
-                                        + ",\"result\":{\"stopReason\":\"end_turn\"}}");
+                                        + ",\"result\":{\"stopReason\":\""
+                                        + promptStopReason + "\"}}");
                                 }
                             } catch (Exception ignored) {
                                 // Backend gone (test teardown): nothing
@@ -476,7 +482,8 @@ public class SamuraBackendTest {
                     send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                         + ",\"error\":{\"code\":-32003,\"message\":\"quota test error\"}}");
                 } else {
-                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"stopReason\":\"end_turn\"}}");
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"result\":{\"stopReason\":\"" + promptStopReason + "\"}}");
                 }
             }
         }
@@ -516,6 +523,7 @@ public class SamuraBackendTest {
         final List<File> binaries = new CopyOnWriteArrayList<>();
         final AtomicInteger counter = new AtomicInteger();
         volatile boolean promptError;
+        volatile String promptStopReason = "end_turn";
         volatile String promptTitle;
         /** #40: forwarded to each spawned FakeServer (see there). */
         volatile CountDownLatch promptGate;
@@ -546,6 +554,7 @@ public class SamuraBackendTest {
             String sid = "ses_" + counter.incrementAndGet();
             FakeServer server = new FakeServer(serverIn, serverOut, promptError, sid);
             server.promptTitle = promptTitle;
+            server.promptStopReason = promptStopReason;
             server.promptGate = promptGate;
             server.promptEntered = promptEntered;
             server.initError = initError;
@@ -691,6 +700,73 @@ public class SamuraBackendTest {
             assertTrue(listener.promptFinishedSessions.contains(sessionId));
             assertTrue(listener.promptOutcomes.contains(
                     BackendListener.PromptOutcome.SUCCESS));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void promptCancelStopReasonFiresCancelledOutcome() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptStopReason = "cancel";
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory, new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            backend.sendPrompt(backend.getActiveSessionId(), "hi");
+            await("cancelled outcome", () -> listener.promptOutcomes.contains(
+                    BackendListener.PromptOutcome.CANCELLED));
+            assertTrue(listener.promptFinishedReasons.contains("cancel"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void nonNormalStopReasonFiresFailedOutcome() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptStopReason = "max_tokens";
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory, new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            backend.sendPrompt(backend.getActiveSessionId(), "hi");
+            await("failed outcome", () -> listener.promptOutcomes.contains(
+                    BackendListener.PromptOutcome.FAILED));
+            assertTrue(listener.promptFinishedReasons.contains("max_tokens"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void promptTerminalDiscardsPendingPermissionsForSession() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory, new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            String sessionId = backend.getActiveSessionId();
+            FakeServer server = factory.server(0);
+            server.sendLine("{\"jsonrpc\":\"2.0\",\"id\":101,"
+                + "\"method\":\"session/request_permission\",\"params\":"
+                + "{\"sessionId\":\"" + sessionId + "\",\"options\":[]}}");
+            server.sendLine("{\"jsonrpc\":\"2.0\",\"id\":102,"
+                + "\"method\":\"session/request_permission\",\"params\":"
+                + "{\"sessionId\":\"ses_other\",\"options\":[]}}");
+            await("pending snapshots", () -> backend.pendingPermissionSnapshots().size() == 2);
+
+            backend.sendPrompt(sessionId, "hi");
+            await("prompt finished", () -> listener.promptFinishedSessions.contains(sessionId));
+            List<JSONObject> snaps = backend.pendingPermissionSnapshots();
+            assertEquals(1, snaps.size());
+            assertEquals("ses_other", snaps.get(0).optString("sessionId"));
         } finally {
             backend.stop();
         }

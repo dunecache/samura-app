@@ -943,9 +943,10 @@ public final class SamuraBackend {
         scheduleTitleRefreshDuringPrompt(promptHandle, sessionId);
         h.client().prompt(sessionId, text, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
-                onPromptDone(promptHandle, sessionId,
-                    r == null ? "end_turn" : r.optString("stopReason", "end_turn"),
-                    BackendListener.PromptOutcome.SUCCESS);
+                String stopReason = r == null ? "end_turn"
+                        : r.optString("stopReason", "end_turn");
+                onPromptDone(promptHandle, sessionId, stopReason,
+                        classifyStopReason(stopReason));
             }
         }, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject error) {
@@ -959,6 +960,24 @@ public final class SamuraBackend {
     }
 
     /**
+     * Maps an ACP prompt result stop reason into the typed outcome:
+     * {@code end_turn} (or absent) is success, {@code cancel} is a
+     * backend-visible cancel, and every other non-normal stop reason
+     * (max tokens/requests, timeout, unknown) is a failure.
+     */
+    static BackendListener.PromptOutcome classifyStopReason(String stopReason) {
+        if (stopReason == null) return BackendListener.PromptOutcome.SUCCESS;
+        String trimmed = stopReason.trim();
+        if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("end_turn")) {
+            return BackendListener.PromptOutcome.SUCCESS;
+        }
+        if (trimmed.equalsIgnoreCase("cancel")) {
+            return BackendListener.PromptOutcome.CANCELLED;
+        }
+        return BackendListener.PromptOutcome.FAILED;
+    }
+
+    /**
      * Prompt-completion exit (#24): notify first (the driver clears its
      * in-flight state), then schedule the bounded post-prompt title
      * refreshes on the handle the prompt ran on — retained as the
@@ -969,6 +988,10 @@ public final class SamuraBackend {
      */
     private void onPromptDone(AcpHandle h, String sessionId, String reason,
                               BackendListener.PromptOutcome outcome) {
+        if (h != null && h.client() != null) {
+            h.client().discardPendingPermissions(sessionId);
+            h.client().discardPendingElicitations(sessionId);
+        }
         listener.onPromptFinished(sessionId, reason, outcome);
         scheduleTitleRefreshAfterPrompt(h, sessionId);
     }
@@ -1096,7 +1119,11 @@ public final class SamuraBackend {
 
     public void cancelPrompt(String sessionId) {
         AcpHandle h = handle;
-        if (h != null) h.client().cancelSession(sessionId);
+        if (h != null && h.client() != null) {
+            h.client().discardPendingPermissions(sessionId);
+            h.client().discardPendingElicitations(sessionId);
+            h.client().cancelSession(sessionId);
+        }
     }
 
     public void answerPermission(String requestId, String optionId) {

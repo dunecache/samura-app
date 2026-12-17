@@ -793,21 +793,27 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
 
         @Override public void onPromptFinished(final String sessionId, String stopReasonOrError) {
+            onPromptFinished(sessionId, stopReasonOrError,
+                    BackendListener.PromptOutcome.SUCCESS);
+        }
+
+        @Override public void onPromptFinished(final String sessionId, String stopReasonOrError,
+                                               final BackendListener.PromptOutcome outcome) {
             final String reason = stopReasonOrError;
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
                     if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
                         mInFlight = false;
-                        boolean cancelled = reason != null
-                            && reason.toLowerCase().contains("cancel");
+                        boolean cancelled = outcome == BackendListener.PromptOutcome.CANCELLED;
                         mStopped = cancelled;
                         mReducer.onPromptFinished(cancelled);
-                        boolean errorFinish = reason != null && !cancelled
-                            && !PromptError.isNormalStopReason(reason)
+                        boolean errorFinish = outcome == BackendListener.PromptOutcome.FAILED
                             && sessionId != null && sessionId.equals(mActiveSessionId);
                         if (errorFinish) {
-                            String raw = reason.startsWith("prompt error: ")
-                                ? reason.substring("prompt error: ".length()) : reason;
+                            String raw = reason == null ? "" : reason;
+                            if (raw.startsWith("prompt error: ")) {
+                                raw = raw.substring("prompt error: ".length());
+                            }
                             PromptError.Kind kind = PromptError.classify(raw);
                             mReducer.appendPromptError(kind, PromptError.clean(raw), raw, mLastSentText);
                             mLastStatus = "";
@@ -979,6 +985,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mMainHandler.removeCallbacks(mAwayRunnable);
         tryRegisterListener();
         pushUiStateToService();
+        if (mService != null && !isChangingConfigurations()) {
+            mService.acknowledgeAgentStatus();
+        }
         updateTickerState();
         updateConfigChips();
     }
@@ -1043,6 +1052,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mChipRefreshAttempts = 0;
         mService.getProvisioningState().subscribe(mProvisioningListener);
         pushUiStateToService();
+        if (mResumed && !isChangingConfigurations()) {
+            mService.acknowledgeAgentStatus();
+        }
         tryRegisterListener();
         updateConfigChips();
         handleSessionOnConnect();

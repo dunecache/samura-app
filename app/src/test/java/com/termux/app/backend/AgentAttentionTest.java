@@ -80,21 +80,25 @@ public class AgentAttentionTest {
 
     @Test public void classifyPromptOutcome() {
         assertEquals(AgentAttention.Event.CANCELLED,
-                AgentAttention.classifyPromptOutcome(true, true, "end_turn"));
-        assertEquals(AgentAttention.Event.FAILED,
-                AgentAttention.classifyPromptOutcome(false, true, "end_turn"));
+                AgentAttention.classifyPromptOutcome(true,
+                        BackendListener.PromptOutcome.SUCCESS));
+        assertEquals(AgentAttention.Event.CANCELLED,
+                AgentAttention.classifyPromptOutcome(true,
+                        BackendListener.PromptOutcome.FAILED));
+        assertEquals(AgentAttention.Event.CANCELLED,
+                AgentAttention.classifyPromptOutcome(true,
+                        BackendListener.PromptOutcome.CANCELLED));
         assertEquals(AgentAttention.Event.FINISHED,
-                AgentAttention.classifyPromptOutcome(false, false, "end_turn"));
-        assertEquals(AgentAttention.Event.FINISHED,
-                AgentAttention.classifyPromptOutcome(false, false, " max_tokens "));
-        assertEquals(AgentAttention.Event.FINISHED,
-                AgentAttention.classifyPromptOutcome(false, false, "max_turn_requests"));
+                AgentAttention.classifyPromptOutcome(false,
+                        BackendListener.PromptOutcome.SUCCESS));
         assertEquals(AgentAttention.Event.FAILED,
-                AgentAttention.classifyPromptOutcome(false, false, "cancelled"));
+                AgentAttention.classifyPromptOutcome(false,
+                        BackendListener.PromptOutcome.CANCELLED));
         assertEquals(AgentAttention.Event.FAILED,
-                AgentAttention.classifyPromptOutcome(false, false, "timeout"));
+                AgentAttention.classifyPromptOutcome(false,
+                        BackendListener.PromptOutcome.FAILED));
         assertEquals(AgentAttention.Event.FAILED,
-                AgentAttention.classifyPromptOutcome(false, false, null));
+                AgentAttention.classifyPromptOutcome(false, null));
     }
 
     @Test public void toolTitleExtractionPrefersTitleThenName() throws Exception {
@@ -109,6 +113,10 @@ public class AgentAttentionTest {
 
         toolCall.remove("title");
         assertEquals("bash", AgentAttention.toolTitleFromRaw(raw));
+        toolCall.put("title", JSONObject.NULL);
+        assertEquals("bash", AgentAttention.toolTitleFromRaw(raw));
+        toolCall.put("name", JSONObject.NULL);
+        assertEquals("tool", AgentAttention.toolTitleFromRaw(raw));
         toolCall.remove("name");
         assertEquals("tool", AgentAttention.toolTitleFromRaw(raw));
         assertEquals("tool", AgentAttention.toolTitleFromRaw(new JSONObject()));

@@ -101,6 +101,9 @@
     <string name="notification_action_exit">Exit</string>
     <string name="notification_action_wake_lock">Acquire wakelock</string>
     <string name="notification_action_wake_unlock">Release wakelock</string>
+    <string name="samura_status_channel_name">Samura status</string>
+    <string name="samura_needs_you_channel_name">Samura · Needs you</string>
+    <string name="samura_done_channel_name">Samura · Done</string>
 
 
 

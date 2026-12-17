@@ -25,7 +25,7 @@ public final class AgentStatus {
         /** Session that produced the current state, or null when none. */
         public final String sessionId;
 
-        Snapshot(State state, String text, String sessionId) {
+        public Snapshot(State state, String text, String sessionId) {
             this.state = state;
             this.text = text;
             this.sessionId = sessionId;
@@ -127,19 +127,35 @@ public final class AgentStatus {
         }
     }
 
-    /** Replaces pending permissions with the authoritative ACP snapshot. */
+    /** Replaces pending permissions with the authoritative ACP snapshot.
+     *  Existing request ids keep their arrival order; new ids append in
+     *  snapshot order and absent ids are dropped. */
     public synchronized void reconcilePermissions(List<PendingPermission> snapshots) {
-        pending.clear();
-        if (snapshots == null) return;
-        for (PendingPermission entry : snapshots) {
-            if (entry == null) continue;
-            String rid = entry.requestId == null || entry.requestId.isEmpty()
-                    ? "__anon_" + (++anonymousPermissionSeq) : entry.requestId;
-            pending.remove(rid);
-            pending.put(rid, new Pending(normalizeSession(entry.sessionId),
-                    entry.toolTitle == null || entry.toolTitle.trim().isEmpty()
-                            ? "tool" : entry.toolTitle));
+        LinkedHashMap<String, Pending> next = new LinkedHashMap<>();
+        LinkedHashMap<String, PendingPermission> incoming = new LinkedHashMap<>();
+        if (snapshots != null) {
+            for (PendingPermission entry : snapshots) {
+                if (entry == null) continue;
+                String rid = entry.requestId == null || entry.requestId.isEmpty()
+                        ? "__anon_" + (++anonymousPermissionSeq) : entry.requestId;
+                incoming.put(rid, entry);
+            }
         }
+        for (Map.Entry<String, Pending> e : pending.entrySet()) {
+            PendingPermission entry = incoming.remove(e.getKey());
+            if (entry != null) next.put(e.getKey(), toPending(entry));
+        }
+        for (Map.Entry<String, PendingPermission> e : incoming.entrySet()) {
+            next.put(e.getKey(), toPending(e.getValue()));
+        }
+        pending.clear();
+        pending.putAll(next);
+    }
+
+    private static Pending toPending(PendingPermission entry) {
+        return new Pending(normalizeSession(entry.sessionId),
+                entry.toolTitle == null || entry.toolTitle.trim().isEmpty()
+                        ? "tool" : entry.toolTitle);
     }
 
     public synchronized void clearPendingPermissions() {
@@ -161,19 +177,34 @@ public final class AgentStatus {
         }
     }
 
-    /** Replaces pending elicitations with the authoritative ACP snapshot. */
+    /** Replaces pending elicitations with the authoritative ACP snapshot,
+     *  preserving existing order and appending/dropping like permissions. */
     public synchronized void reconcileElicitations(List<PendingElicitation> snapshots) {
-        pendingQuestions.clear();
-        if (snapshots == null) return;
-        for (PendingElicitation entry : snapshots) {
-            if (entry == null) continue;
-            String rid = entry.requestId == null || entry.requestId.isEmpty()
-                    ? "__anon_q_" + (++anonymousQuestionSeq) : entry.requestId;
-            pendingQuestions.remove(rid);
-            pendingQuestions.put(rid, new PendingQuestion(normalizeSession(entry.sessionId),
-                    entry.title == null || entry.title.trim().isEmpty()
-                            ? "Question" : entry.title));
+        LinkedHashMap<String, PendingQuestion> next = new LinkedHashMap<>();
+        LinkedHashMap<String, PendingElicitation> incoming = new LinkedHashMap<>();
+        if (snapshots != null) {
+            for (PendingElicitation entry : snapshots) {
+                if (entry == null) continue;
+                String rid = entry.requestId == null || entry.requestId.isEmpty()
+                        ? "__anon_q_" + (++anonymousQuestionSeq) : entry.requestId;
+                incoming.put(rid, entry);
+            }
         }
+        for (Map.Entry<String, PendingQuestion> e : pendingQuestions.entrySet()) {
+            PendingElicitation entry = incoming.remove(e.getKey());
+            if (entry != null) next.put(e.getKey(), toPendingQuestion(entry));
+        }
+        for (Map.Entry<String, PendingElicitation> e : incoming.entrySet()) {
+            next.put(e.getKey(), toPendingQuestion(e.getValue()));
+        }
+        pendingQuestions.clear();
+        pendingQuestions.putAll(next);
+    }
+
+    private static PendingQuestion toPendingQuestion(PendingElicitation entry) {
+        return new PendingQuestion(normalizeSession(entry.sessionId),
+                entry.title == null || entry.title.trim().isEmpty()
+                        ? "Question" : entry.title);
     }
 
     public synchronized void clearPendingElicitations() {
@@ -208,6 +239,21 @@ public final class AgentStatus {
         terminalErrorText = null;
     }
 
+    /** Updates the title shown for the terminal (DONE) state; returns
+     *  true when the current terminal state belongs to {@code sessionId}
+     *  and its title changed. */
+    public synchronized boolean updateTerminalTitle(String sessionId, String title) {
+        if (!terminalPresent || terminalError || sessionId == null
+                || title == null || title.trim().isEmpty()) {
+            return false;
+        }
+        String sid = normalizeSession(sessionId);
+        if (!sid.equals(terminalSessionId)) return false;
+        if (title.equals(terminalSessionTitle)) return false;
+        terminalSessionTitle = title;
+        return true;
+    }
+
     /** User opened the app from outside or tapped a notification. */
     public synchronized void acknowledged() {
         if (!terminalPresent) return;
@@ -220,6 +266,10 @@ public final class AgentStatus {
 
     public synchronized List<String> runningSessionIds() {
         return new ArrayList<>(running.keySet());
+    }
+
+    public synchronized boolean isInFlight(String sessionId) {
+        return running.containsKey(normalizeSession(sessionId));
     }
 
     public synchronized String sessionForPermission(String requestId) {

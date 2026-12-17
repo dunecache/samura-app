@@ -293,6 +293,16 @@ public final class AcpClient {
         return pendingPermissions.size();
     }
 
+    /**
+     * Drops pending permission requests for a terminal session so a
+     * finished/cancelled turn cannot resurrect a dead card on the next
+     * snapshot reconciliation. A null/empty session id drops all pending
+     * requests. Returns the number removed.
+     */
+    public int discardPendingPermissions(String sessionId) {
+        return discardPending(pendingPermissions, sessionId);
+    }
+
     /** Snapshot for a (re)appearing driver:
      *  [{requestId, sessionId, options, toolCall?}]. The toolCall (when
      *  the request carried one) lets the driver re-render the same
@@ -338,6 +348,41 @@ public final class AcpClient {
 
     public int pendingElicitationCount() {
         return pendingElicitations.size();
+    }
+
+    /** Drops pending form elicitations for a terminal session; see
+     *  {@link #discardPendingPermissions(String)}. */
+    public int discardPendingElicitations(String sessionId) {
+        return discardPending(pendingElicitations, sessionId);
+    }
+
+    private static <T> int discardPending(Map<String, T> pending, String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) {
+            int count = pending.size();
+            pending.clear();
+            return count;
+        }
+        List<String> toRemove = new ArrayList<>();
+        for (Map.Entry<String, T> e : pending.entrySet()) {
+            T value = e.getValue();
+            JSONObject raw = null;
+            if (value instanceof PendingPermission) {
+                raw = ((PendingPermission) value).raw;
+            } else if (value instanceof PendingElicitation) {
+                raw = ((PendingElicitation) value).raw;
+            }
+            if (sessionMatches(raw, sessionId)) toRemove.add(e.getKey());
+        }
+        int removed = 0;
+        for (String key : toRemove) {
+            if (pending.remove(key) != null) removed++;
+        }
+        return removed;
+    }
+
+    private static boolean sessionMatches(JSONObject raw, String sessionId) {
+        JSONObject params = raw == null ? null : raw.optJSONObject("params");
+        return params != null && sessionId.equals(params.optString("sessionId", ""));
     }
 
     /** Snapshot for a (re)appearing driver:

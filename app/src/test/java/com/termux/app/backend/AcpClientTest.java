@@ -246,6 +246,71 @@ public class AcpClientTest {
         serverOut.close();
     }
 
+    @Test
+    public void discardPendingPermissionsBySessionAndAll() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        serverOut.write(("{"
+            + "\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/request_permission\",\"params\":"
+            + "{\"sessionId\":\"ses_a\",\"options\":[{\"optionId\":\"once\"}]}}\n"
+            + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/request_permission\",\"params\":"
+            + "{\"sessionId\":\"ses_b\",\"options\":[{\"optionId\":\"once\"}]}}\n"
+            + "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/request_permission\",\"params\":"
+            + "{\"sessionId\":\"ses_a\",\"options\":[{\"optionId\":\"once\"}]}}\n")
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        serverOut.flush();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline && client.pendingPermissionCount() != 3) {
+            Thread.sleep(25);
+        }
+        assertEquals(3, client.pendingPermissionCount());
+        assertEquals(2, client.discardPendingPermissions("ses_a"));
+        assertEquals(1, client.pendingPermissionSnapshots().size());
+        assertEquals("ses_b", client.pendingPermissionSnapshots().get(0)
+            .optString("sessionId"));
+        assertEquals(1, client.discardPendingPermissions(null));
+        assertEquals(0, client.pendingPermissionCount());
+        transport.close();
+        serverOut.close();
+        serverIn.close();
+    }
+
+    @Test
+    public void discardPendingElicitationsBySessionAndAll() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        serverOut.write((elicitationRequest(11, "ses_a", "One").toString() + "\n"
+            + elicitationRequest(12, "ses_b", "Two").toString() + "\n")
+            .getBytes(StandardCharsets.UTF_8));
+        serverOut.flush();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline && client.pendingElicitationCount() != 2) {
+            Thread.sleep(25);
+        }
+        assertEquals(2, client.pendingElicitationCount());
+        assertEquals(1, client.discardPendingElicitations("ses_a"));
+        assertEquals(1, client.pendingElicitationCount());
+        assertEquals("ses_b", client.pendingElicitationSnapshots().get(0)
+            .optString("sessionId"));
+        assertEquals(1, client.discardPendingElicitations(""));
+        assertEquals(0, client.pendingElicitationCount());
+        transport.close();
+        serverOut.close();
+        serverIn.close();
+    }
+
     private static JSONObject elicitationRequest(int id, String sessionId, String message)
             throws Exception {
         JSONObject req = new JSONObject();

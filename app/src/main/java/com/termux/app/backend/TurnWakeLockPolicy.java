@@ -48,6 +48,44 @@ public final class TurnWakeLockPolicy {
         removePending(pendingElicitationsBySession, sessionId, requestId);
     }
 
+    /** Replaces pending-permission counts from an authoritative snapshot. */
+    public synchronized void syncPendingPermissions(Map<String, Integer> countsBySession) {
+        replaceCounts(pendingBySession, countsBySession);
+    }
+
+    /** Replaces pending-elicitation counts from an authoritative snapshot. */
+    public synchronized void syncPendingElicitations(Map<String, Integer> countsBySession) {
+        replaceCounts(pendingElicitationsBySession, countsBySession);
+    }
+
+    public synchronized int pendingPermissionCount(String sessionId) {
+        return pendingCount(pendingBySession, sessionId);
+    }
+
+    public synchronized int pendingElicitationCount(String sessionId) {
+        return pendingCount(pendingElicitationsBySession, sessionId);
+    }
+
+    private static void replaceCounts(Map<String, LinkedHashSet<String>> target,
+                                      Map<String, Integer> countsBySession) {
+        target.clear();
+        if (countsBySession == null) return;
+        for (Map.Entry<String, Integer> e : countsBySession.entrySet()) {
+            String sid = normalize(e.getKey());
+            Integer count = e.getValue();
+            if (sid.isEmpty() || count == null || count <= 0) continue;
+            LinkedHashSet<String> ids = new LinkedHashSet<>();
+            for (int i = 0; i < count; i++) ids.add("__sync_" + i);
+            target.put(sid, ids);
+        }
+    }
+
+    private static int pendingCount(Map<String, LinkedHashSet<String>> map,
+                                    String sessionId) {
+        LinkedHashSet<String> ids = map.get(normalize(sessionId));
+        return ids == null ? 0 : ids.size();
+    }
+
     public synchronized void onPromptFinished(String sessionId) {
         String sid = normalize(sessionId);
         inFlight.remove(sid);
