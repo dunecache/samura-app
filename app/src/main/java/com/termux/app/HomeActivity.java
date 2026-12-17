@@ -78,6 +78,7 @@ import com.termux.app.home.StepDotView;
 import com.termux.app.home.TaskCard;
 import com.termux.app.home.TimelineReducer;
 import com.termux.app.home.TokenCounts;
+import com.termux.app.home.ToolCollapse;
 import com.termux.app.home.WriteCollapse;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
@@ -208,6 +209,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView taskLabelView;
         TextView taskChevronView;
         String taskSummaryText;
+        // Generic tool-card summary row (collapsed by default): same
+        // one-line chrome as the live task cards above, with its own
+        // fields so task and tool state never collide on a recycled
+        // holder.
+        View toolSummaryRow;
+        TextView toolLabelView;
+        TextView toolChevronView;
+        String toolSummaryText;
         TimelineReducer.Item markdownOwner;
         // ERROR (#error-display): dedicated fields so the pooled-
         // holder reset in bindErrorHolder is auditable field by field.
@@ -296,6 +305,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // Manually expanded task cards (#35); absent = collapsed by
     // default while pending/running/done. Same latch semantics.
     private final Set<String> mExpandedTasks = new HashSet<>();
+    // Manually expanded generic tool cards; absent = collapsed by
+    // default while pending/running/done. Same latch semantics.
+    private final Set<String> mExpandedTools = new HashSet<>();
     // Manually expanded error-card details (#error-display), keyed by
     // item.id; absent = collapsed. Same latch semantics as above.
     private final Set<String> mExpandedErrorDetails = new HashSet<>();
@@ -3039,6 +3051,48 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
         });
 
+        // Generic tool-card summary row: shown only for non-task,
+        // non-write, non-shell-fold tool items while pending/running/
+        // done (ToolCollapse), replacing title/elapsed with a
+        // one-line summary. Mirrors the write/task rows above.
+        LinearLayout toolSummary = new LinearLayout(this);
+        toolSummary.setOrientation(LinearLayout.HORIZONTAL);
+        toolSummary.setGravity(Gravity.CENTER_VERTICAL);
+        toolSummary.setMinimumHeight(dp(44));
+        toolSummary.setClickable(true);
+        toolSummary.setFocusable(true);
+        toolSummary.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        holder.toolSummaryRow = toolSummary;
+
+        holder.toolLabelView = makeText("", 14f, mInkColor);
+        holder.toolLabelView.setMaxLines(1);
+        holder.toolLabelView.setEllipsize(TextUtils.TruncateAt.END);
+        holder.toolLabelView.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        toolSummary.addView(holder.toolLabelView);
+
+        holder.toolChevronView = makeText("\u203a", 18f, mMuteColor);
+        holder.toolChevronView.setGravity(Gravity.CENTER);
+        holder.toolChevronView.setMinimumWidth(dp(44));
+        holder.toolChevronView.setMinimumHeight(dp(44));
+        toolSummary.addView(holder.toolChevronView);
+
+        toolSummary.setVisibility(View.GONE);
+        content.addView(toolSummary);
+
+        toolSummary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                TimelineReducer.Item current = holder.item;
+                if (current == null || !ToolCollapse.collapsesByDefault(current)) return;
+                String key = actionRowKey(current);
+                boolean nowExpanded = BodyTap.toggle(mExpandedTools, key);
+                applyToolExpandedVisibility(holder, current, nowExpanded);
+                setTextIfChanged(holder.toolChevronView,
+                    nowExpanded ? "\u2304" : "\u203a");
+            }
+        });
+
         holder.bodyView = makeText("", 13.5f, mMuteColor);
         LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3146,7 +3200,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         boolean taskCollapsible = TaskCard.collapsesByDefault(item);
         boolean taskExpanded = TaskCard.isExpanded(item,
             mExpandedTasks.contains(actionRowKey(item)));
-        boolean expanded = taskItem ? taskExpanded : writeExpanded;
+        // Generic tool cards collapse by default like task cards;
+        // writes/tasks/shell-fold items are handled above or in their
+        // own slot, so the policies never overlap.
+        boolean toolCollapsible = ToolCollapse.collapsesByDefault(item);
+        boolean toolExpanded = ToolCollapse.isExpanded(item,
+            mExpandedTools.contains(actionRowKey(item)));
+        boolean expanded = taskItem ? taskExpanded
+            : (collapsible ? writeExpanded : toolExpanded);
         if (taskItem) {
             applyTaskExpandedVisibility(holder, item, expanded);
         } else {
@@ -3172,6 +3233,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     && holder.bodyView.getTypeface() != Typeface.MONOSPACE) {
                 holder.bodyView.setTypeface(Typeface.MONOSPACE);
             }
+            holder.toolSummaryRow.setVisibility(View.GONE);
             if (taskCollapsible) {
                 holder.taskSummaryRow.setVisibility(View.VISIBLE);
                 bindTaskChrome(holder, item, System.currentTimeMillis());
@@ -3184,11 +3246,20 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
         } else {
             holder.taskSummaryRow.setVisibility(View.GONE);
+            if (toolCollapsible) {
+                holder.toolSummaryRow.setVisibility(View.VISIBLE);
+                bindToolChrome(holder, item, System.currentTimeMillis());
+            } else {
+                holder.toolSummaryRow.setVisibility(View.GONE);
+                // Restore title/elapsed that a previous collapsed bind
+                // on this holder hid (failed tool takes over loud).
+                holder.titleView.setVisibility(View.VISIBLE);
+            }
         }
 
         boolean showActions = item.status == TimelineReducer.Status.RUNNING
             && mInFlight && !mStopped
-            && (!taskItem || taskExpanded)
+            && expanded
             && !mHiddenActionRows.contains(actionRowKey(item));
         if (showActions && holder.actionRowView == null) {
             holder.actionRowView = buildActionRow(item);
@@ -3420,17 +3491,24 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TimelineReducer.Item current = holder.item;
         if (current == null) return;
         boolean taskItem = TaskCard.isTask(current);
+        boolean toolItem = ToolCollapse.collapsesByDefault(current);
         String key = actionRowKey(current);
-        boolean manuallyExpanded = (taskItem ? mExpandedTasks : mExpandedWrites)
-            .contains(key);
+        Set<String> latch = taskItem ? mExpandedTasks
+            : (toolItem ? mExpandedTools : mExpandedWrites);
+        boolean manuallyExpanded = latch.contains(key);
         boolean currentlyExpanded = taskItem
             ? TaskCard.isExpanded(current, manuallyExpanded)
-            : WriteCollapse.isExpanded(current, manuallyExpanded);
+            : (toolItem
+                ? ToolCollapse.isExpanded(current, manuallyExpanded)
+                : WriteCollapse.isExpanded(current, manuallyExpanded));
         if (!BodyTap.collapsesOnBodyTap(current, currentlyExpanded)) return;
-        BodyTap.toggle(taskItem ? mExpandedTasks : mExpandedWrites, key);
+        BodyTap.toggle(latch, key);
         if (taskItem) {
             applyTaskExpandedVisibility(holder, current, false);
             setTextIfChanged(holder.taskChevronView, "\u203a");
+        } else if (toolItem) {
+            applyToolExpandedVisibility(holder, current, false);
+            setTextIfChanged(holder.toolChevronView, "\u203a");
         } else {
             holder.bodyView.setVisibility(View.GONE);
             holder.detailView.setVisibility(View.GONE);
@@ -3509,6 +3587,64 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 || !description.contentEquals(currentDescription)) {
             holder.taskSummaryRow.setContentDescription(description);
         }
+    }
+
+    /** Collapsed generic-tool chrome: the one-line summary row
+     *  replaces title/elapsed; called from bind and the elapsed
+     *  ticker. */
+    private void bindToolChrome(ItemViewHolder holder,
+                                TimelineReducer.Item item, long nowMs) {
+        holder.titleView.setVisibility(View.GONE);
+        holder.elapsedView.setVisibility(View.GONE);
+        bindToolSummary(holder, item, nowMs);
+    }
+
+    /** Generic tool summary label: tool label in ink, muted status/
+     *  duration after it. Rebuilt only when the plain summary
+     *  changed; the content description names state and tap action. */
+    private void bindToolSummary(ItemViewHolder holder,
+                                 TimelineReducer.Item item, long nowMs) {
+        ToolCollapse.Summary summary = ToolCollapse.summary(item, nowMs);
+        String plain = summary.detail.isEmpty() ? summary.label
+            : summary.label + " \u00b7 " + summary.detail;
+        if (holder.toolSummaryText == null
+                || !plain.equals(holder.toolSummaryText)) {
+            SpannableStringBuilder sb = new SpannableStringBuilder(summary.label);
+            if (!summary.detail.isEmpty()) {
+                int start = sb.length();
+                sb.append(" \u00b7 ").append(summary.detail);
+                sb.setSpan(new ForegroundColorSpan(mMuteColor), start, sb.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            holder.toolLabelView.setText(sb);
+            holder.toolSummaryText = plain;
+        }
+        boolean expanded = ToolCollapse.isExpanded(item,
+            mExpandedTools.contains(actionRowKey(item)));
+        setTextIfChanged(holder.toolChevronView, expanded ? "\u2304" : "\u203a");
+        String description = plain + (expanded
+            ? ". Expanded. Tap to collapse." : ". Tap to expand.");
+        CharSequence currentDescription =
+            holder.toolSummaryRow.getContentDescription();
+        if (currentDescription == null
+                || !description.contentEquals(currentDescription)) {
+            holder.toolSummaryRow.setContentDescription(description);
+        }
+    }
+
+    /** Expanded-body visibility for a generic tool card: plain body
+     *  and mono detail follow the expanded state; subagent markdown
+     *  stays hidden. Shared by bind, summary tap and body tap. */
+    private void applyToolExpandedVisibility(ItemViewHolder holder,
+                                             TimelineReducer.Item item,
+                                             boolean expanded) {
+        holder.bodyView.setVisibility(expanded
+            && !nullToEmpty(item.body).isEmpty() ? View.VISIBLE : View.GONE);
+        if (holder.markdownView != null) {
+            holder.markdownView.setVisibility(View.GONE);
+        }
+        holder.detailView.setVisibility(expanded
+            && !nullToEmpty(item.detail).isEmpty() ? View.VISIBLE : View.GONE);
     }
 
     /** Elapsed label for a tool row: ticking while pending/running,
@@ -4720,6 +4856,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         && holder.taskSummaryRow.getVisibility() == View.VISIBLE) {
                     bindTaskChrome(holder, item, now);
                 }
+                // Collapsed generic tool cards tick their summary too.
+                if (ToolCollapse.collapsesByDefault(item)
+                        && holder.toolSummaryRow != null
+                        && holder.toolSummaryRow.getVisibility() == View.VISIBLE) {
+                    bindToolChrome(holder, item, now);
+                }
             }
         }
     }
@@ -4744,6 +4886,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mExpandedShells.clear();
         mExpandedWrites.clear();
         mExpandedTasks.clear();
+        mExpandedTools.clear();
         mExpandedErrorDetails.clear();
         mEarlierExpanded = false;
         mStopped = false;
