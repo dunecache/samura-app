@@ -161,9 +161,11 @@ public final class ElicitationForm {
             }
         }
         Set<String> consumed = new HashSet<>();
-        Iterator<String> keys = properties.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
+        List<String> keys = new ArrayList<>();
+        Iterator<String> iterator = properties.keys();
+        while (iterator.hasNext()) keys.add(iterator.next());
+        Collections.sort(keys);
+        for (String key : keys) {
             if (consumed.contains(key)) continue;
             if (key.endsWith("_custom")) {
                 String base = key.substring(0, key.length() - "_custom".length());
