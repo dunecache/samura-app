@@ -792,6 +792,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
         }
 
+        @Override public void onPromptFinished(final String sessionId, String stopReasonOrError) {
+            onPromptFinished(sessionId, stopReasonOrError,
+                    BackendListener.PromptOutcome.SUCCESS);
+        }
+
         @Override public void onPromptFinished(final String sessionId, String stopReasonOrError,
                                                final BackendListener.PromptOutcome outcome) {
             final String reason = stopReasonOrError;
