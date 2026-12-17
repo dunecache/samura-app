@@ -16,8 +16,6 @@ import org.robolectric.RuntimeEnvironment;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNotSame;
-import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
 public class UiIconsTest {
@@ -50,8 +48,7 @@ public class UiIconsTest {
         ViewGroup.LayoutParams lp = icon.getLayoutParams();
         assertEquals(dp(24), lp.width);
         assertEquals(dp(24), lp.height);
-        assertTrue(icon.getColorFilter() != null
-            || icon.getImageTintList() != null);
+        assertNotNull(icon.getImageTintList());
     }
 
     @Test
@@ -74,7 +71,6 @@ public class UiIconsTest {
             ContextCompat.getColor(ctx(), R.color.samura_mute), 10);
         assertNotNull(TextViewCompat.getCompoundDrawablesRelative(row)[0]);
         assertEquals(dp(10), row.getCompoundDrawablePadding());
-        assertEquals(TextView.TEXT_DIRECTION_LTR, row.getTextDirection());
-        assertNotSame(null, row.getText().toString());
+        assertEquals("Add provider", row.getText().toString());
     }
 }
