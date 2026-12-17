@@ -16,7 +16,7 @@ import java.util.Map;
  */
 public final class AgentAttention {
 
-    public enum Event { PERMISSION, FINISHED, FAILED, CANCELLED }
+    public enum Event { PERMISSION, QUESTION, FINISHED, FAILED, CANCELLED }
 
     public enum Kind { NEEDS_YOU, DONE, NONE }
 
@@ -52,6 +52,8 @@ public final class AgentAttention {
             case PERMISSION:
                 return new Decision(Kind.NEEDS_YOU, "Needs you",
                         "Allow " + fallback(toolTitle, "tool") + "?");
+            case QUESTION:
+                return new Decision(Kind.NEEDS_YOU, "Needs you", "Answer question");
             case FINISHED:
                 return new Decision(Kind.DONE, "Done",
                         fallback(sessionTitle, "Session") + " finished");
@@ -133,24 +135,47 @@ public final class AgentAttention {
      */
     public static List<PendingNotice> pendingNotices(
             List<AgentStatus.PendingPermission> snapshots, boolean away) {
+        return pendingNotices(snapshots, null, away);
+    }
+
+    /**
+     * Combined on-pause re-evaluation across pending permissions and form
+     * elicitations; at most one Needs-you notice per session (the most
+     * recent request for that session).
+     */
+    public static List<PendingNotice> pendingNotices(
+            List<AgentStatus.PendingPermission> snapshots,
+            List<AgentStatus.PendingElicitation> elicitations, boolean away) {
         List<PendingNotice> out = new ArrayList<>();
-        if (!away || snapshots == null) return out;
-        Map<String, AgentStatus.PendingPermission> latestBySession =
-                new LinkedHashMap<>();
-        for (AgentStatus.PendingPermission entry : snapshots) {
-            if (entry == null) continue;
-            String sid = entry.sessionId == null ? "" : entry.sessionId;
-            latestBySession.remove(sid);
-            latestBySession.put(sid, entry);
+        if (!away) return out;
+        Map<String, PendingNotice> latestBySession = new LinkedHashMap<>();
+        if (snapshots != null) {
+            for (AgentStatus.PendingPermission entry : snapshots) {
+                if (entry == null) continue;
+                String sid = entry.sessionId == null ? "" : entry.sessionId;
+                if (sid.isEmpty()) continue;
+                Decision decision = decide(Event.PERMISSION, entry.toolTitle,
+                        null, null, false);
+                if (decision.kind == Kind.NONE) continue;
+                latestBySession.remove(sid);
+                latestBySession.put(sid,
+                        new PendingNotice(sid, entry.requestId, decision));
+            }
         }
-        for (AgentStatus.PendingPermission entry : latestBySession.values()) {
-            String sid = entry.sessionId == null ? "" : entry.sessionId;
-            if (sid.isEmpty()) continue;
-            Decision decision = decide(Event.PERMISSION, entry.toolTitle,
-                    null, null, false);
-            if (decision.kind == Kind.NONE) continue;
-            out.add(new PendingNotice(sid, entry.requestId, decision));
+        if (elicitations != null) {
+            for (AgentStatus.PendingElicitation entry : elicitations) {
+                if (entry == null) continue;
+                String sid = entry.sessionId == null ? "" : entry.sessionId;
+                if (sid.isEmpty()) continue;
+                Decision decision = decide(Event.QUESTION, entry.title,
+                        null, null, false);
+                if (decision.kind == Kind.NONE) continue;
+                latestBySession.remove(sid);
+                latestBySession.put(sid,
+                        new PendingNotice(sid, entry.requestId, decision));
+            }
         }
+        out.addAll(latestBySession.values());
         return out;
     }
 

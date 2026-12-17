@@ -206,4 +206,99 @@ public class AgentStatusTest {
         assertEquals("Waiting for you \u2014 2 permissions", status.snapshot().text);
         assertTrue(AgentStatus.parseSnapshots(Arrays.asList((JSONObject) null)).isEmpty());
     }
+
+    @Test public void elicitationRequestIsWaitingQuestion() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.elicitationRequested("ses_1", "q_1", "Questions");
+        AgentStatus.Snapshot snap = status.snapshot();
+        assertEquals(AgentStatus.State.WAITING, snap.state);
+        assertEquals("Waiting for you \u2014 Answer question", snap.text);
+        assertEquals("ses_1", snap.sessionId);
+        assertEquals("ses_1", status.sessionForElicitation("q_1"));
+        assertEquals(null, status.sessionForElicitation("nope"));
+        status.elicitationAnswered("ses_1", "q_1");
+        assertEquals(AgentStatus.State.RUNNING, status.snapshot().state);
+    }
+
+    @Test public void multipleQuestionsUseCount() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.elicitationRequested("ses_1", "q_1", "Color");
+        status.elicitationRequested("ses_1", "q_2", "Size");
+        AgentStatus.Snapshot snap = status.snapshot();
+        assertEquals(AgentStatus.State.WAITING, snap.state);
+        assertEquals("Waiting for you \u2014 2 questions", snap.text);
+        assertEquals("ses_1", snap.sessionId);
+    }
+
+    @Test public void mixedPermissionsAndQuestionsUseCombinedCount() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.permissionRequested("ses_1", "req_1", "bash");
+        status.elicitationRequested("ses_1", "q_1", "Color");
+        assertEquals("Waiting for you \u2014 2 requests", status.snapshot().text);
+        status.permissionAnswered("ses_1", "req_1");
+        assertEquals("Waiting for you \u2014 Answer question", status.snapshot().text);
+        status.elicitationAnswered("ses_1", "q_1");
+        assertEquals(AgentStatus.State.RUNNING, status.snapshot().state);
+    }
+
+    @Test public void promptFinishAndCancelClearPendingQuestions() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.elicitationRequested("ses_1", "q_1", "Color");
+        status.promptFinished("ses_1", false, "Fix tests", null);
+        assertEquals(AgentStatus.State.DONE, status.snapshot().state);
+
+        AgentStatus cancelled = new AgentStatus();
+        cancelled.provisioning(ProvisioningState.Phase.READY);
+        cancelled.promptStarted("ses_2");
+        cancelled.elicitationRequested("ses_2", "q_2", "Color");
+        cancelled.promptCancelled("ses_2");
+        assertEquals(AgentStatus.State.READY, cancelled.snapshot().state);
+        assertEquals(null, cancelled.sessionForElicitation("q_2"));
+    }
+
+    @Test public void parseElicitationSnapshotsAndReconcile() throws Exception {
+        List<JSONObject> raw = new ArrayList<>();
+        JSONObject first = new JSONObject();
+        first.put("requestId", "q_1");
+        first.put("sessionId", "ses_1");
+        first.put("message", "Color");
+        raw.add(first);
+
+        JSONObject skipped = new JSONObject();
+        skipped.put("requestId", "");
+        raw.add(skipped);
+
+        JSONObject third = new JSONObject();
+        third.put("requestId", "q_2");
+        third.put("sessionId", "ses_2");
+        raw.add(third);
+
+        List<AgentStatus.PendingElicitation> parsed =
+                AgentStatus.parseElicitationSnapshots(raw);
+        assertEquals(2, parsed.size());
+        assertEquals("q_1", parsed.get(0).requestId);
+        assertEquals("ses_1", parsed.get(0).sessionId);
+        assertEquals("Color", parsed.get(0).title);
+        assertEquals("q_2", parsed.get(1).requestId);
+        assertEquals("Question", parsed.get(1).title);
+
+        AgentStatus status = new AgentStatus();
+        status.reconcileElicitations(parsed);
+        assertEquals(AgentStatus.State.WAITING, status.snapshot().state);
+        assertEquals("Waiting for you \u2014 2 questions", status.snapshot().text);
+        assertEquals("ses_2", status.snapshot().sessionId);
+
+        status.reconcileElicitations(new ArrayList<AgentStatus.PendingElicitation>());
+        assertEquals(AgentStatus.State.STARTING, status.snapshot().state);
+        assertTrue(AgentStatus.parseElicitationSnapshots(
+                Arrays.asList((JSONObject) null)).isEmpty());
+    }
 }

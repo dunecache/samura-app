@@ -64,6 +64,7 @@ import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BodyTap;
 import com.termux.app.home.BottomStick;
 import com.termux.app.home.ConfigChips;
+import com.termux.app.home.ElicitationForm;
 import com.termux.app.home.MarkdownListMarker;
 import com.termux.app.home.MarkdownParser;
 import com.termux.app.home.ModelPicker;
@@ -149,6 +150,28 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         View cardView;
         boolean answered;
         PendingPermission(String requestId) { this.requestId = requestId; }
+    }
+
+    private static final class PendingElicitation {
+        final String requestId;
+        View cardView;
+        boolean answered;
+        PendingElicitation(String requestId) { this.requestId = requestId; }
+    }
+
+    private static final class ElicitationOptionRow {
+        final String value;
+        final LinearLayout row;
+        final TextView title;
+        final TextView description;
+
+        ElicitationOptionRow(String value, LinearLayout row, TextView title,
+                             TextView description) {
+            this.value = value;
+            this.row = row;
+            this.title = title;
+            this.description = description;
+        }
     }
 
     // Markdown child view types for agent rows (#28): pooled per
@@ -279,6 +302,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private final Set<String> mExpandedThoughts = new HashSet<>();
     private final List<PendingPermission> mPendingPermissions = new ArrayList<>();
     private final PendingPermissions mPermissionIds = new PendingPermissions();
+    private final List<PendingElicitation> mPendingElicitations = new ArrayList<>();
+    private final PendingPermissions mElicitationIds = new PendingPermissions();
 
     private TermuxService mService;
     private boolean mServiceBindRequested;
@@ -650,6 +675,20 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             && !permissionSessionId.isEmpty()
                             && !permissionSessionId.equals(mActiveSessionId)) return;
                     addPermissionCard(requestId, options, raw);
+                }
+            });
+        }
+
+        @Override public void onElicitationRequest(final String requestId, String sessionId,
+                                                   final JSONObject schema,
+                                                   final JSONObject raw) {
+            final String elicitationSessionId = sessionId;
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    if (mActiveSessionId != null && elicitationSessionId != null
+                            && !elicitationSessionId.isEmpty()
+                            && !elicitationSessionId.equals(mActiveSessionId)) return;
+                    addElicitationCard(requestId, raw);
                 }
             });
         }
@@ -1045,6 +1084,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // for this driver; re-present them from the backend snapshot
         // (deduped by requestId in addPermissionCard).
         presentPendingPermissionSnapshots();
+        presentPendingElicitationSnapshots();
     }
 
     private void refreshActiveProjectFromService() {
@@ -1117,6 +1157,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             mService.acknowledgeAgentStatus();
             mService.setAgentUiSession(target);
             presentPendingPermissionSnapshots();
+            presentPendingElicitationSnapshots();
             return;
         }
         if (!isKnownSession(target)) {
@@ -4254,7 +4295,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         pending.cardView = card;
         mPendingPermissions.add(pending);
         mPermissionContainer.addView(card);
-        mPermissionContainer.setVisibility(View.VISIBLE);
+        updatePermissionContainerVisibility();
     }
 
     private void removePermissionCard(PendingPermission pending) {
@@ -4262,15 +4303,483 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (pending.cardView != null && pending.cardView.getParent() == mPermissionContainer) {
             mPermissionContainer.removeView(pending.cardView);
         }
-        mPermissionContainer.setVisibility(
-            mPendingPermissions.isEmpty() ? View.GONE : View.VISIBLE);
+        updatePermissionContainerVisibility();
     }
 
     private void clearPermissionCards() {
         mPermissionIds.clear();
+        for (PendingPermission pending : mPendingPermissions) {
+            if (pending.cardView != null
+                    && pending.cardView.getParent() == mPermissionContainer) {
+                mPermissionContainer.removeView(pending.cardView);
+            }
+        }
         mPendingPermissions.clear();
-        mPermissionContainer.removeAllViews();
-        mPermissionContainer.setVisibility(View.GONE);
+        updatePermissionContainerVisibility();
+    }
+
+    private void updatePermissionContainerVisibility() {
+        if (mPermissionContainer == null) return;
+        mPermissionContainer.setVisibility(
+            mPendingPermissions.isEmpty() && mPendingElicitations.isEmpty()
+                ? View.GONE : View.VISIBLE);
+    }
+
+    private void presentPendingElicitationSnapshots() {
+        if (mService == null) return;
+        List<JSONObject> snapshots = mService.getSamuraPendingElicitationSnapshots();
+        if (snapshots == null) return;
+        for (JSONObject snap : snapshots) {
+            if (snap == null) continue;
+            String requestId = snap.optString("requestId", "");
+            if (requestId.isEmpty()) continue;
+            String sessionId = snap.optString("sessionId", "");
+            if (mActiveSessionId != null && !sessionId.isEmpty()
+                    && !sessionId.equals(mActiveSessionId)) continue;
+            try {
+                JSONObject params = new JSONObject();
+                params.put("sessionId", sessionId);
+                String toolCallId = snap.optString("toolCallId", "");
+                if (!toolCallId.isEmpty()) params.put("toolCallId", toolCallId);
+                String message = snap.optString("message", "");
+                if (!message.isEmpty()) params.put("message", message);
+                JSONObject schema = snap.optJSONObject("requestedSchema");
+                if (schema != null) params.put("requestedSchema", schema);
+                JSONObject raw = new JSONObject();
+                raw.put("params", params);
+                addElicitationCard(requestId, raw);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void addElicitationCard(final String requestId, JSONObject raw) {
+        if (requestId == null) return;
+        if (!mElicitationIds.admit(requestId)) return;
+        JSONObject params = raw == null ? null : raw.optJSONObject("params");
+        JSONObject schema = params == null ? null : params.optJSONObject("requestedSchema");
+        String message = params == null ? "" : params.optString("message", "");
+        if (message == null || message.trim().isEmpty()) message = "Question";
+        final ElicitationForm.Form form = ElicitationForm.parse(schema);
+        final ElicitationForm.Answer answer = new ElicitationForm.Answer();
+
+        final PendingElicitation pending = new PendingElicitation(requestId);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(ContextCompat.getDrawable(this, R.drawable.home_card_background));
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardParams.setMargins(0, 0, 0, dp(10));
+        card.setLayoutParams(cardParams);
+
+        TextView titleView = makeText(message, 15f, mInkColor);
+        titleView.setTypeface(MEDIUM);
+        card.addView(titleView);
+
+        if (form.isEmpty()) {
+            TextView empty = makeText("No questions provided", 13.5f, mMuteColor);
+            empty.setLayoutParams(marginParams(0, 8, 0, 0));
+            card.addView(empty);
+        } else {
+            for (ElicitationForm.Field field : form.fields()) {
+                card.addView(buildElicitationField(field, answer));
+            }
+        }
+
+        final TextView errorView = makeText("", 12.5f, mBadColor);
+        errorView.setVisibility(View.GONE);
+        errorView.setLayoutParams(marginParams(0, 10, 0, 0));
+        card.addView(errorView);
+
+        LinearLayout buttonsRow = new LinearLayout(this);
+        buttonsRow.setOrientation(LinearLayout.HORIZONTAL);
+        buttonsRow.setLayoutParams(marginParams(0, 12, 0, 0));
+
+        TextView cancelButton = makeText("Cancel", 14f, mInkColor);
+        cancelButton.setTypeface(MEDIUM);
+        cancelButton.setGravity(Gravity.CENTER);
+        cancelButton.setMinimumHeight(dp(44));
+        cancelButton.setBackground(pillDrawable());
+        cancelButton.setClickable(true);
+        cancelButton.setFocusable(true);
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cancelParams.setMargins(dp(4), 0, dp(4), 0);
+        cancelButton.setLayoutParams(cancelParams);
+        cancelButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (pending.answered) return;
+                pending.answered = true;
+                if (!mElicitationIds.claim(pending.requestId)) return;
+                removeElicitationCard(pending);
+                if (mService != null) {
+                    mService.samuraAnswerElicitation(pending.requestId, false, null);
+                }
+            }
+        });
+        buttonsRow.addView(cancelButton);
+
+        TextView answerButton = makeText("Answer", 14f, mInkColor);
+        answerButton.setTypeface(MEDIUM);
+        answerButton.setGravity(Gravity.CENTER);
+        answerButton.setMinimumHeight(dp(44));
+        answerButton.setBackground(pillDrawable());
+        answerButton.setClickable(true);
+        answerButton.setFocusable(true);
+        LinearLayout.LayoutParams answerParams = new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        answerParams.setMargins(dp(4), 0, dp(4), 0);
+        answerButton.setLayoutParams(answerParams);
+        answerButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (pending.answered) return;
+                String error = ElicitationForm.validationError(form, answer);
+                if (error != null) {
+                    errorView.setText(error);
+                    errorView.setVisibility(View.VISIBLE);
+                    return;
+                }
+                JSONObject content = ElicitationForm.toContent(form, answer);
+                pending.answered = true;
+                if (!mElicitationIds.claim(pending.requestId)) return;
+                removeElicitationCard(pending);
+                if (mService != null) {
+                    mService.samuraAnswerElicitation(pending.requestId, true, content);
+                }
+            }
+        });
+        buttonsRow.addView(answerButton);
+        card.addView(buttonsRow);
+
+        pending.cardView = card;
+        mPendingElicitations.add(pending);
+        mPermissionContainer.addView(card);
+        updatePermissionContainerVisibility();
+    }
+
+    private void removeElicitationCard(PendingElicitation pending) {
+        mPendingElicitations.remove(pending);
+        if (pending.cardView != null
+                && pending.cardView.getParent() == mPermissionContainer) {
+            mPermissionContainer.removeView(pending.cardView);
+        }
+        updatePermissionContainerVisibility();
+    }
+
+    private void clearElicitationCards() {
+        mElicitationIds.clear();
+        for (PendingElicitation pending : mPendingElicitations) {
+            if (pending.cardView != null
+                    && pending.cardView.getParent() == mPermissionContainer) {
+                mPermissionContainer.removeView(pending.cardView);
+            }
+        }
+        mPendingElicitations.clear();
+        updatePermissionContainerVisibility();
+    }
+
+    private LinearLayout.LayoutParams marginParams(int left, int top, int right, int bottom) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(dp(left), dp(top), dp(right), dp(bottom));
+        return params;
+    }
+
+    private Drawable selectableRowDrawable(boolean selected) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setCornerRadius(dp(12));
+        drawable.setColor(selected ? mLeafColor : mBgColor);
+        drawable.setStroke(dp(1), selected ? mLeafColor : mLineColor);
+        return drawable;
+    }
+
+    private void styleElicitationOption(ElicitationOptionRow row, boolean selected) {
+        row.row.setBackground(selectableRowDrawable(selected));
+        row.title.setTextColor(selected ? mBgColor : mInkColor);
+        if (row.description != null) {
+            row.description.setTextColor(selected ? mBgColor : mMuteColor);
+        }
+    }
+
+    private EditText makeElicitationInput(String hint, int inputType) {
+        EditText input = new EditText(this);
+        if (inputType != 0) input.setInputType(inputType);
+        input.setSingleLine(true);
+        input.setTextSize(14f);
+        input.setHint(hint);
+        input.setTextColor(mInkColor);
+        input.setHintTextColor(mMuteColor);
+        input.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setMinimumHeight(dp(44));
+        return input;
+    }
+
+    private LinearLayout buildElicitationField(final ElicitationForm.Field field,
+                                               final ElicitationForm.Answer answer) {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setLayoutParams(marginParams(0, 12, 0, 0));
+
+        String title = field.title;
+        if (field.required) title = title + " *";
+        TextView titleView = makeText(title, 13.5f, mInkColor);
+        titleView.setTypeface(MEDIUM);
+        container.addView(titleView);
+
+        if (field.description != null && !field.description.trim().isEmpty()) {
+            TextView descView = makeText(field.description, 12f, mMuteColor);
+            descView.setLayoutParams(marginParams(0, 2, 0, 0));
+            container.addView(descView);
+        }
+
+        if (ElicitationForm.TYPE_SELECT.equals(field.type)) {
+            final String[] selected = new String[] {null};
+            final String[] initialCustom = new String[] {null};
+            if (field.hasDefault && field.defaultValue != null) {
+                String dv = String.valueOf(field.defaultValue);
+                boolean matches = false;
+                for (ElicitationForm.Option option : field.options) {
+                    if (option.value.equals(dv)) { matches = true; break; }
+                }
+                if (matches) {
+                    selected[0] = dv;
+                    answer.setSelection(field.key, dv);
+                } else if (field.custom) {
+                    initialCustom[0] = dv;
+                    answer.setCustom(field.key, dv);
+                }
+            }
+            final List<ElicitationOptionRow> optionRows = new ArrayList<>();
+            final Runnable refreshOptions = new Runnable() {
+                @Override public void run() {
+                    for (ElicitationOptionRow row : optionRows) {
+                        styleElicitationOption(row, row.value.equals(selected[0]));
+                    }
+                }
+            };
+            final EditText customInput = field.custom
+                    ? makeElicitationInput(field.customTitle, EditorInfo.TYPE_CLASS_TEXT)
+                    : null;
+            for (ElicitationForm.Option option : field.options) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(12), dp(10), dp(12), dp(10));
+                row.setMinimumHeight(dp(44));
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setLayoutParams(marginParams(0, 6, 0, 0));
+                TextView optionTitle = makeText(option.title, 13.5f, mInkColor);
+                optionTitle.setTypeface(MEDIUM);
+                row.addView(optionTitle);
+                TextView optionDesc = null;
+                if (option.description != null && !option.description.isEmpty()) {
+                    optionDesc = makeText(option.description, 11.5f, mMuteColor);
+                    row.addView(optionDesc);
+                }
+                final ElicitationOptionRow optRow =
+                        new ElicitationOptionRow(option.value, row, optionTitle, optionDesc);
+                optionRows.add(optRow);
+                final String value = option.value;
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        selected[0] = value;
+                        answer.setSelection(field.key, value);
+                        if (customInput != null) {
+                            customInput.setText("");
+                            answer.setCustom(field.key, "");
+                        }
+                        refreshOptions.run();
+                    }
+                });
+                container.addView(row);
+            }
+            if (customInput != null) {
+                if (initialCustom[0] != null) customInput.setText(initialCustom[0]);
+                customInput.setLayoutParams(marginParams(0, 8, 0, 0));
+                customInput.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start,
+                                                            int count, int after) { }
+                    @Override public void onTextChanged(CharSequence s, int start,
+                                                        int before, int count) { }
+                    @Override public void afterTextChanged(Editable s) {
+                        String value = s == null ? "" : s.toString();
+                        answer.setCustom(field.key, value);
+                        if (!value.trim().isEmpty()) {
+                            selected[0] = null;
+                            answer.clearSelection(field.key);
+                            refreshOptions.run();
+                        }
+                    }
+                });
+                container.addView(customInput);
+            }
+            refreshOptions.run();
+        } else if (ElicitationForm.TYPE_MULTISELECT.equals(field.type)) {
+            final Set<String> selectedValues = new LinkedHashSet<>();
+            if (field.hasDefault && field.defaultValue instanceof List) {
+                for (Object v : (List<?>) field.defaultValue) {
+                    if (v != null) selectedValues.add(String.valueOf(v));
+                }
+                answer.setMulti(field.key, selectedValues);
+            }
+            final List<ElicitationOptionRow> optionRows = new ArrayList<>();
+            final Runnable refreshOptions = new Runnable() {
+                @Override public void run() {
+                    for (ElicitationOptionRow row : optionRows) {
+                        styleElicitationOption(row, selectedValues.contains(row.value));
+                    }
+                }
+            };
+            for (ElicitationForm.Option option : field.options) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(12), dp(10), dp(12), dp(10));
+                row.setMinimumHeight(dp(44));
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setLayoutParams(marginParams(0, 6, 0, 0));
+                TextView optionTitle = makeText(option.title, 13.5f, mInkColor);
+                optionTitle.setTypeface(MEDIUM);
+                row.addView(optionTitle);
+                TextView optionDesc = null;
+                if (option.description != null && !option.description.isEmpty()) {
+                    optionDesc = makeText(option.description, 11.5f, mMuteColor);
+                    row.addView(optionDesc);
+                }
+                final ElicitationOptionRow optRow =
+                        new ElicitationOptionRow(option.value, row, optionTitle, optionDesc);
+                optionRows.add(optRow);
+                final String value = option.value;
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (!selectedValues.remove(value)) selectedValues.add(value);
+                        answer.setMulti(field.key, selectedValues);
+                        refreshOptions.run();
+                    }
+                });
+                container.addView(row);
+            }
+            if (field.custom) {
+                EditText customInput =
+                        makeElicitationInput(field.customTitle, EditorInfo.TYPE_CLASS_TEXT);
+                customInput.setLayoutParams(marginParams(0, 8, 0, 0));
+                customInput.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start,
+                                                            int count, int after) { }
+                    @Override public void onTextChanged(CharSequence s, int start,
+                                                        int before, int count) { }
+                    @Override public void afterTextChanged(Editable s) {
+                        answer.setCustom(field.key,
+                                s == null ? "" : s.toString());
+                    }
+                });
+                container.addView(customInput);
+            }
+            refreshOptions.run();
+        } else if (ElicitationForm.TYPE_BOOLEAN.equals(field.type)) {
+            final Boolean[] current = new Boolean[] {null};
+            if (field.hasDefault && field.defaultValue instanceof Boolean) {
+                current[0] = (Boolean) field.defaultValue;
+                answer.setBoolean(field.key, current[0].booleanValue());
+            }
+            LinearLayout boolRow = new LinearLayout(this);
+            boolRow.setOrientation(LinearLayout.HORIZONTAL);
+            boolRow.setLayoutParams(marginParams(0, 6, 0, 0));
+            final TextView yes = makeText("Yes", 13.5f, mInkColor);
+            final TextView no = makeText("No", 13.5f, mInkColor);
+            final Runnable refreshBool = new Runnable() {
+                @Override public void run() {
+                    styleBoolOption(yes, current[0] != null && current[0].booleanValue());
+                    styleBoolOption(no, current[0] != null && !current[0].booleanValue());
+                }
+            };
+            styleBoolButton(yes);
+            styleBoolButton(no);
+            LinearLayout.LayoutParams yesParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            yesParams.setMargins(dp(4), 0, dp(4), 0);
+            yes.setLayoutParams(yesParams);
+            LinearLayout.LayoutParams noParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            noParams.setMargins(dp(4), 0, dp(4), 0);
+            no.setLayoutParams(noParams);
+            yes.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    current[0] = Boolean.TRUE;
+                    answer.setBoolean(field.key, true);
+                    refreshBool.run();
+                }
+            });
+            no.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    current[0] = Boolean.FALSE;
+                    answer.setBoolean(field.key, false);
+                    refreshBool.run();
+                }
+            });
+            boolRow.addView(yes);
+            boolRow.addView(no);
+            container.addView(boolRow);
+            refreshBool.run();
+        } else if (ElicitationForm.TYPE_NUMBER.equals(field.type)) {
+            int inputType = EditorInfo.TYPE_CLASS_NUMBER
+                    | EditorInfo.TYPE_NUMBER_FLAG_SIGNED;
+            if (!field.integer) inputType |= EditorInfo.TYPE_NUMBER_FLAG_DECIMAL;
+            final EditText input = makeElicitationInput("Number", inputType);
+            if (field.hasDefault && field.defaultValue != null) {
+                String dv = String.valueOf(field.defaultValue);
+                input.setText(dv);
+                answer.setText(field.key, dv);
+            }
+            input.setLayoutParams(marginParams(0, 6, 0, 0));
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start,
+                                                        int count, int after) { }
+                @Override public void onTextChanged(CharSequence s, int start,
+                                                    int before, int count) { }
+                @Override public void afterTextChanged(Editable s) {
+                    answer.setText(field.key, s == null ? "" : s.toString());
+                }
+            });
+            container.addView(input);
+        } else {
+            final EditText input = makeElicitationInput("Type your answer",
+                    EditorInfo.TYPE_CLASS_TEXT);
+            if (field.hasDefault && field.defaultValue != null) {
+                String dv = String.valueOf(field.defaultValue);
+                input.setText(dv);
+                answer.setText(field.key, dv);
+            }
+            input.setLayoutParams(marginParams(0, 6, 0, 0));
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start,
+                                                        int count, int after) { }
+                @Override public void onTextChanged(CharSequence s, int start,
+                                                    int before, int count) { }
+                @Override public void afterTextChanged(Editable s) {
+                    answer.setText(field.key, s == null ? "" : s.toString());
+                }
+            });
+            container.addView(input);
+        }
+        return container;
+    }
+
+    private void styleBoolButton(TextView button) {
+        button.setTypeface(MEDIUM);
+        button.setGravity(Gravity.CENTER);
+        button.setMinimumHeight(dp(44));
+        button.setClickable(true);
+        button.setFocusable(true);
+    }
+
+    private void styleBoolOption(TextView button, boolean selected) {
+        button.setBackground(selectableRowDrawable(selected));
+        button.setTextColor(selected ? mBgColor : mInkColor);
     }
 
     private static String permissionDetail(JSONObject toolCall) {
@@ -5145,6 +5654,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mReducer.setLoadMode(true);
         if (mService != null) mService.samuraLoadSession(sessionId);
         presentPendingPermissionSnapshots();
+        presentPendingElicitationSnapshots();
     }
 
     private void startNewSessionFromSheet() {
@@ -5272,6 +5782,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mEarlierFold = null;
         if (mTimelineContainer != null) mTimelineContainer.removeAllViews();
         clearPermissionCards();
+        clearElicitationCards();
         mExpandedThoughts.clear();
         mHiddenActionRows.clear();
         mExpandedShells.clear();

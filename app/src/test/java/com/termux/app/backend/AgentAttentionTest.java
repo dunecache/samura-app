@@ -147,4 +147,41 @@ public class AgentAttentionTest {
         assertEquals(1, away.size());
         assertEquals("s1", away.get(0).sessionId);
     }
+
+    @Test public void questionWhileAwayNeedsYou() {
+        AgentAttention.Decision d = AgentAttention.decide(
+                AgentAttention.Event.QUESTION, "Color", "Session", null, false);
+        assertEquals(AgentAttention.Kind.NEEDS_YOU, d.kind);
+        assertEquals("Needs you", d.heading);
+        assertEquals("Answer question", d.body);
+
+        AgentAttention.Decision watching = AgentAttention.decide(
+                AgentAttention.Event.QUESTION, "Color", "Session", null, true);
+        assertEquals(AgentAttention.Kind.NONE, watching.kind);
+    }
+
+    @Test public void combinedPendingNoticesKeepLatestPerSession() {
+        List<AgentStatus.PendingPermission> permissions = new ArrayList<>();
+        permissions.add(new AgentStatus.PendingPermission("r1", "s1", "bash"));
+        permissions.add(new AgentStatus.PendingPermission("r2", "s2", "write"));
+        List<AgentStatus.PendingElicitation> questions = new ArrayList<>();
+        questions.add(new AgentStatus.PendingElicitation("q1", "s1", "Color"));
+        questions.add(new AgentStatus.PendingElicitation("q2", "s3", "Size"));
+
+        List<AgentAttention.PendingNotice> away =
+                AgentAttention.pendingNotices(permissions, questions, true);
+        assertEquals(3, away.size());
+        assertEquals("s2", away.get(0).sessionId);
+        assertEquals("r2", away.get(0).requestId);
+        assertEquals("Allow write?", away.get(0).decision.body);
+        assertEquals("s1", away.get(1).sessionId);
+        assertEquals("q1", away.get(1).requestId);
+        assertEquals("Answer question", away.get(1).decision.body);
+        assertEquals("s3", away.get(2).sessionId);
+        assertEquals("q2", away.get(2).requestId);
+        assertEquals("Answer question", away.get(2).decision.body);
+
+        assertTrue(AgentAttention.pendingNotices(permissions, questions, false).isEmpty());
+        assertEquals(2, AgentAttention.pendingNotices(null, questions, true).size());
+    }
 }
