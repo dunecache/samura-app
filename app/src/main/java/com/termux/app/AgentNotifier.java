@@ -84,7 +84,7 @@ public final class AgentNotifier {
             requestCode = 2;
         } else if (status.sessionId != null) {
             contentIntent = launchIntent(context, status.sessionId, null);
-            requestCode = 0;
+            requestCode = 100 + (status.sessionId.hashCode() & 0x3fffffff);
         } else {
             contentIntent = new Intent(context, HomeActivity.class);
             requestCode = 0;

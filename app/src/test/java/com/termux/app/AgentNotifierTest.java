@@ -82,7 +82,7 @@ public class AgentNotifierTest {
         assertEquals("Agent running", shadow.getContentText().toString());
         assertTrue((notification.flags & Notification.FLAG_ONGOING_EVENT) != 0);
         assertTrue((notification.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0);
-        assertEquals(0, notification.when);
+        assertFalse(shadow.isWhenShown());
         assertEquals(AgentNotifier.CHANNEL_STATUS, notification.getChannelId());
 
         assertNotNull(notification.actions);
