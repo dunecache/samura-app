@@ -2620,10 +2620,10 @@ public class SamuraBackendTest {
         RecordingListener listener = new RecordingListener();
         SessionRegistry registry = new SessionRegistry(new MemStore());
         SamuraBackend backend = backend(events, factory, registry, listener);
+        File projects = new File(TEST_HOME, "projects");
         try {
             backend.start();
             await("active session", () -> backend.getActiveSessionId() != null);
-            File projects = new File(TEST_HOME, "projects");
             File oldDir = new File(projects, "rw-old");
             assertTrue(oldDir.mkdirs());
             String oldPath = oldDir.getAbsolutePath();
