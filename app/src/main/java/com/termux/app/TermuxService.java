@@ -345,6 +345,18 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         return mSamuraBackend != null && mSamuraBackend.createProject(name);
     }
 
+    /** Renames a project directory (#34); false for invalid/duplicate
+     *  names or a failed rename. */
+    public boolean samuraRenameProject(String path, String newName) {
+        return mSamuraBackend != null && mSamuraBackend.renameProject(path, newName);
+    }
+
+    /** Deletes a project directory (#34); false when blocked by a
+     *  session inside it or for Home. */
+    public boolean samuraDeleteProject(String path) {
+        return mSamuraBackend != null && mSamuraBackend.deleteProject(path);
+    }
+
     public String getSamuraActiveProjectPath() {
         return mSamuraBackend == null ? null : mSamuraBackend.getActiveProjectPath();
     }

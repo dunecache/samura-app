@@ -402,6 +402,77 @@ public final class SamuraBackend {
     }
 
     /**
+     * Renames a project directory (#34): the stored active path moves with
+     * it and registry session cwds under the directory are rewritten so
+     * the sessions stay grouped under the new name. Returns false for an
+     * invalid/duplicate name or a failed renameTo (never overwrites).
+     */
+    public boolean renameProject(String path, String newName) {
+        if (!isAllowedProject(path)) return false;
+        synchronized (lock) {
+            java.io.File target = Projects.renameTarget(path, newName);
+            if (target == null) return false;
+            java.io.File old = new java.io.File(path);
+            if (!old.renameTo(target)) return false;
+            String newPath = target.getAbsolutePath();
+            if (path.equals(registry.getActiveProjectPath())) {
+                registry.setActiveProjectPath(newPath);
+            }
+            for (SessionRegistry.SessionInfo info : registry.list()) {
+                String rewritten = Projects.rewriteCwd(info.cwd, path, newPath);
+                if (!rewritten.equals(info.cwd)) {
+                    registry.put(new SessionRegistry.SessionInfo(
+                            info.sessionId, rewritten, info.title));
+                }
+            }
+            registry.save();
+            return true;
+        }
+    }
+
+    /**
+     * Deletes a project directory (#34): blocked while any session's cwd
+     * lives inside it, and Home itself can never be deleted. On success a
+     * stored active path pointing at the directory clears (Home
+     * fallback).
+     */
+    public boolean deleteProject(String path) {
+        if (path == null || path.isEmpty()) return false;
+        if (Projects.isHome(path, homeDir)) return false;
+        synchronized (lock) {
+            List<SessionRegistry.SessionInfo> blocked = new ArrayList<>();
+            for (SessionRegistry.SessionInfo info : registry.list()) {
+                if (info != null && info.cwd != null
+                        && Projects.isInside(info.cwd, path)) {
+                    blocked.add(info);
+                }
+            }
+            if (!blocked.isEmpty()) return false;
+            if (path.equals(registry.getActiveProjectPath())) {
+                registry.setActiveProjectPath(null);
+            }
+            deleteTree(new java.io.File(path));
+            registry.save();
+            return true;
+        }
+    }
+
+    private boolean isAllowedProject(String path) {
+        return path != null && !path.isEmpty()
+                && Projects.isInside(path, Projects.rootFor(homeDir).getPath())
+                && !Projects.isHome(path, homeDir);
+    }
+
+    private static void deleteTree(java.io.File file) {
+        if (file == null) return;
+        java.io.File[] kids = file.listFiles();
+        if (kids != null) {
+            for (java.io.File kid : kids) deleteTree(kid);
+        }
+        file.delete();
+    }
+
+    /**
      * Creates a project directory under the projects root and makes it
      * the active project (#32). Returns false for an invalid name, a
      * name that already exists (nothing is overwritten), or a failed

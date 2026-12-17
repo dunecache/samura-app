@@ -356,6 +356,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private BottomSheetDialog mSessionsDialog;
     private LinearLayout mSessionsRows;
     private LinearLayout mProjectRows;
+    // Project row with a swipe-revealed action layer open (#34); only
+    // one at a time, cleared with the sheet.
+    private View mOpenProjectSwipe;
     // Session the user tapped Delete on, recorded at tap time so the
     // active-deleted reset in onAgentSessionsRefreshed can tell a
     // genuine delete eviction apart from a snapshot that merely omits
@@ -3781,6 +3784,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mSessionsDialog = null;
                     mSessionsRows = null;
                     mProjectRows = null;
+                    mOpenProjectSwipe = null;
                 }
             }
         });
@@ -3960,6 +3964,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             row.setPadding(dp(12), dp(8), dp(12), dp(8));
             row.setClickable(true);
             row.setFocusable(true);
+            // Swipe-reveal rows carry an opaque foreground background so
+            // the actions behind stay hidden while the row is closed
+            // (#34). Home keeps the plain row (no actions offered).
+            row.setBackground(active
+                    ? ContextCompat.getDrawable(
+                            this, R.drawable.home_raised_radius16)
+                    : new ColorDrawable(mBgColor));
             LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             rowParams.setMargins(0, 0, 0, dp(4));
@@ -4002,7 +4013,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     }
                 }
             });
-            container.addView(row);
+            if (entry.home) {
+                // Home is never renamed or deleted: plain row.
+                container.addView(row);
+            } else {
+                container.addView(buildSwipeRevealRow(container, row, entry));
+            }
         }
 
         // #32: create affordance — same flow, sandboxed to app home.
@@ -4019,6 +4035,133 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
         });
         container.addView(newProject);
+    }
+
+    /** Swipe-reveal wrapper for a project row (#34): Rename/Delete actions
+     *  sit behind the row; a horizontal drag past half the reveal width
+     *  latches open, releasing below springs back. Only one row stays
+     *  open at a time; a tap on an open foreground closes it and
+     *  consumes. Non-swipe taps fall through to the row's own click
+     *  (set active project). */
+    private View buildSwipeRevealRow(final ViewGroup container, final LinearLayout row,
+            final Projects.Entry entry) {
+        final int revealWidth = dp(56) * 2;
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        actions.setMinimumHeight(dp(58));
+        actions.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_raised_radius16));
+        TextView renameButton = makeText("Rename", 13f, mInkColor);
+        renameButton.setTypeface(MEDIUM);
+        renameButton.setGravity(Gravity.CENTER);
+        renameButton.setMinimumWidth(dp(56));
+        renameButton.setMinimumHeight(dp(44));
+        renameButton.setClickable(true);
+        renameButton.setFocusable(true);
+        renameButton.setContentDescription("Rename project " + entry.name);
+        renameButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showRenameProjectSheet(entry.path, entry.name);
+            }
+        });
+        actions.addView(renameButton);
+        TextView deleteButton = makeText("Delete", 13f, mBadColor);
+        deleteButton.setTypeface(MEDIUM);
+        deleteButton.setGravity(Gravity.CENTER);
+        deleteButton.setMinimumWidth(dp(56));
+        deleteButton.setMinimumHeight(dp(44));
+        deleteButton.setClickable(true);
+        deleteButton.setFocusable(true);
+        deleteButton.setContentDescription("Delete project " + entry.name);
+        deleteButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showDeleteProjectSheet(entry.path, entry.name);
+            }
+        });
+        actions.addView(deleteButton);
+        wrap.addView(actions, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final float slop = ViewConfiguration.get(this).getScaledTouchSlop();
+        row.setOnTouchListener(new View.OnTouchListener() {
+            private float downX;
+            private float downY;
+            private boolean swiping;
+            private boolean wasOpen;
+
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = event.getRawX();
+                        downY = event.getRawY();
+                        wasOpen = mOpenProjectSwipe == v;
+                        swiping = false;
+                        return false;
+                    case MotionEvent.ACTION_MOVE:
+                        if (!swiping) {
+                            // A vertical gesture belongs to the sheet's
+                            // scroll; wait for horizontal intent past the
+                            // slop before revealing.
+                            if (Math.abs(event.getRawY() - downY) > slop) return false;
+                            if (event.getRawX() - downX <= slop) return false;
+                            swiping = true;
+                            closeOpenSwipeRow(v);
+                            v.getParent().requestDisallowInterceptTouchedEvent(true);
+                        }
+                        float dxTotal = event.getRawX() - downX
+                                + (wasOpen ? revealWidth : 0);
+                        v.setTranslationX(ProjectRowSwipe.clampDx(dxTotal, revealWidth));
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!swiping) {
+                            if (wasOpen) {
+                                animateSwipeRow(v, 0);
+                                mOpenProjectSwipe = null;
+                                return true;
+                            }
+                            return false; // let the row click fire
+                        }
+                        if (ProjectRowSwipe.shouldOpen(
+                                v.getTranslationX(), revealWidth)) {
+                            animateSwipeRow(v, revealWidth);
+                            mOpenProjectSwipe = v;
+                        } else {
+                            animateSwipeRow(v, 0);
+                            if (mOpenProjectSwipe == v) mOpenProjectSwipe = null;
+                        }
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        if (swiping) {
+                            animateSwipeRow(v, 0);
+                            if (mOpenProjectSwipe == v) mOpenProjectSwipe = null;
+                            return true;
+                        }
+                        return false;
+                    default:
+                        return false;
+                }
+            }
+        });
+        wrap.addView(row);
+        return wrap;
+    }
+
+    private void closeOpenSwipeRow(View exclude) {
+        if (mOpenProjectSwipe != null && mOpenProjectSwipe != exclude) {
+            animateSwipeRow(mOpenProjectSwipe, 0);
+            mOpenProjectSwipe = null;
+        }
+    }
+
+    private void animateSwipeRow(View row, float x) {
+        row.animate().translationX(x).setDuration(120).start();
     }
 
     /** Name sheet for creating a project directory (#32): validates
@@ -4098,11 +4241,156 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         nameInput.requestFocus();
     }
 
+    /** Rename sheet (#34): same validation as create, resolved against
+     *  the row's own path, with readable duplicate/vanished messages. */
+    private void showRenameProjectSheet(final String path, final String currentName) {
+        if (mService == null) return;
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText("Rename project", 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        final EditText nameInput = new EditText(this);
+        nameInput.setSingleLine();
+        nameInput.setHint("Project name");
+        nameInput.setText(currentName);
+        nameInput.setTextColor(mInkColor);
+        nameInput.setHintTextColor(mMuteColor);
+        nameInput.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        nameInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        content.addView(nameInput);
+
+        TextView renameButton = makeText("Rename", 15f, mBgColor);
+        renameButton.setTypeface(MEDIUM);
+        renameButton.setGravity(Gravity.CENTER);
+        renameButton.setMinimumHeight(dp(44));
+        renameButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        renameButton.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_send_background));
+        renameButton.setClickable(true);
+        renameButton.setFocusable(true);
+        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        buttonParams.setMargins(0, dp(14), 0, 0);
+        renameButton.setLayoutParams(buttonParams);
+        renameButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mService == null) return;
+                String name = nameInput.getText() == null
+                        ? "" : nameInput.getText().toString();
+                String trimmed = name.trim();
+                boolean duplicate = false;
+                for (Projects.Entry entry : mService.getSamuraProjects()) {
+                    if (entry.name.equals(trimmed)
+                            && !entry.path.equals(path)) duplicate = true;
+                }
+                if (mService.samuraRenameProject(path, name)) {
+                    dialog.dismiss();
+                    refreshActiveProjectFromService();
+                    if (mProjectRows != null) fillProjectRows(mProjectRows);
+                    rebuildSessionsRows();
+                    showToast("Project: " + Projects.shortName(mActiveProjectPath,
+                            TermuxConstants.TERMUX_HOME_DIR_PATH));
+                } else if (duplicate) {
+                    showToast("Project already exists");
+                } else if (!Projects.isValidName(name)) {
+                    showToast("Enter a project name");
+                } else {
+                    showToast("Project unavailable");
+                }
+            }
+        });
+        content.addView(renameButton);
+
+        dialog.setContentView(content);
+        styleSheet(dialog);
+        dialog.show();
+        nameInput.requestFocus();
+    }
+
+    /** Delete confirmation sheet (#34): blocked (readably) while any
+     *  session lives inside the project. */
+    private void showDeleteProjectSheet(final String path, final String name) {
+        if (mService == null) return;
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText("Delete " + name + "?", 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        boolean blocked = ProjectActions.sessionsInside(mergedSessionRows(), path);
+        if (blocked) {
+            TextView note = makeText(
+                    "Sessions still live in this project — delete them first.",
+                    13f, mMuteColor);
+            note.setPadding(0, 0, 0, dp(12));
+            content.addView(note);
+        } else {
+            TextView note = makeText(
+                    "This deletes the project directory and its files.",
+                    13f, mMuteColor);
+            note.setPadding(0, 0, 0, dp(12));
+            content.addView(note);
+        }
+
+        TextView deleteButton = makeText(blocked ? "Delete (blocked)" : "Delete",
+                15f, mBadColor);
+        deleteButton.setTypeface(MEDIUM);
+        deleteButton.setGravity(Gravity.CENTER);
+        deleteButton.setMinimumHeight(dp(44));
+        deleteButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        deleteButton.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_send_background));
+        deleteButton.setClickable(true);
+        deleteButton.setFocusable(true);
+        deleteButton.setContentDescription("Confirm delete project " + name);
+        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        buttonParams.setMargins(0, dp(14), 0, 0);
+        deleteButton.setLayoutParams(buttonParams);
+        deleteButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mService == null) return;
+                if (mService.samuraDeleteProject(path)) {
+                    dialog.dismiss();
+                    refreshActiveProjectFromService();
+                    if (mProjectRows != null) fillProjectRows(mProjectRows);
+                    rebuildSessionsRows();
+                    showToast("Project deleted");
+                } else {
+                    showToast("Project has sessions — delete them first");
+                }
+            }
+        });
+        content.addView(deleteButton);
+
+        dialog.setContentView(content);
+        styleSheet(dialog);
+        dialog.show();
+    }
+
     private void dismissSessionsSheet() {
         BottomSheetDialog dialog = mSessionsDialog;
         mSessionsDialog = null;
         mSessionsRows = null;
         mProjectRows = null;
+        mOpenProjectSwipe = null;
         if (dialog != null) {
             try {
                 dialog.dismiss();

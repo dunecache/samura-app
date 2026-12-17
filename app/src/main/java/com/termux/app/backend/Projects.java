@@ -43,6 +43,41 @@ public final class Projects {
     }
 
     /**
+     * The directory a rename (#34) would produce, or null when the rename
+     * is not allowed: invalid name (same rules as #32) or a target that
+     * collides with an existing sibling other than the project itself.
+     * Existing entries are never overwritten.
+     */
+    public static File renameTarget(String oldPath, String newName) {
+        if (oldPath == null || oldPath.isEmpty()) return null;
+        if (!isValidName(newName)) return null;
+        File old = new File(oldPath);
+        File parent = old.getParentFile();
+        if (parent == null) return null;
+        File target = new File(parent, newName.trim());
+        if (target.exists() && !target.getAbsolutePath().equals(
+                old.getAbsolutePath())) {
+            return null; // collision with an existing sibling
+        }
+        return target;
+    }
+
+    /** Maps a cwd under {@code oldPath} to the same subpath under
+     *  {@code newPath} (#34 rename keeps sessions grouped); unchanged
+     *  when the cwd is not inside the old directory. */
+    public static String rewriteCwd(String cwd, String oldPath, String newPath) {
+        if (cwd == null || cwd.isEmpty() || oldPath == null || oldPath.isEmpty()
+                || newPath == null || newPath.isEmpty()) return cwd;
+        if (!isInside(cwd, oldPath)) return cwd;
+        String dir = trimTrailingSlash(oldPath);
+        String target = trimTrailingSlash(newPath);
+        String path = trimTrailingSlash(cwd);
+        if (path.equals(dir)) return target;
+        if (!path.startsWith(dir + "/")) return cwd;
+        return target + path.substring(dir.length());
+    }
+
+    /**
      * True for a name that can safely become one directory segment under
      * the projects root (#32): trimmed non-empty, at most 64 chars, no
      * separators or NUL/control characters, not "." or "..".

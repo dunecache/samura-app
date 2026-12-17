@@ -2565,6 +2565,91 @@ public class SamuraBackendTest {
     }
 
     @Test
+    public void renameAndDeleteProjectFlow() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+
+            File api = new File(new File(TEST_HOME, "projects"), "rn-api");
+            File web = new File(new File(TEST_HOME, "projects"), "rn-web");
+            assertTrue(api.mkdirs());
+            assertTrue(web.mkdirs());
+            assertTrue(backend.renameProject(api.getAbsolutePath(), "rn-renamed"));
+            File renamed = new File(new File(TEST_HOME, "projects"), "rn-renamed");
+            assertTrue(renamed.isDirectory());
+            assertFalse(api.exists());
+
+            // Duplicate and invalid names are refused, nothing changes.
+            assertFalse(backend.renameProject(renamed.getAbsolutePath(), "rn-web"));
+            assertFalse(backend.renameProject(renamed.getAbsolutePath(), "a/b"));
+            assertFalse(backend.renameProject(renamed.getAbsolutePath(), ""));
+            assertTrue(renamed.isDirectory());
+
+            // A session inside blocks deletion; without it the delete
+            // succeeds and clears a matching active path.
+            registry.put(new SessionRegistry.SessionInfo("ses_in",
+                    new File(renamed, "src").getAbsolutePath(), "Inside"));
+            registry.save();
+            assertFalse(backend.deleteProject(renamed.getAbsolutePath()));
+            assertTrue(renamed.isDirectory());
+
+            registry.setActiveProjectPath(renamed.getAbsolutePath());
+            registry.save();
+            registry.remove("ses_in");
+            assertTrue(backend.deleteProject(renamed.getAbsolutePath()));
+            assertFalse(renamed.exists());
+            assertNull(registry.getActiveProjectPath());
+
+            // Home can never be deleted.
+            assertFalse(backend.deleteProject(TEST_HOME));
+        } finally {
+            backend.stop();
+            deleteRecursively(new File(TEST_HOME, "projects"));
+        }
+    }
+
+    @Test
+    public void renameRewritesActivePathAndSessionCwds() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            File projects = new File(TEST_HOME, "projects");
+            File oldDir = new File(projects, "rw-old");
+            assertTrue(oldDir.mkdirs());
+            String oldPath = oldDir.getAbsolutePath();
+            registry.setActiveProjectPath(oldPath);
+            registry.put(new SessionRegistry.SessionInfo("ses_a", oldPath, "A"));
+            registry.put(new SessionRegistry.SessionInfo("ses_b",
+                    new File(oldDir, "src").getAbsolutePath(), "B"));
+            registry.put(new SessionRegistry.SessionInfo("ses_c",
+                    new File(projects, "other").getAbsolutePath(), "C"));
+            registry.save();
+
+            assertTrue(backend.renameProject(oldPath, "rw-new"));
+            String newPath = new File(projects, "rw-new").getAbsolutePath();
+            assertEquals(newPath, registry.getActiveProjectPath());
+            assertEquals(newPath, registry.get("ses_a").cwd);
+            assertEquals(newPath + "/src", registry.get("ses_b").cwd);
+            assertEquals(new File(projects, "other").getAbsolutePath(),
+                    registry.get("ses_c").cwd);
+            assertEquals("A", registry.get("ses_a").title);
+        } finally {
+            backend.stop();
+            deleteRecursively(projects);
+        }
+    }
+
+    @Test
     public void existingSessionLoadKeepsRecordedCwd() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);

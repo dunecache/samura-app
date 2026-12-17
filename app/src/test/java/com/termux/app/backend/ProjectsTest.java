@@ -125,6 +125,54 @@ public class ProjectsTest {
                 Projects.rootFor(home).getPath());
     }
 
+    @Test public void renameTargetRulesAndRewriteCwd() throws Exception {
+        File root = new File("/tmp/sam-rename-test-" + System.nanoTime());
+        try {
+            File home = new File(root, "home");
+            File projects = new File(home, "projects");
+            File api = new File(projects, "api");
+            File web = new File(projects, "web");
+            assertTrue(api.mkdirs());
+            assertTrue(web.mkdirs());
+            String apiPath = api.getAbsolutePath();
+
+            // Self-name resolves to the same directory (no-op rename).
+            assertEquals(apiPath, Projects.renameTarget(apiPath, "api").getPath());
+            assertEquals(new File(projects, "admin").getAbsolutePath(),
+                    Projects.renameTarget(apiPath, "admin").getPath());
+            assertNull(Projects.renameTarget(apiPath, ""));
+            assertNull(Projects.renameTarget(apiPath, ".."));
+            assertNull(Projects.renameTarget(apiPath, "a/b"));
+            assertNull(Projects.renameTarget(null, "api"));
+            // A sibling that already exists blocks the rename (no
+            // overwrite).
+            assertNull(Projects.renameTarget(apiPath, "web"));
+
+            String webPath = web.getAbsolutePath();
+            assertEquals(webPath, Projects.rewriteCwd(apiPath, apiPath, webPath));
+            assertEquals(webPath + "/src",
+                    Projects.rewriteCwd(apiPath + "/src", apiPath, webPath));
+            assertEquals(home.getAbsolutePath(),
+                    Projects.rewriteCwd(home.getAbsolutePath(), apiPath, webPath));
+            assertEquals(apiPath, Projects.rewriteCwd(null, apiPath, webPath));
+            assertEquals(webPath + "/deep/nest",
+                    Projects.rewriteCwd(apiPath + "/deep/nest/", apiPath, webPath));
+        } finally { deleteTree(root); }
+    }
+
+    @Test public void isInsideMatrix() {
+        String root2 = "/data/data/dev.samura/files/home/projects";
+        String api2 = root2 + "/api";
+        assertTrue(Projects.isInside(api2, api2));
+        assertTrue(Projects.isInside(api2 + "/", api2));
+        assertTrue(Projects.isInside(api2 + "/src", api2));
+        assertFalse(Projects.isInside(root2 + "/web", api2));
+        assertFalse(Projects.isInside(null, api2));
+        assertFalse(Projects.isInside(api2, ""));
+        assertFalse(Projects.isInside("/data/data/dev.samura/files/home/projectsxy",
+                api2));
+    }
+
     @Test public void resolveCases() throws Exception {
         File root = tmpRoot();
         try {
