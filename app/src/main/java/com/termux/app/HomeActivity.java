@@ -70,6 +70,7 @@ import com.termux.app.home.ProjectActions;
 import com.termux.app.home.ProjectRowSwipe;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.PromptError;
+import com.termux.app.home.ProviderCatalog;
 import com.termux.app.home.RingView;
 import com.termux.app.home.SessionGroups;
 import com.termux.app.home.SessionTitle;
@@ -1302,6 +1303,30 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             if (currentIndex >= 0) layoutManager.scrollToPosition(currentIndex);
         }
         content.addView(list);
+        if (modelPicker) {
+            // In-app provider connect entry, pinned under the model
+            // list: opens the provider search sheet instead of
+            // switching a model.
+            TextView addProvider = makeText("+  Add provider", 14f, mMuteColor);
+            addProvider.setGravity(Gravity.CENTER_VERTICAL);
+            addProvider.setMinimumHeight(dp(44));
+            addProvider.setPadding(dp(12), dp(8), dp(12), dp(8));
+            addProvider.setClickable(true);
+            addProvider.setFocusable(true);
+            addProvider.setContentDescription("Add provider");
+            LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+            addParams.setMargins(0, dp(6), 0, 0);
+            addProvider.setLayoutParams(addParams);
+            addProvider.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    dialog.dismiss();
+                    showProviderPickerSheet();
+                }
+            });
+            content.addView(addProvider);
+        }
 
         dialog.setContentView(content);
         if (modelPicker && dialog.getWindow() != null) {
@@ -1310,6 +1335,196 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         styleSheet(dialog);
         dialog.show();
+    }
+
+    /** Provider search sheet: every curated integration filtered by
+     *  name/id; selecting one opens the API-key sheet. */
+    private void showProviderPickerSheet() {
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText("Add provider", 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        EditText search = new EditText(this);
+        search.setSingleLine();
+        search.setHint("Search providers");
+        search.setTextColor(mInkColor);
+        search.setHintTextColor(mMuteColor);
+        search.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        search.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchParams.setMargins(0, 0, 0, dp(10));
+        search.setLayoutParams(searchParams);
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        search.setInputType(EditorInfo.TYPE_CLASS_TEXT);
+        content.addView(search);
+
+        final ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(360)));
+        final LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(rows);
+        content.addView(scroll);
+
+        final Runnable fill = new Runnable() {
+            @Override public void run() {
+                rows.removeAllViews();
+                for (ProviderCatalog.Entry entry : ProviderCatalog.search(
+                        search.getText() == null ? "" : search.getText().toString())) {
+                    rows.addView(makeProviderRow(entry, dialog));
+                }
+            }
+        };
+        fill.run();
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                fill.run();
+            }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+        search.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override public boolean onEditorAction(TextView v, int actionId,
+                    android.view.KeyEvent event) {
+                InputMethodManager imm = (InputMethodManager)
+                        getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+                if (imm != null && v.getWindowToken() != null) {
+                    imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+                }
+                return true;
+            }
+        });
+
+        dialog.setContentView(content);
+        styleSheet(dialog);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+        search.requestFocus();
+    }
+
+    private View makeProviderRow(final ProviderCatalog.Entry entry,
+                                 final BottomSheetDialog dialog) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(58));
+        row.setPadding(dp(12), dp(8), dp(12), dp(8));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setContentDescription("Connect " + entry.name);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.bottomMargin = dp(4);
+        row.setLayoutParams(rowParams);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView label = makeText(entry.name, 15f, mInkColor);
+        texts.addView(label);
+        TextView valueView = makeText(entry.id, 12f, mMuteColor);
+        texts.addView(valueView);
+        row.addView(texts);
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                showProviderKeySheet(entry);
+            }
+        });
+        return row;
+    }
+
+    /** API-key sheet for one provider: password-style single-line
+     *  field plus Connect; blank keys are rejected locally, otherwise
+     *  the service writes the credential and restarts the backend. */
+    private void showProviderKeySheet(final ProviderCatalog.Entry provider) {
+        if (mService == null) {
+            showToast("Backend unavailable");
+            return;
+        }
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText(provider.name, 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        final EditText keyInput = new EditText(this);
+        keyInput.setSingleLine();
+        keyInput.setHint("API key");
+        keyInput.setTextColor(mInkColor);
+        keyInput.setHintTextColor(mMuteColor);
+        keyInput.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        keyInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        keyInput.setInputType(EditorInfo.TYPE_CLASS_TEXT
+            | EditorInfo.TYPE_TEXT_VARIATION_PASSWORD);
+        keyInput.setContentDescription(provider.name + " API key");
+        content.addView(keyInput);
+
+        TextView connectButton = makeText("Connect", 15f, mBgColor);
+        connectButton.setTypeface(MEDIUM);
+        connectButton.setGravity(Gravity.CENTER);
+        connectButton.setMinimumHeight(dp(44));
+        connectButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        connectButton.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_send_background));
+        connectButton.setClickable(true);
+        connectButton.setFocusable(true);
+        connectButton.setContentDescription("Connect " + provider.name);
+        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        buttonParams.setMargins(0, dp(14), 0, 0);
+        connectButton.setLayoutParams(buttonParams);
+        connectButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mService == null) {
+                    showToast("Backend unavailable");
+                    return;
+                }
+                String key = keyInput.getText() == null
+                    ? "" : keyInput.getText().toString().trim();
+                if (key.isEmpty()) {
+                    showToast("Enter an API key");
+                    return;
+                }
+                mService.samuraConnectProvider(provider.id, provider.name, key);
+                dialog.dismiss();
+                showToast("Provider connected: " + provider.name);
+            }
+        });
+        content.addView(connectButton);
+
+        dialog.setContentView(content);
+        styleSheet(dialog);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+        keyInput.requestFocus();
     }
 
     /** Section-aware picker for the model option (#45): a search query

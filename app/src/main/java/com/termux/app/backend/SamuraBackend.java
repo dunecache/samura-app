@@ -173,6 +173,10 @@ public final class SamuraBackend {
     private int consecutiveProvisionRuntimeFailures;
     private int consecutiveInitFailures;
     private long restartDelayMs;
+    /** Monotonic token for spawn attempts; bumped by a provider
+     *  reconnect so an in-flight spawn started before the credential
+     *  write is discarded instead of loading stale providers. */
+    private long spawnGeneration;
     private Thread watcher;
 
     public SamuraBackend(BinaryPort provisioner, AcpHandleFactory acpFactory,
@@ -499,6 +503,42 @@ public final class SamuraBackend {
     public void setModelPinned(String modelId, boolean pinned) {
         registry.setModelPinned(modelId, pinned);
         registry.save();
+    }
+
+    /**
+     * Connects a provider with an API key: writes one active credential
+     * row into OpenCode's database, announces the connect, then
+     * invalidates the live ACP generation and restarts it so the new
+     * provider's models are reported by the next session/load or
+     * session/new. Returns false when the key/id is empty or the
+     * credential database does not exist yet (never creates it).
+     */
+    public boolean connectProvider(String integrationId, String label,
+                                   String key) {
+        String id = integrationId == null ? "" : integrationId.trim();
+        String name = label == null || label.trim().isEmpty()
+            ? id : label.trim();
+        String secret = key == null ? "" : key.trim();
+        if (id.isEmpty() || secret.isEmpty()) {
+            listener.onStatus("Provider connect failed: enter an API key");
+            return false;
+        }
+        if (!ProviderCredentials.save(homeDir, id, name, secret)) {
+            listener.onStatus("Provider connect failed: could not save credentials");
+            return false;
+        }
+        listener.onStatus("Provider connected: " + name);
+        AcpHandle old;
+        synchronized (lock) {
+            if (!running) return true;
+            spawnGeneration++;
+            old = handle;
+            handle = null;
+            nextRetryAtMs = 0;
+            restartDelayMs = pollIntervalMs;
+        }
+        if (old != null) old.destroy();
+        return true;
     }
 
     public List<Projects.Entry> listProjects() {
@@ -1054,6 +1094,10 @@ public final class SamuraBackend {
     }
 
     private void spawnAndInitialize() {
+        final long generation;
+        synchronized (lock) {
+            generation = ++spawnGeneration;
+        }
         // A fresh attempt is a download attempt unless the previous one
         // already verified a binary (PREPARING: spawn/initialize retries
         // stay in PREPARING, spec §4 — progress must not regress the phase
@@ -1096,7 +1140,7 @@ public final class SamuraBackend {
             return;
         }
         synchronized (lock) {
-            if (!running) {
+            if (!running || generation != spawnGeneration) {
                 h.destroy();
                 return;
             }
@@ -1104,12 +1148,20 @@ public final class SamuraBackend {
         }
         h.client().initialize(new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
+                boolean stale;
                 synchronized (lock) {
-                    restartDelayMs = pollIntervalMs;
-                    nextRetryAtMs = 0;
-                    consecutiveChecksumFailures = 0;
-                    consecutiveProvisionRuntimeFailures = 0;
-                    consecutiveInitFailures = 0;
+                    stale = generation != spawnGeneration || handle != h;
+                    if (!stale) {
+                        restartDelayMs = pollIntervalMs;
+                        nextRetryAtMs = 0;
+                        consecutiveChecksumFailures = 0;
+                        consecutiveProvisionRuntimeFailures = 0;
+                        consecutiveInitFailures = 0;
+                    }
+                }
+                if (stale) {
+                    if (h.isAlive()) h.destroy();
+                    return;
                 }
                 synchronized (lock) {
                     resolveActiveProjectLocked();
@@ -1122,11 +1174,17 @@ public final class SamuraBackend {
             }
         }, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject error) {
+                boolean stale;
+                synchronized (lock) {
+                    stale = generation != spawnGeneration || handle != h;
+                    if (!stale) handle = null;
+                }
+                if (stale) {
+                    if (h.isAlive()) h.destroy();
+                    return;
+                }
                 listener.onStatus("acp initialize failed: "
                     + error.optString("message", error.toString()));
-                synchronized (lock) {
-                    if (handle == h) handle = null;
-                }
                 h.destroy();
                 handleInitFailure();
             }

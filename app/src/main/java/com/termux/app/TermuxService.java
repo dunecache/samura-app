@@ -391,6 +391,24 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         if (driver != null) driver.onConfigFailed(sid, cid, "backend unavailable");
     }
 
+    /** Connects a provider API key; the credential write and ACP
+     *  restart run off the binder thread and progress/status arrive
+     *  through the backend listener. */
+    public void samuraConnectProvider(final String integrationId,
+                                      final String label, final String key) {
+        final SamuraBackend backend = mSamuraBackend;
+        if (backend == null) {
+            mBackendListener.onStatus(
+                    "Provider connect failed: backend unavailable");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                backend.connectProvider(integrationId, label, key);
+            }
+        }, "samura-provider-connect").start();
+    }
+
     private void startSamuraBackend() {
         if (mSamuraBackend != null) return;
         File prefix = TermuxConstants.TERMUX_PREFIX_DIR;
