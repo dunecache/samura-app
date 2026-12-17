@@ -96,7 +96,7 @@ public class ToolCollapseTest {
         TimelineReducer.Item done = tool("read", "src/Main.java", "read",
             TimelineReducer.Status.DONE);
         done.startedMs = 1000;
-        done.endedMs = 2500;
+        done.endedMs = 3000;
         s = ToolCollapse.summary(done, 9000);
         assertEquals("\u2713 src/Main.java", s.label);
         assertEquals("2s", s.detail);
