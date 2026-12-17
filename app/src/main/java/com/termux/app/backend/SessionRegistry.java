@@ -37,6 +37,9 @@ public final class SessionRegistry {
     private static final String KEY_SUPPRESS_AUTO_CREATE = "sessions.suppressAutoCreate.v1";
     private static final String KEY_REMEMBERED_MODEL = "sessions.rememberedModel.v1";
     private static final String KEY_RECENT_MODELS = "sessions.recentModels.v1";
+    private static final String KEY_PINNED_MODELS = "sessions.pinnedModels.v1";
+    /** Storage cap for pinned models (#44). */
+    private static final int PINNED_MODELS_CAP = 20;
     /** Storage cap for the recent-model history (#45); display cap is
      *  ModelPicker.RECENT_LIMIT — extra headroom lets the section still
      *  fill five after a session's options drop some models. */
@@ -50,6 +53,7 @@ public final class SessionRegistry {
     private String rememberedModelId;
     private String activeProjectPath;
     private final List<String> recentModelIds = new ArrayList<>();
+    private final List<String> pinnedModelIds = new ArrayList<>();
 
     public SessionRegistry(StringStore store) {
         this.store = store;
@@ -62,6 +66,7 @@ public final class SessionRegistry {
         rememberedModelId = null;
         activeProjectPath = null;
         recentModelIds.clear();
+        pinnedModelIds.clear();
         if (store == null) return;
         try {
             String raw = store.get(KEY_SESSIONS);
@@ -93,6 +98,14 @@ public final class SessionRegistry {
                     if (!id.isEmpty()) recentModelIds.add(id);
                 }
             }
+            String pinnedRaw = store.get(KEY_PINNED_MODELS);
+            if (pinnedRaw != null) {
+                JSONArray pinnedArr = new JSONArray(pinnedRaw);
+                for (int i = 0; i < pinnedArr.length() && pinnedModelIds.size() < PINNED_MODELS_CAP; i++) {
+                    String id = pinnedArr.optString(i, "");
+                    if (!id.isEmpty() && !pinnedModelIds.contains(id)) pinnedModelIds.add(id);
+                }
+            }
         } catch (Exception corrupt) {
             byId.clear();
             activeId = null;
@@ -100,6 +113,7 @@ public final class SessionRegistry {
             rememberedModelId = null;
             activeProjectPath = null;
             recentModelIds.clear();
+            pinnedModelIds.clear();
         }
     }
 
@@ -121,6 +135,9 @@ public final class SessionRegistry {
             JSONArray recentArr = new JSONArray();
             for (String id : recentModelIds) recentArr.put(id);
             store.put(KEY_RECENT_MODELS, recentArr.toString());
+            JSONArray pinnedArr = new JSONArray();
+            for (String id : pinnedModelIds) pinnedArr.put(id);
+            store.put(KEY_PINNED_MODELS, pinnedArr.toString());
             store.put(KEY_ACTIVE_PROJECT, activeProjectPath);
         } catch (Exception ignored) {
         }
@@ -253,6 +270,32 @@ public final class SessionRegistry {
         recentModelIds.add(0, modelId);
         while (recentModelIds.size() > RECENT_MODELS_CAP) {
             recentModelIds.remove(recentModelIds.size() - 1);
+        }
+    }
+
+    /**
+     * Pinned models (#44) in pin order; persisted via {@link #save()} like
+     * the remembered model. Immutable copy; empty when nothing is pinned.
+     */
+    public synchronized List<String> getPinnedModelIds() {
+        return new ArrayList<>(pinnedModelIds);
+    }
+
+    /**
+     * Pins ({@code pinned} true) or unpins a model (#44). Pinning appends
+     * to the back of the pin order (re-pinning an existing pin keeps its
+     * position) and trims at the cap; {@code null}/empty is a no-op.
+     */
+    public synchronized void setModelPinned(String modelId, boolean pinned) {
+        if (modelId == null || modelId.isEmpty()) return;
+        if (pinned) {
+            if (pinnedModelIds.contains(modelId)) return;
+            pinnedModelIds.add(modelId);
+            while (pinnedModelIds.size() > PINNED_MODELS_CAP) {
+                pinnedModelIds.remove(0);
+            }
+        } else {
+            pinnedModelIds.remove(modelId);
         }
     }
 }

@@ -396,6 +396,17 @@ public final class SamuraBackend {
         return registry.getRecentModelIds();
     }
 
+    /** Pinned models (#44) in pin order; empty when none. */
+    public List<String> getPinnedModelIds() {
+        return registry.getPinnedModelIds();
+    }
+
+    /** Pins/unpins a model (#44). Pinning never switches a session. */
+    public void setModelPinned(String modelId, boolean pinned) {
+        registry.setModelPinned(modelId, pinned);
+        registry.save();
+    }
+
     public List<Projects.Entry> listProjects() {
         synchronized (lock) {
             resolveActiveProjectLocked();

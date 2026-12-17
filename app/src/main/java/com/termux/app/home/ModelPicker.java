@@ -23,6 +23,7 @@ public final class ModelPicker {
     public static final int STORE_LIMIT = 8;
 
     private static final String RECENT_HEADER = "Recent";
+    private static final String PINNED_HEADER = "Pinned";
     private static final String OTHER_HEADER = "Other";
 
     /** One flat adapter row: either a non-interactive section header or a
@@ -85,16 +86,31 @@ public final class ModelPicker {
     }
 
     /**
-     * Flat rows for the un-searched state: the Recent section (omitted
-     * when empty) followed by one section per provider in
-     * first-appearance order of the agent's option list, models in agent
-     * order within a group. A model in Recent also stays in its group.
+     * Flat rows for the un-searched state: the Pinned section (omitted
+     * when empty) first, then the Recent section (pinned values removed —
+     * a pinned model shows once, under Pinned), then one section per
+     * provider in first-appearance order of the agent's option list,
+     * models in agent order within a group (pinned values also stay in
+     * their provider group: groups are the full inventory).
      */
     public static List<Row> sections(List<ConfigOptionInfo.ConfigOptionValue> options,
-                                     List<String> recentValues) {
+                                     List<String> recentValues,
+                                     List<String> pinnedValues) {
         List<Row> rows = new ArrayList<>();
-        List<ConfigOptionInfo.ConfigOptionValue> recentList =
-                recent(recentValues, options);
+        List<ConfigOptionInfo.ConfigOptionValue> pinnedList =
+                pinned(pinnedValues, options);
+        if (!pinnedList.isEmpty()) {
+            rows.add(Row.header(PINNED_HEADER));
+            for (ConfigOptionInfo.ConfigOptionValue value : pinnedList) {
+                rows.add(Row.value(value));
+            }
+        }
+        Set<String> pinnedIds = new HashSet<>();
+        if (pinnedValues != null) pinnedIds.addAll(pinnedValues);
+        List<ConfigOptionInfo.ConfigOptionValue> recentList = new ArrayList<>();
+        for (ConfigOptionInfo.ConfigOptionValue value : recent(recentValues, options)) {
+            if (!pinnedIds.contains(value.value)) recentList.add(value);
+        }
         if (!recentList.isEmpty()) {
             rows.add(Row.header(RECENT_HEADER));
             for (ConfigOptionInfo.ConfigOptionValue value : recentList) {
@@ -122,6 +138,28 @@ public final class ModelPicker {
             }
         }
         return rows;
+    }
+
+    /**
+     * Pinned models in pin order, deduped and filtered to values present
+     * in {@code options} (a pin for a model this session does not offer
+     * is silently omitted while the pin itself persists).
+     */
+    public static List<ConfigOptionInfo.ConfigOptionValue> pinned(
+            List<String> history, List<ConfigOptionInfo.ConfigOptionValue> options) {
+        List<ConfigOptionInfo.ConfigOptionValue> out = new ArrayList<>();
+        if (history == null || options == null || options.isEmpty()) return out;
+        Set<String> seen = new HashSet<>();
+        for (String id : history) {
+            if (id == null || id.isEmpty() || !seen.add(id)) continue;
+            for (ConfigOptionInfo.ConfigOptionValue option : options) {
+                if (id.equals(option.value)) {
+                    out.add(option);
+                    break;
+                }
+            }
+        }
+        return out;
     }
 
     /** True when {@code option} matches {@code query}: case-insensitive
@@ -167,6 +205,11 @@ public final class ModelPicker {
     /** Header used for the Recent section. */
     public static String recentHeader() {
         return RECENT_HEADER;
+    }
+
+    /** Header used for the Pinned section. */
+    public static String pinnedHeader() {
+        return PINNED_HEADER;
     }
 
     /**

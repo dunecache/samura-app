@@ -199,4 +199,40 @@ public class SessionRegistryTest {
         registry.recordRecentModel("");
         assertEquals(1, registry.getRecentModelIds().size());
     }
+
+    @Test public void pinnedModelsRoundTripAndToggle() {
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        registry.setModelPinned("opencode/b", true);
+        registry.setModelPinned("google/a", true);
+        registry.setModelPinned("opencode/b", false);
+        registry.setModelPinned("google/c", true);
+        registry.save();
+        assertEquals(Arrays.asList("google/a", "google/c"),
+                registry.getPinnedModelIds());
+
+        SessionRegistry reloaded = new SessionRegistry(store);
+        reloaded.load();
+        assertEquals(Arrays.asList("google/a", "google/c"),
+                reloaded.getPinnedModelIds());
+
+        // Re-pinning keeps position; null/empty is a no-op.
+        reloaded.setModelPinned("google/a", true);
+        assertEquals(Arrays.asList("google/a", "google/c"),
+                reloaded.getPinnedModelIds());
+        reloaded.setModelPinned(null, true);
+        reloaded.setModelPinned("", false);
+        assertEquals(2, reloaded.getPinnedModelIds().size());
+    }
+
+    @Test public void pinnedModelsClearedOnCorruptLoad() {
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        registry.setModelPinned("google/a", true);
+        registry.save();
+        store.map.put("sessions.v1", "{not-json");
+        SessionRegistry reloaded = new SessionRegistry(store);
+        reloaded.load();
+        assertTrue(reloaded.getPinnedModelIds().isEmpty());
+    }
 }

@@ -1309,7 +1309,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     /** Section-aware picker for the model option (#45): a search query
      *  switches between Recent + provider groups and flat results, with
      *  an honest no-match row. Row visuals and the confirmed-only switch
-     *  path are identical to {@link ConfigPickerAdapter}. */
+     *  path are identical to {@link ConfigPickerAdapter}. #44 adds a
+     *  trailing pin affordance per row plus a Pinned section above
+     *  Recent (pinning never selects a model). */
     private final class ModelPickerAdapter
             extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
 
@@ -1322,6 +1324,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         private final String currentValue;
         private final List<ModelPicker.Row> rows =
                 new ArrayList<ModelPicker.Row>();
+        private final List<String> pinnedIds = new ArrayList<>();
         private String query = "";
 
         ModelPickerAdapter(BottomSheetDialog dialog, String sessionId,
@@ -1330,7 +1333,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             this.sessionId = sessionId == null ? "" : sessionId;
             this.values = new ArrayList<>(option.options);
             this.currentValue = option.currentValue == null ? "" : option.currentValue;
+            pinnedIds.addAll(currentPinnedIds());
             rebuild();
+        }
+
+        private List<String> currentPinnedIds() {
+            return mService == null
+                    ? Collections.<String>emptyList()
+                    : mService.getSamuraPinnedModelIds();
         }
 
         /** Rebuilds the flat rows for a new query (main thread; the list
@@ -1347,7 +1357,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 List<String> recent = mService == null
                         ? Collections.<String>emptyList()
                         : mService.getSamuraRecentModelIds();
-                rows.addAll(ModelPicker.sections(values, recent));
+                rows.addAll(ModelPicker.sections(values, recent, pinnedIds));
                 return;
             }
             List<ConfigOptionInfo.ConfigOptionValue> hits =
@@ -1407,7 +1417,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             valueView.setVisibility(View.GONE);
             texts.addView(valueView);
             row.addView(texts);
-            return new ModelRowHolder(row, dot, label, valueView);
+
+            // #44 pin affordance: trailing >=44dp toggle. A clickable
+            // child consumes its own taps, so the row's switch listener
+            // never fires from a pin toggle.
+            TextView pinButton = makeText("\u2606", 16f, mMuteColor);
+            pinButton.setGravity(Gravity.CENTER);
+            pinButton.setMinimumWidth(dp(44));
+            pinButton.setMinimumHeight(dp(44));
+            pinButton.setClickable(true);
+            pinButton.setFocusable(true);
+            LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            pinParams.setMargins(dp(8), 0, 0, 0);
+            pinButton.setLayoutParams(pinParams);
+            row.addView(pinButton);
+            return new ModelRowHolder(row, dot, label, valueView, pinButton);
         }
 
         @Override public void onBindViewHolder(RecyclerView.ViewHolder holder,
@@ -1446,6 +1471,29 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             ConfigChips.ID_MODEL, valueOption.value);
                 }
             });
+            if (selectable) {
+                final boolean pinned = pinnedIds.contains(valueOption.value);
+                rowHolder.pinButton.setText(pinned ? "\u2605" : "\u2606");
+                rowHolder.pinButton.setTextColor(pinned ? mLeafColor : mMuteColor);
+                rowHolder.pinButton.setContentDescription(
+                        (pinned ? "Unpin " : "Pin ") + valueOption.label);
+                rowHolder.pinButton.setVisibility(View.VISIBLE);
+                rowHolder.pinButton.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (mService == null) return;
+                        boolean nowPinned = !pinnedIds.contains(valueOption.value);
+                        mService.samuraSetModelPinned(valueOption.value, nowPinned);
+                        pinnedIds.clear();
+                        pinnedIds.addAll(currentPinnedIds());
+                        rebuild();
+                        notifyDataSetChanged();
+                    }
+                });
+            } else {
+                // The no-match marker row carries no model to pin.
+                rowHolder.pinButton.setVisibility(View.GONE);
+                rowHolder.pinButton.setOnClickListener(null);
+            }
         }
 
         @Override public int getItemCount() {
@@ -1457,14 +1505,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             final View dot;
             final TextView label;
             final TextView valueView;
+            final TextView pinButton;
 
             ModelRowHolder(LinearLayout row, View dot, TextView label,
-                           TextView valueView) {
+                           TextView valueView, TextView pinButton) {
                 super(row);
                 this.row = row;
                 this.dot = dot;
                 this.label = label;
                 this.valueView = valueView;
+                this.pinButton = pinButton;
             }
         }
 

@@ -77,7 +77,7 @@ public class ModelPickerTest {
         List<ConfigOptionInfo.ConfigOptionValue> options = fixture();
         List<String> history = new ArrayList<>();
         history.add("google/gemini-2.5-flash-lite");
-        List<ModelPicker.Row> rows = ModelPicker.sections(options, history);
+        List<ModelPicker.Row> rows = ModelPicker.sections(options, history, null);
 
         // Recent header + 1 recent row, then google group, then opencode.
         assertTrue(rows.get(0).isHeader());
@@ -101,7 +101,7 @@ public class ModelPickerTest {
         assertEquals("opencode/big-pickle",
                 rows.get(opencodeHeader + 1).value.value);
         // No Recent header at all when history is empty/absent.
-        List<ModelPicker.Row> plain = ModelPicker.sections(options, null);
+        List<ModelPicker.Row> plain = ModelPicker.sections(options, null, null);
         assertFalse(plain.get(0).header.equals("Recent"));
         assertEquals("google", plain.get(0).header);
     }
@@ -131,6 +131,55 @@ public class ModelPickerTest {
         assertEquals("google/gemini-3.1-pro-preview", hits.get(2).value);
         assertTrue(ModelPicker.searchResults(options, "zzz").isEmpty());
         assertTrue(ModelPicker.searchResults(null, "gemini").isEmpty());
+    }
+
+    @Test public void pinnedOrderDedupeAndAbsentOmitted() {
+        List<ConfigOptionInfo.ConfigOptionValue> options = fixture();
+        List<String> pinnedIds = new ArrayList<>();
+        pinnedIds.add("opencode/big-pickle");
+        pinnedIds.add("opencode/big-pickle"); // dedupe
+        pinnedIds.add("google/gemini-2.5-flash-lite");
+        pinnedIds.add("vendor/gone"); // not offered → omitted
+        List<ConfigOptionInfo.ConfigOptionValue> pinned =
+                ModelPicker.pinned(pinnedIds, options);
+        assertEquals(2, pinned.size());
+        assertEquals("opencode/big-pickle", pinned.get(0).value);
+        assertEquals("google/gemini-2.5-flash-lite", pinned.get(1).value);
+        assertTrue(ModelPicker.pinned(null, options).isEmpty());
+    }
+
+    @Test public void sectionsPutPinnedFirstAndDedupeRecent() {
+        List<ConfigOptionInfo.ConfigOptionValue> options = fixture();
+        List<String> history = new ArrayList<>();
+        history.add("google/gemini-2.5-flash-lite"); // also pinned below
+        history.add("opencode/big-pickle");
+        List<String> pinnedIds = new ArrayList<>();
+        pinnedIds.add("google/gemini-2.5-flash-lite");
+        pinnedIds.add("opencode/muse-ember-1.1-free");
+
+        List<ModelPicker.Row> rows =
+                ModelPicker.sections(options, history, pinnedIds);
+        assertTrue(rows.get(0).isHeader());
+        assertEquals("Pinned", rows.get(0).header);
+        assertEquals("google/gemini-2.5-flash-lite", rows.get(1).value.value);
+        assertEquals("opencode/muse-ember-1.1-free", rows.get(2).value.value);
+
+        int recentHeader = -1;
+        for (int i = 0; i < rows.size(); i++) {
+            if ("Recent".equals(rows.get(i).header)) recentHeader = i;
+        }
+        assertTrue(recentHeader > 2);
+        // Recent holds only opencode/big-pickle (the other one is Pinned).
+        assertEquals("opencode/big-pickle",
+                rows.get(recentHeader + 1).value.value);
+
+        // No pins → no Pinned section at all (identical to #45 output).
+        assertFalse(ModelPicker.sections(options, history, null)
+                .get(0).header.equals("Pinned"));
+        assertTrue(ModelPicker.sections(options, history,
+                        new ArrayList<String>()).get(0).header.equals("Recent"));
+        assertEquals("Recent", ModelPicker.recentHeader());
+        assertEquals("Pinned", ModelPicker.pinnedHeader());
     }
 
     @Test public void noResultsRowAndHeaderHelpers() {

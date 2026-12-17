@@ -327,6 +327,18 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             : mSamuraBackend.getRecentModelIds();
     }
 
+    /** Pinned models in pin order; empty when unknown (#44). */
+    public List<String> getSamuraPinnedModelIds() {
+        return mSamuraBackend == null
+            ? Collections.<String>emptyList()
+            : mSamuraBackend.getPinnedModelIds();
+    }
+
+    /** Pins/unpins a model (#44); never switches a session. */
+    public void samuraSetModelPinned(String modelId, boolean pinned) {
+        if (mSamuraBackend != null) mSamuraBackend.setModelPinned(modelId, pinned);
+    }
+
     public String getSamuraActiveProjectPath() {
         return mSamuraBackend == null ? null : mSamuraBackend.getActiveProjectPath();
     }
