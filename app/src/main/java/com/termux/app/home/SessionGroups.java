@@ -159,7 +159,7 @@ public final class SessionGroups {
         int end = path.length();
         while (end > 1 && path.charAt(end - 1) == '/') end--;
         path = path.substring(0, end);
-        int slash = path.indexOf('/', projectsRoot.length());
+        int slash = path.indexOf('/', projectsRoot.length() + 1);
         if (slash < 0) return path;
         return path.substring(0, slash);
     }
