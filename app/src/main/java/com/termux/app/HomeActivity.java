@@ -65,6 +65,7 @@ import com.termux.app.home.BottomStick;
 import com.termux.app.home.ConfigChips;
 import com.termux.app.home.MarkdownListMarker;
 import com.termux.app.home.MarkdownParser;
+import com.termux.app.home.ModelPicker;
 import com.termux.app.home.PendingPermissions;
 import com.termux.app.home.PromptError;
 import com.termux.app.home.RingView;
@@ -1466,7 +1467,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             }
         }
 
-        static final class HeaderHolder extends RecyclerView.ViewHolder {
+        final class HeaderHolder extends RecyclerView.ViewHolder {
             HeaderHolder(TextView header) {
                 super(header);
             }
