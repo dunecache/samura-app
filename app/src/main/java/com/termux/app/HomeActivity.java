@@ -41,6 +41,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -80,6 +81,7 @@ import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TaskCard;
 import com.termux.app.home.TimelineReducer;
+import com.termux.app.home.UiIcons;
 import com.termux.app.home.TokenCounts;
 import com.termux.app.home.ToolCollapse;
 import com.termux.app.home.WriteCollapse;
@@ -391,7 +393,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private TextView mContinueButton;
     private boolean mTickerRunning;
 
-    private TextView mSessionsButton;
+    private ImageView mSessionsButton;
     private TextView mTitleText;
     private TextView mStatusText;
     private RingView mRing;
@@ -422,7 +424,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private HorizontalScrollView mSlashScroll;
     private LinearLayout mSlashRow;
     private EditText mInput;
-    private TextView mSendButton;
+    private ImageView mSendButton;
     private TextView mModeChip;
     private TextView mModelChip;
     private TextView mEffortChip;
@@ -867,7 +869,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mFooter = findViewById(R.id.home_footer);
         mToast = findViewById(R.id.home_toast);
 
-        mSessionsButton.setText("\u2261");
+        UiIcons.tint(mSessionsButton, mInkColor);
+        UiIcons.tint(mSendButton, mBgColor);
         mTitleText.setTypeface(MEDIUM);
         mRingText.setTypeface(MEDIUM);
         mSessionHeading.setTypeface(MEDIUM);
@@ -1306,7 +1309,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mInput.setEnabled(hasSession && !mInFlight);
         mSendButton.setEnabled(hasSession);
         mSendButton.setAlpha(hasSession ? 1f : 0.4f);
-        mSendButton.setText(mInFlight ? "\u25a0" : "\u2191");
+        mSendButton.setImageResource(
+                mInFlight ? R.drawable.ic_stop : R.drawable.ic_send);
         mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
         updateContinueRowState();
         updateConfigChips();
