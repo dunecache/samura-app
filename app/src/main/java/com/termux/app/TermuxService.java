@@ -319,6 +319,14 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             : mSamuraBackend.listProjects();
     }
 
+    /** Most-recent-first history of confirmed manual model switches;
+     *  empty when unknown (#45). */
+    public List<String> getSamuraRecentModelIds() {
+        return mSamuraBackend == null
+            ? Collections.<String>emptyList()
+            : mSamuraBackend.getRecentModelIds();
+    }
+
     public String getSamuraActiveProjectPath() {
         return mSamuraBackend == null ? null : mSamuraBackend.getActiveProjectPath();
     }

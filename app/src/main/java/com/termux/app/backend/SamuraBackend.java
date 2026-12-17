@@ -390,6 +390,12 @@ public final class SamuraBackend {
         }
     }
 
+    /** Most-recent-first history of confirmed manual model switches
+     *  (#45); empty when none. */
+    public List<String> getRecentModelIds() {
+        return registry.getRecentModelIds();
+    }
+
     public List<Projects.Entry> listProjects() {
         synchronized (lock) {
             resolveActiveProjectLocked();
@@ -443,7 +449,12 @@ public final class SamuraBackend {
                                     "connection changed before agent confirmed");
                         } else if (stored != null) {
                             if (MODEL_CONFIG_ID.equals(configId)) {
+                                // #45: last-used Recent tracks the same
+                                // confirmed manual switches as the
+                                // remembered model; the internal
+                                // apply-on-create path never passes here.
                                 registry.setRememberedModelId(value);
+                                registry.recordRecentModel(value);
                                 registry.save();
                             }
                             listener.onConfigChanged(sessionId, stored);

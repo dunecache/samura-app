@@ -16,6 +16,7 @@ import java.io.PipedOutputStream;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -1628,6 +1629,88 @@ public class SamuraBackendTest {
             assertTrue(listener.configFailedIds.isEmpty());
             assertEquals("google/gemini-2.5-flash-lite",
                     registry.getRememberedModelId());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void confirmedModelSwitchRecordsRecent() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial config captured",
+                    () -> !backend.getConfigOptions(sid).isEmpty());
+            backend.setConfigOption(sid, "model", "google/gemini-2.5-flash-lite");
+            await("confirmed switch", () -> "google/gemini-2.5-flash-lite"
+                    .equals(currentValueOf(backend.getConfigOptions(sid), "model")));
+            backend.setConfigOption(sid, "model", "google/gemini-3.5-flash-lite");
+            await("second confirmed switch", () -> "google/gemini-3.5-flash-lite"
+                    .equals(currentValueOf(backend.getConfigOptions(sid), "model")));
+            assertEquals(Arrays.asList("google/gemini-3.5-flash-lite",
+                    "google/gemini-2.5-flash-lite"),
+                    registry.getRecentModelIds());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void failedModelSwitchDoesNotRecordRecent() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sid = backend.getActiveSessionId();
+            await("initial config captured",
+                    () -> !backend.getConfigOptions(sid).isEmpty());
+            factory.server(0).setConfigError = true;
+            backend.setConfigOption(sid, "model", "google/gemini-2.5-flash-lite");
+            await("switch failed", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/set_config_option failed")));
+            Thread.sleep(250);
+            assertTrue(registry.getRecentModelIds().isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void rememberedModelApplyOnCreateDoesNotReorderRecent()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            await("initial config captured",
+                    () -> !backend.getConfigOptions(
+                            backend.getActiveSessionId()).isEmpty());
+            registry.recordRecentModel("google/gemini-2.5-flash-lite");
+            registry.setRememberedModelId("google/gemini-2.5-flash-lite");
+            factory.server(0).modelValue = "google/gemini-3.5-flash-lite";
+            backend.newSession("/tmp/sam-bt-home");
+            await("remembered model applied", () -> "google/gemini-2.5-flash-lite"
+                    .equals(currentValueOf(backend.getConfigOptions(
+                            backend.getActiveSessionId()), "model")));
+            Thread.sleep(250);
+            // The internal #36 apply must not reorder last-used Recent:
+            // only confirmed manual switches record.
+            assertEquals(Arrays.asList("google/gemini-2.5-flash-lite"),
+                    registry.getRecentModelIds());
         } finally {
             backend.stop();
         }

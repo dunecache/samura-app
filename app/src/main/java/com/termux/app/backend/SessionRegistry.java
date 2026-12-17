@@ -36,6 +36,11 @@ public final class SessionRegistry {
     private static final String KEY_ACTIVE = "sessions.active.v1";
     private static final String KEY_SUPPRESS_AUTO_CREATE = "sessions.suppressAutoCreate.v1";
     private static final String KEY_REMEMBERED_MODEL = "sessions.rememberedModel.v1";
+    private static final String KEY_RECENT_MODELS = "sessions.recentModels.v1";
+    /** Storage cap for the recent-model history (#45); display cap is
+     *  ModelPicker.RECENT_LIMIT — extra headroom lets the section still
+     *  fill five after a session's options drop some models. */
+    private static final int RECENT_MODELS_CAP = 8;
     private static final String KEY_ACTIVE_PROJECT = "sessions.activeProject.v1";
 
     private final StringStore store;
@@ -44,6 +49,7 @@ public final class SessionRegistry {
     private boolean suppressAutoCreate;
     private String rememberedModelId;
     private String activeProjectPath;
+    private final List<String> recentModelIds = new ArrayList<>();
 
     public SessionRegistry(StringStore store) {
         this.store = store;
@@ -55,6 +61,7 @@ public final class SessionRegistry {
         suppressAutoCreate = false;
         rememberedModelId = null;
         activeProjectPath = null;
+        recentModelIds.clear();
         if (store == null) return;
         try {
             String raw = store.get(KEY_SESSIONS);
@@ -78,12 +85,21 @@ public final class SessionRegistry {
             String activeProject = store.get(KEY_ACTIVE_PROJECT);
             activeProjectPath = activeProject != null && !activeProject.isEmpty()
                     ? activeProject : null;
+            String recentRaw = store.get(KEY_RECENT_MODELS);
+            if (recentRaw != null) {
+                JSONArray recentArr = new JSONArray(recentRaw);
+                for (int i = 0; i < recentArr.length() && recentModelIds.size() < RECENT_MODELS_CAP; i++) {
+                    String id = recentArr.optString(i, "");
+                    if (!id.isEmpty()) recentModelIds.add(id);
+                }
+            }
         } catch (Exception corrupt) {
             byId.clear();
             activeId = null;
             suppressAutoCreate = false;
             rememberedModelId = null;
             activeProjectPath = null;
+            recentModelIds.clear();
         }
     }
 
@@ -102,6 +118,9 @@ public final class SessionRegistry {
             store.put(KEY_ACTIVE, activeId);
             store.put(KEY_SUPPRESS_AUTO_CREATE, suppressAutoCreate ? "true" : "false");
             store.put(KEY_REMEMBERED_MODEL, rememberedModelId);
+            JSONArray recentArr = new JSONArray();
+            for (String id : recentModelIds) recentArr.put(id);
+            store.put(KEY_RECENT_MODELS, recentArr.toString());
             store.put(KEY_ACTIVE_PROJECT, activeProjectPath);
         } catch (Exception ignored) {
         }
@@ -210,5 +229,30 @@ public final class SessionRegistry {
     public synchronized void setActiveProjectPath(String path) {
         this.activeProjectPath = path == null || path.isEmpty()
                 ? null : path;
+    }
+
+    /**
+     * Most-recent-first history of manually switched models (#45);
+     * persisted via {@link #save()} like the remembered model. Immutable
+     * copy; empty when nothing is remembered.
+     */
+    public synchronized List<String> getRecentModelIds() {
+        return new ArrayList<>(recentModelIds);
+    }
+
+    /**
+     * Records a confirmed manual model switch (#45): dedupes the id to
+     * the front and trims the history to the storage cap. Only
+     * agent-confirmed {@code setConfigOption} successes call this — loads,
+     * creations, and failures must not reorder Recent.
+     * {@code null}/empty is a no-op.
+     */
+    public synchronized void recordRecentModel(String modelId) {
+        if (modelId == null || modelId.isEmpty()) return;
+        recentModelIds.remove(modelId);
+        recentModelIds.add(0, modelId);
+        while (recentModelIds.size() > RECENT_MODELS_CAP) {
+            recentModelIds.remove(recentModelIds.size() - 1);
+        }
     }
 }

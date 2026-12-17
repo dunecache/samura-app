@@ -4,6 +4,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -161,5 +162,41 @@ public class SessionRegistryTest {
         SessionRegistry reloaded = new SessionRegistry(store);
         reloaded.load();
         assertNull(reloaded.getActiveProjectPath());
+    }
+
+    @Test public void recentModelsRoundTripDedupesToFrontAndCaps() {
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        registry.recordRecentModel("google/a");
+        registry.recordRecentModel("opencode/b");
+        registry.recordRecentModel("google/a");
+        registry.save();
+
+        assertEquals(Arrays.asList("google/a", "opencode/b"),
+                registry.getRecentModelIds());
+
+        SessionRegistry reloaded = new SessionRegistry(store);
+        reloaded.load();
+        assertEquals(registry.getRecentModelIds(), reloaded.getRecentModelIds());
+
+        for (int i = 0; i < 12; i++) registry.recordRecentModel("m" + i);
+        assertEquals(8, registry.getRecentModelIds().size());
+        assertEquals("m11", registry.getRecentModelIds().get(0));
+        assertEquals("m4", registry.getRecentModelIds().get(7));
+    }
+
+    @Test public void recentModelsClearedOnCorruptLoadAndNullIsNoOp() {
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        registry.recordRecentModel("google/a");
+        registry.save();
+        store.map.put("sessions.v1", "{not-json");
+        SessionRegistry reloaded = new SessionRegistry(store);
+        reloaded.load();
+        assertTrue(reloaded.getRecentModelIds().isEmpty());
+
+        registry.recordRecentModel(null);
+        registry.recordRecentModel("");
+        assertEquals(1, registry.getRecentModelIds().size());
     }
 }
