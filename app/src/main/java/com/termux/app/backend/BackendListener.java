@@ -9,7 +9,7 @@ import java.util.List;
 public interface BackendListener {
     /** Explicit prompt outcome supplied by the backend (not inferred
      *  from the stop-reason string). */
-    enum PromptOutcome { SUCCESS, FAILED }
+    enum PromptOutcome { SUCCESS, CANCELLED, FAILED }
 
     void onStatus(String status);
 

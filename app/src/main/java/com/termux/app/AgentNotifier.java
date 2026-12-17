@@ -10,7 +10,10 @@ import android.service.notification.StatusBarNotification;
 
 import com.termux.R;
 import com.termux.app.backend.AgentAttention;
+import com.termux.app.backend.AgentStatus;
 import com.termux.shared.notification.NotificationUtils;
+import com.termux.shared.termux.TermuxConstants;
+import com.termux.shared.termux.TermuxConstants.TERMUX_APP.TERMUX_SERVICE;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -35,6 +38,8 @@ public final class AgentNotifier {
     public static final String EXTRA_SESSION_ID = "com.termux.app.agent.session_id";
     public static final String EXTRA_REQUEST_ID = "com.termux.app.agent.request_id";
 
+    public static final int STATUS_NOTIFICATION_ID =
+            TermuxConstants.TERMUX_APP_NOTIFICATION_ID;
     private static final int POP_ID_BASE = 2000;
     private static final int BRAND_COLOR = 0xFF607D8B;
 
@@ -57,11 +62,60 @@ public final class AgentNotifier {
     public static void createChannels(Context context) {
         if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationUtils.setupNotificationChannel(context, CHANNEL_STATUS,
-                "Samura status", NotificationManager.IMPORTANCE_LOW);
+                context.getString(R.string.samura_status_channel_name),
+                NotificationManager.IMPORTANCE_LOW);
         NotificationUtils.setupNotificationChannel(context, CHANNEL_NEEDS_YOU,
-                "Needs you", NotificationManager.IMPORTANCE_HIGH);
+                context.getString(R.string.samura_needs_you_channel_name),
+                NotificationManager.IMPORTANCE_HIGH);
         NotificationUtils.setupNotificationChannel(context, CHANNEL_DONE,
-                "Agent done", NotificationManager.IMPORTANCE_HIGH);
+                context.getString(R.string.samura_done_channel_name),
+                NotificationManager.IMPORTANCE_HIGH);
+    }
+
+    /** Builds the sticky low-importance foreground status notification. */
+    public Notification buildStatusNotification(AgentStatus.Snapshot status) {
+        if (notificationManager == null || status == null) return null;
+        Intent contentIntent;
+        int requestCode;
+        if (status.state == AgentStatus.State.SETUP_FAILED) {
+            contentIntent = new Intent(context, SetupActivity.class);
+            contentIntent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            requestCode = 2;
+        } else if (status.sessionId != null) {
+            contentIntent = launchIntent(context, status.sessionId, null);
+            requestCode = 0;
+        } else {
+            contentIntent = new Intent(context, HomeActivity.class);
+            requestCode = 0;
+        }
+        PendingIntent pendingContentIntent = PendingIntent.getActivity(context,
+                requestCode, contentIntent, pendingIntentFlags());
+        Notification.Builder builder = NotificationUtils.geNotificationBuilder(
+                context, CHANNEL_STATUS, Notification.PRIORITY_LOW,
+                context.getString(R.string.application_name), status.text, null,
+                pendingContentIntent, null, NotificationUtils.NOTIFICATION_MODE_SILENT);
+        if (builder == null) return null;
+        builder.setShowWhen(false);
+        builder.setOnlyAlertOnce(true);
+        builder.setSmallIcon(R.drawable.ic_service_notification);
+        builder.setColor(BRAND_COLOR);
+        builder.setOngoing(true);
+        Intent stopIntent = new Intent(context, TermuxService.class)
+                .setAction(TERMUX_SERVICE.ACTION_STOP_SERVICE);
+        builder.addAction(android.R.drawable.ic_menu_close_clear_cancel,
+                context.getString(R.string.notification_action_stop),
+                PendingIntent.getService(context, 1, stopIntent,
+                        pendingIntentFlags()));
+        return builder.build();
+    }
+
+    /** Posts/updates the sticky status notification in place (untagged). */
+    public void updateStatus(AgentStatus.Snapshot status) {
+        if (notificationManager == null) return;
+        Notification notification = buildStatusNotification(status);
+        if (notification == null) return;
+        notificationManager.notify(STATUS_NOTIFICATION_ID, notification);
     }
 
     /** Deep-link intent targeting a session (and optionally a pending request). */
