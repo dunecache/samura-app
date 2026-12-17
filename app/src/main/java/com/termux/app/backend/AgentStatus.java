@@ -239,6 +239,21 @@ public final class AgentStatus {
         terminalErrorText = null;
     }
 
+    /** Updates the title shown for the terminal (DONE) state; returns
+     *  true when the current terminal state belongs to {@code sessionId}
+     *  and its title changed. */
+    public synchronized boolean updateTerminalTitle(String sessionId, String title) {
+        if (!terminalPresent || terminalError || sessionId == null
+                || title == null || title.trim().isEmpty()) {
+            return false;
+        }
+        String sid = normalizeSession(sessionId);
+        if (!sid.equals(terminalSessionId)) return false;
+        if (title.equals(terminalSessionTitle)) return false;
+        terminalSessionTitle = title;
+        return true;
+    }
+
     /** User opened the app from outside or tapped a notification. */
     public synchronized void acknowledged() {
         if (!terminalPresent) return;

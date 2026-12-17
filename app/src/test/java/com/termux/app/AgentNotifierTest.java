@@ -243,6 +243,48 @@ public class AgentNotifierTest {
         assertNotNull(findActive(null, AgentNotifier.STATUS_NOTIFICATION_ID));
     }
 
+    @Test
+    public void doneTitleUpdateReplacesBodyInPlace() {
+        notifier.post("ses_a", null, AgentAttention.Kind.DONE,
+                "Done", "New session finished");
+        StatusBarNotification first = findActive(AgentNotifier.TAG, null);
+        assertNotNull(first);
+        int id = first.getId();
+
+        notifier.updateDoneTitle("ses_a", "Fix tests");
+
+        StatusBarNotification updated = findActive(AgentNotifier.TAG, null);
+        assertNotNull(updated);
+        assertEquals(id, updated.getId());
+        assertEquals(1, countTagged());
+        assertEquals("Fix tests finished",
+                Shadows.shadowOf(updated.getNotification()).getContentText().toString());
+        assertEquals("Samura \u00b7 Done",
+                Shadows.shadowOf(updated.getNotification()).getContentTitle().toString());
+
+        // unchanged title is a no-op
+        notifier.updateDoneTitle("ses_a", "Fix tests");
+        assertEquals("Fix tests finished",
+                Shadows.shadowOf(findActive(AgentNotifier.TAG, null)
+                        .getNotification()).getContentText().toString());
+    }
+
+    @Test
+    public void doneTitleUpdateSkipsFailedAndDismissedPops() {
+        notifier.post("ses_a", null, AgentAttention.Kind.DONE,
+                "Finished with an error", "boom");
+        notifier.updateDoneTitle("ses_a", "Fix tests");
+        assertEquals("boom", Shadows.shadowOf(
+                findActive(AgentNotifier.TAG, null).getNotification())
+                .getContentText().toString());
+
+        notifier.post("ses_b", null, AgentAttention.Kind.DONE,
+                "Done", "New session finished");
+        notifier.cancelSession("ses_b");
+        notifier.updateDoneTitle("ses_b", "Fix tests");
+        assertEquals(1, countTagged());
+    }
+
     private StatusBarNotification[] active() {
         StatusBarNotification[] active = notificationManager.getActiveNotifications();
         return active == null ? new StatusBarNotification[0] : active;

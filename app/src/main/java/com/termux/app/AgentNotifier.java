@@ -50,6 +50,8 @@ public final class AgentNotifier {
     private final Map<String, Integer> idsBySession = new HashMap<>();
     private final Map<String, PopKind> kindBySession = new HashMap<>();
     private final Map<String, String> signatureBySession = new HashMap<>();
+    private final Map<String, String> headingBySession = new HashMap<>();
+    private final Map<String, String> requestIdBySession = new HashMap<>();
     private int nextId = POP_ID_BASE;
 
     public AgentNotifier(Context context) {
@@ -153,6 +155,8 @@ public final class AgentNotifier {
             idsBySession.clear();
             kindBySession.clear();
             signatureBySession.clear();
+            headingBySession.clear();
+            requestIdBySession.clear();
         }
         if (notificationManager == null) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -186,6 +190,8 @@ public final class AgentNotifier {
             id = idsBySession.remove(sessionId);
             kindBySession.remove(sessionId);
             signatureBySession.remove(sessionId);
+            headingBySession.remove(sessionId);
+            requestIdBySession.remove(sessionId);
         }
         if (id != null && notificationManager != null) {
             notificationManager.cancel(TAG, id);
@@ -214,10 +220,7 @@ public final class AgentNotifier {
         if (sessionId == null) sessionId = "";
         final int id;
         boolean unchanged;
-        String signature = kind + "|"
-                + (requestId == null ? "" : requestId) + "|"
-                + (heading == null ? "" : heading) + "|"
-                + (body == null ? "" : body);
+        String signature = signature(kind, requestId, heading, body);
         synchronized (this) {
             Integer existing = idsBySession.get(sessionId);
             if (existing == null) {
@@ -228,25 +231,83 @@ public final class AgentNotifier {
             kindBySession.put(sessionId,
                     kind == AgentAttention.Kind.NEEDS_YOU
                             ? PopKind.NEEDS_YOU : PopKind.DONE);
+            headingBySession.put(sessionId, heading == null ? "" : heading);
+            requestIdBySession.put(sessionId, requestId == null ? "" : requestId);
             unchanged = signature.equals(signatureBySession.get(sessionId));
             signatureBySession.put(sessionId, signature);
         }
         if (unchanged && isActiveAndShowing(id)) return;
         String channelId = kind == AgentAttention.Kind.NEEDS_YOU
                 ? CHANNEL_NEEDS_YOU : CHANNEL_DONE;
+        Notification notification = buildPopNotification(id, sessionId, requestId,
+                channelId, heading, body, false);
+        if (notification == null) return;
+        notificationManager.notify(TAG, id, notification);
+    }
+
+    /**
+     * Silently updates the body of a showing "Done" pop for
+     * {@code sessionId} when the session's semantic title lands after
+     * the prompt finished. Failed pops and other kinds are untouched;
+     * dismissed pops are not resurrected; the notification id and
+     * alert state are preserved.
+     */
+    public void updateDoneTitle(String sessionId, String title) {
+        if (notificationManager == null || sessionId == null
+                || title == null || title.trim().isEmpty()) {
+            return;
+        }
+        AgentAttention.Decision decision = AgentAttention.decide(
+                AgentAttention.Event.FINISHED, null, title, null, false);
+        final int id;
+        final String requestId;
+        String signature = signature(decision.kind, null,
+                decision.heading, decision.body);
+        synchronized (this) {
+            Integer existing = idsBySession.get(sessionId);
+            if (existing == null) return;
+            if (kindBySession.get(sessionId) != PopKind.DONE) return;
+            if (!decision.heading.equals(headingBySession.get(sessionId))) return;
+            if (signature.equals(signatureBySession.get(sessionId))) return;
+            id = existing;
+            requestId = requestIdBySession.get(sessionId);
+            signatureBySession.put(sessionId, signature);
+            headingBySession.put(sessionId, decision.heading);
+        }
+        if (!isActiveAndShowing(id)) return;
+        Notification notification = buildPopNotification(id, sessionId, requestId,
+                CHANNEL_DONE, decision.heading, decision.body, true);
+        if (notification == null) return;
+        notificationManager.notify(TAG, id, notification);
+    }
+
+    private static String signature(AgentAttention.Kind kind, String requestId,
+                                    String heading, String body) {
+        return kind + "|" + (requestId == null ? "" : requestId) + "|"
+                + (heading == null ? "" : heading) + "|"
+                + (body == null ? "" : body);
+    }
+
+    private Notification buildPopNotification(int id, String sessionId,
+                                              String requestId, String channelId,
+                                              String heading, String body,
+                                              boolean silent) {
         Intent launch = launchIntent(context, sessionId, requestId);
         PendingIntent contentIntent = PendingIntent.getActivity(context, id,
                 launch, pendingIntentFlags());
         Notification.Builder builder = NotificationUtils.geNotificationBuilder(
                 context, channelId, Notification.PRIORITY_HIGH,
                 "Samura \u00b7 " + heading, body, body,
-                contentIntent, null, NotificationUtils.NOTIFICATION_MODE_SOUND_AND_VIBRATE);
-        if (builder == null) return;
+                contentIntent, null,
+                silent ? NotificationUtils.NOTIFICATION_MODE_SILENT
+                        : NotificationUtils.NOTIFICATION_MODE_SOUND_AND_VIBRATE);
+        if (builder == null) return null;
         builder.setSmallIcon(R.drawable.ic_service_notification);
         builder.setColor(BRAND_COLOR);
         builder.setAutoCancel(true);
         builder.setGroup(TAG);
-        notificationManager.notify(TAG, id, builder.build());
+        builder.setOnlyAlertOnce(true);
+        return builder.build();
     }
 
     /** Guarded API 23+ check so an unchanged re-post does not re-alert a

@@ -379,4 +379,25 @@ public class AgentStatusTest {
         assertTrue(AgentStatus.parseElicitationSnapshots(
                 Arrays.asList((JSONObject) null)).isEmpty());
     }
+
+    @Test public void terminalTitleUpdatesForDoneSession() {
+        AgentStatus status = new AgentStatus();
+        status.provisioning(ProvisioningState.Phase.READY);
+        status.promptStarted("ses_1");
+        status.promptFinished("ses_1", false, "New session", null);
+        assertEquals("Done \u2014 New session", status.snapshot().text);
+
+        assertTrue(status.updateTerminalTitle("ses_1", "Fix tests"));
+        assertEquals("Done \u2014 Fix tests", status.snapshot().text);
+        assertFalse(status.updateTerminalTitle("ses_1", "Fix tests"));
+        assertFalse(status.updateTerminalTitle("ses_other", "Nope"));
+        assertFalse(status.updateTerminalTitle("ses_1", "   "));
+
+        AgentStatus failed = new AgentStatus();
+        failed.provisioning(ProvisioningState.Phase.READY);
+        failed.promptStarted("ses_2");
+        failed.promptFinished("ses_2", true, "Old", "boom");
+        assertFalse(failed.updateTerminalTitle("ses_2", "Fix tests"));
+        assertEquals("boom", failed.snapshot().text);
+    }
 }

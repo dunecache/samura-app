@@ -61,6 +61,7 @@ import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.backend.TurnWakeLockPolicy;
+import com.termux.app.home.SessionTitle;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -265,6 +266,23 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         @Override public void onAgentSessionsRefreshed(List<AgentSessionInfo> sessions) {
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onAgentSessionsRefreshed(sessions);
+            if (sessions == null) return;
+            synchronized (mAgentNotifyLock) {
+                boolean statusChanged = false;
+                for (AgentSessionInfo info : sessions) {
+                    if (info == null || info.sessionId == null) continue;
+                    if (info.title == null || info.title.trim().isEmpty()) continue;
+                    String title = SessionTitle.displayTitle(info.title);
+                    if (mAgentStatus.updateTerminalTitle(info.sessionId, title)) {
+                        statusChanged = true;
+                    }
+                    AgentNotifier notifier = mAgentNotifier;
+                    if (notifier != null) {
+                        notifier.updateDoneTitle(info.sessionId, title);
+                    }
+                }
+                if (statusChanged) updateNotification();
+            }
         }
     };
 
@@ -567,13 +585,13 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             for (SessionRegistry.SessionInfo info : mSamuraBackend.getSessions()) {
                 if (info != null && sessionId.equals(info.sessionId)
                         && info.title != null && !info.title.trim().isEmpty()) {
-                    return info.title;
+                    return SessionTitle.displayTitle(info.title);
                 }
             }
             for (AgentSessionInfo info : mSamuraBackend.getAgentSessions()) {
                 if (info != null && sessionId.equals(info.sessionId)
                         && info.title != null && !info.title.trim().isEmpty()) {
-                    return info.title;
+                    return SessionTitle.displayTitle(info.title);
                 }
             }
         }
