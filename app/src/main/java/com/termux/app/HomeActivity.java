@@ -1269,7 +1269,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 @Override public boolean onEditorAction(TextView v, int actionId,
                         android.view.KeyEvent event) {
                     InputMethodManager imm = (InputMethodManager)
-                            getSystemService(Context.INPUT_METHOD_SERVICE);
+                            getSystemService(
+                                android.content.Context.INPUT_METHOD_SERVICE);
                     if (imm != null && v.getWindowToken() != null) {
                         imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
                     }
