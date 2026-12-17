@@ -115,6 +115,9 @@ public class SamuraBackendTest {
         final List<JSONObject> updates = new CopyOnWriteArrayList<>();
         final List<String> promptFinishedSessions = new CopyOnWriteArrayList<>();
         final List<String> promptFinishedReasons = new CopyOnWriteArrayList<>();
+        final List<BackendListener.PromptOutcome> promptOutcomes =
+                new CopyOnWriteArrayList<>();
+        final AtomicInteger handleLostCount = new AtomicInteger();
         final List<String> configChangedSessions = new CopyOnWriteArrayList<>();
         final List<List<ConfigOptionInfo>> configChangedOptions = new CopyOnWriteArrayList<>();
         @Override public void onStatus(String status) { statuses.add(status); }
@@ -124,6 +127,14 @@ public class SamuraBackendTest {
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) {
             promptFinishedSessions.add(sessionId);
             promptFinishedReasons.add(stopReasonOrError);
+        }
+        @Override public void onPromptFinished(String sessionId, String stopReasonOrError,
+                                               PromptOutcome outcome) {
+            promptOutcomes.add(outcome);
+            onPromptFinished(sessionId, stopReasonOrError);
+        }
+        @Override public void onBackendHandleLost() {
+            handleLostCount.incrementAndGet();
         }
         @Override public void onConfigChanged(String sessionId,
                                               List<ConfigOptionInfo> options) {
@@ -678,6 +689,8 @@ public class SamuraBackendTest {
             backend.sendPrompt(sessionId, "hi");
             await("prompt finished", () -> listener.promptFinishedReasons.contains("end_turn"));
             assertTrue(listener.promptFinishedSessions.contains(sessionId));
+            assertTrue(listener.promptOutcomes.contains(
+                    BackendListener.PromptOutcome.SUCCESS));
         } finally {
             backend.stop();
         }
@@ -814,6 +827,8 @@ public class SamuraBackendTest {
             await("prompt finished with error", () ->
                 listener.promptFinishedReasons.contains("quota test error"));
             assertTrue(listener.promptFinishedSessions.contains(sessionId));
+            assertTrue(listener.promptOutcomes.contains(
+                    BackendListener.PromptOutcome.FAILED));
             // Existing contract: the error also surfaces as a status line.
             assertTrue(listener.statuses.stream()
                 .anyMatch(s -> s.contains("prompt error") && s.contains("quota test error")));
@@ -835,6 +850,8 @@ public class SamuraBackendTest {
         backend.sendPrompt("ses_dead", "hi");
         assertTrue(listener.promptFinishedSessions.contains("ses_dead"));
         assertTrue(listener.promptFinishedReasons.contains("acp not running"));
+        assertTrue(listener.promptOutcomes.contains(
+                BackendListener.PromptOutcome.FAILED));
         assertTrue(listener.statuses.stream()
             .anyMatch(s -> s.contains("acp not running")));
     }
@@ -852,6 +869,7 @@ public class SamuraBackendTest {
             String firstSid = backend.getActiveSessionId();
             factory.handles.get(0).alive.set(false);
             await("second spawn", () -> factory.handles.size() >= 2);
+            assertTrue("watcher signals handle loss", listener.handleLostCount.get() >= 1);
             assertTrue("respawn must re-provision", lastProvisioner.ensureCalls.get() >= 2);
             await("reload on second server", () -> factory.server(1).methods.contains("session/load"));
             assertEquals(firstSid, backend.getActiveSessionId());
