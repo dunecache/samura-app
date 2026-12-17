@@ -4113,7 +4113,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             if (event.getRawX() - downX <= slop) return false;
                             swiping = true;
                             closeOpenSwipeRow(v);
-                            v.getParent().requestDisallowInterceptTouchedEvent(true);
+                            container.requestDisallowInterceptTouchedEvent(true);
                         }
                         float dxTotal = event.getRawX() - downX
                                 + (wasOpen ? revealWidth : 0);
