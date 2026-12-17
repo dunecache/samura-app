@@ -15,6 +15,31 @@ import java.util.List;
  */
 public final class Projects {
 
+    /** Directory under app-home that holds projects (#31/#32). */
+    public static final String ROOT_NAME = "projects";
+
+    /** The projects root for a home directory. */
+    public static File rootFor(File homeDir) {
+        return new File(homeDir, ROOT_NAME);
+    }
+
+    /**
+     * True for a name that can safely become one directory segment under
+     * the projects root (#32): trimmed non-empty, at most 64 chars, no
+     * separators or NUL/control characters, not "." or "..".
+     */
+    public static boolean isValidName(String name) {
+        if (name == null) return false;
+        String trimmed = name.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 64) return false;
+        if (".".equals(trimmed) || "..".equals(trimmed)) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) return false;
+        }
+        return true;
+    }
+
     public static final class Entry {
         public final String path;
         public final String name;

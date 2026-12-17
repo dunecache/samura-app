@@ -102,6 +102,29 @@ public class ProjectsTest {
         } finally { deleteTree(root); }
     }
 
+    @Test public void isValidNameMatrix() {
+        assertTrue(Projects.isValidName("api"));
+        assertTrue(Projects.isValidName("my project"));
+        assertTrue(Projects.isValidName("  spaced  "));
+        assertFalse(Projects.isValidName(""));
+        assertFalse(Projects.isValidName("   "));
+        assertFalse(Projects.isValidName(null));
+        assertFalse(Projects.isValidName("."));
+        assertFalse(Projects.isValidName(".."));
+        assertFalse(Projects.isValidName("a/b"));
+        assertFalse(Projects.isValidName("a\\b"));
+        assertFalse(Projects.isValidName("bad\u0000name"));
+        StringBuilder tooLong = new StringBuilder();
+        for (int i = 0; i < 65; i++) tooLong.append('x');
+        assertFalse(Projects.isValidName(tooLong.toString()));
+    }
+
+    @Test public void rootForUsesProjectsSegment() {
+        File home = new File("/data/data/dev.samura/files/home");
+        assertEquals("/data/data/dev.samura/files/home/projects",
+                Projects.rootFor(home).getPath());
+    }
+
     @Test public void resolveCases() throws Exception {
         File root = tmpRoot();
         try {

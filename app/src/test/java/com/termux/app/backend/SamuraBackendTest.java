@@ -2509,6 +2509,62 @@ public class SamuraBackendTest {
     }
 
     @Test
+    public void createProjectMakesItActiveAndRejectsDuplicatesAndInvalidNames()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            File created = new File(new File(TEST_HOME, "projects"), "created-proj");
+
+            assertTrue(backend.createProject("created-proj"));
+            assertTrue(created.isDirectory());
+            assertEquals(created.getAbsolutePath(),
+                    backend.getActiveProjectPath());
+
+            // Duplicate: no overwrite, keeps the previous selection.
+            assertFalse(backend.createProject("created-proj"));
+            assertEquals(created.getAbsolutePath(),
+                    backend.getActiveProjectPath());
+
+            // Invalid names create nothing and keep the active project.
+            assertFalse(backend.createProject(""));
+            assertFalse(backend.createProject(".."));
+            assertFalse(backend.createProject("a/b"));
+            assertFalse(backend.createProject(null));
+            assertEquals(created.getAbsolutePath(),
+                    backend.getActiveProjectPath());
+
+            // Name colliding with an existing FILE under the root fails.
+            File blocker = new File(new File(TEST_HOME, "projects"),
+                    "blocker-" + System.nanoTime());
+            assertTrue(blocker.createNewFile());
+            assertFalse(backend.createProject(blocker.getName()));
+
+            // The created project is listable and selectable afterwards.
+            boolean listed = false;
+            for (Projects.Entry entry : backend.listProjects()) {
+                if (entry.path.equals(created.getAbsolutePath())) listed = true;
+            }
+            assertTrue(listed);
+        } finally {
+            backend.stop();
+            deleteRecursively(new File(TEST_HOME, "projects"));
+        }
+    }
+
+    private static void deleteRecursively(File f) {
+        if (f == null) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteRecursively(k);
+        f.delete();
+    }
+
+    @Test
     public void existingSessionLoadKeepsRecordedCwd() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);

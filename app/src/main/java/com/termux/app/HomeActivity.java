@@ -4003,6 +4003,98 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
             container.addView(row);
         }
+
+        // #32: create affordance — same flow, sandboxed to app home.
+        TextView newProject = makeText("+  New project", 14f, mMuteColor);
+        newProject.setGravity(Gravity.CENTER_VERTICAL);
+        newProject.setMinimumHeight(dp(58));
+        newProject.setPadding(dp(32), dp(8), dp(12), dp(8));
+        newProject.setClickable(true);
+        newProject.setFocusable(true);
+        newProject.setContentDescription("Create a new project directory");
+        newProject.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showNewProjectSheet();
+            }
+        });
+        container.addView(newProject);
+    }
+
+    /** Name sheet for creating a project directory (#32): validates
+     *  readably, refuses duplicates (no overwrite), and on success makes
+     *  the new project active so the existing New-session button hosts a
+     *  session there in the same flow. */
+    private void showNewProjectSheet() {
+        if (mService == null) return;
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText("New project", 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(10));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        final EditText nameInput = new EditText(this);
+        nameInput.setSingleLine();
+        nameInput.setHint("Project name");
+        nameInput.setTextColor(mInkColor);
+        nameInput.setHintTextColor(mMuteColor);
+        nameInput.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        nameInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        content.addView(nameInput);
+
+        TextView createButton = makeText("Create project", 15f, mBgColor);
+        createButton.setTypeface(MEDIUM);
+        createButton.setGravity(Gravity.CENTER);
+        createButton.setMinimumHeight(dp(44));
+        createButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        createButton.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_send_background));
+        createButton.setClickable(true);
+        createButton.setFocusable(true);
+        LinearLayout.LayoutParams createParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        createParams.setMargins(0, dp(14), 0, 0);
+        createButton.setLayoutParams(createParams);
+        createButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mService == null) return;
+                String name = nameInput.getText() == null
+                        ? "" : nameInput.getText().toString();
+                String trimmed = name.trim();
+                boolean duplicate = false;
+                for (Projects.Entry entry : mService.getSamuraProjects()) {
+                    if (entry.name.equals(trimmed)) duplicate = true;
+                }
+                if (mService.samuraCreateProject(name)) {
+                    dialog.dismiss();
+                    refreshActiveProjectFromService();
+                    if (mProjectRows != null) fillProjectRows(mProjectRows);
+                    showToast("Project: " + Projects.shortName(mActiveProjectPath,
+                            TermuxConstants.TERMUX_HOME_DIR_PATH));
+                } else if (duplicate) {
+                    showToast("Project already exists");
+                } else {
+                    showToast("Enter a project name");
+                }
+            }
+        });
+        content.addView(createButton);
+
+        dialog.setContentView(content);
+        styleSheet(dialog);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+        nameInput.requestFocus();
     }
 
     private void dismissSessionsSheet() {

@@ -339,6 +339,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         if (mSamuraBackend != null) mSamuraBackend.setModelPinned(modelId, pinned);
     }
 
+    /** Creates a project directory and makes it the active project
+     *  (#32); false for invalid/duplicate names or a failed mkdirs. */
+    public boolean samuraCreateProject(String name) {
+        return mSamuraBackend != null && mSamuraBackend.createProject(name);
+    }
+
     public String getSamuraActiveProjectPath() {
         return mSamuraBackend == null ? null : mSamuraBackend.getActiveProjectPath();
     }

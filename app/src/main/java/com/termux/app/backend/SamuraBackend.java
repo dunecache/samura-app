@@ -401,6 +401,29 @@ public final class SamuraBackend {
         return registry.getPinnedModelIds();
     }
 
+    /**
+     * Creates a project directory under the projects root and makes it
+     * the active project (#32). Returns false for an invalid name, a
+     * name that already exists (nothing is overwritten), or a failed
+     * mkdirs.
+     */
+    public boolean createProject(String name) {
+        if (!Projects.isValidName(name)) return false;
+        synchronized (lock) {
+            String trimmed = name.trim();
+            File target = new File(Projects.rootFor(homeDir), trimmed);
+            if (Projects.isSelectable(target.getAbsolutePath(), homeDir,
+                    Projects.rootFor(homeDir))) {
+                return false; // already exists (usable or listed)
+            }
+            if (target.exists()) return false; // exists but unselectable
+            if (!target.mkdirs()) return false;
+            registry.setActiveProjectPath(target.getAbsolutePath());
+            registry.save();
+            return true;
+        }
+    }
+
     /** Pins/unpins a model (#44). Pinning never switches a session. */
     public void setModelPinned(String modelId, boolean pinned) {
         registry.setModelPinned(modelId, pinned);
