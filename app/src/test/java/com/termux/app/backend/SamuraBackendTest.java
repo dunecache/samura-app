@@ -1,5 +1,7 @@
 package com.termux.app.backend;
 
+import android.database.sqlite.SQLiteDatabase;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -2696,6 +2698,85 @@ public class SamuraBackendTest {
             List<JSONObject> sent = factory.server(0).newSessionParams;
             assertEquals("/tmp/explicit-cwd", sent.get(sent.size() - 1).optString("cwd", ""));
             assertNull(registry.getActiveProjectPath());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    private static void createCredentialTable(File dbFile) {
+        dbFile.getParentFile().mkdirs();
+        SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
+        try {
+            db.execSQL("CREATE TABLE credential ("
+                + "id text PRIMARY KEY, integration_id text, label text NOT NULL, "
+                + "value text NOT NULL, connector_id text, method_id text, "
+                + "active integer, time_created integer NOT NULL, "
+                + "time_updated integer NOT NULL)");
+        } finally {
+            db.close();
+        }
+    }
+
+    @Test
+    public void connectProviderWritesCredentialAndRespawnsWithReload() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        File home = new File(TEST_HOME);
+        File dbFile = ProviderCredentials.databaseFile(home);
+        if (dbFile.exists()) dbFile.delete();
+        createCredentialTable(dbFile);
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> registry.getActiveId() != null);
+            assertTrue(backend.connectProvider("anthropic", "Anthropic", "sk-test"));
+            await("provider connected status",
+                () -> listener.statuses.contains("Provider connected: Anthropic"));
+            await("second spawn", () -> factory.handles.size() >= 2);
+            await("active session reloaded",
+                () -> factory.server(1).methods.contains("session/load"));
+            SQLiteDatabase db = SQLiteDatabase.openDatabase(dbFile.getPath(), null,
+                SQLiteDatabase.OPEN_READONLY);
+            try {
+                android.database.Cursor c = db.rawQuery(
+                    "SELECT integration_id, label, value, active FROM credential", null);
+                try {
+                    assertTrue(c.moveToFirst());
+                    assertEquals("anthropic", c.getString(0));
+                    assertEquals("Anthropic", c.getString(1));
+                    assertEquals("sk-test", new JSONObject(c.getString(2)).getString("key"));
+                    assertEquals(1, c.getInt(3));
+                } finally {
+                    c.close();
+                }
+            } finally {
+                db.close();
+            }
+        } finally {
+            backend.stop();
+            dbFile.delete();
+        }
+    }
+
+    @Test
+    public void connectProviderFailsWithoutCredentialDatabase() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        File dbFile = ProviderCredentials.databaseFile(new File(TEST_HOME));
+        if (dbFile.exists()) dbFile.delete();
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> registry.getActiveId() != null);
+            assertFalse(backend.connectProvider("anthropic", "Anthropic", "sk-test"));
+            await("failure status", () -> listener.statuses.stream()
+                .anyMatch(s -> s.startsWith("Provider connect failed")));
+            assertFalse(dbFile.exists());
+            assertEquals(1, factory.handles.size());
         } finally {
             backend.stop();
         }
