@@ -60,6 +60,8 @@ import com.termux.app.backend.Projects;
 import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
+import com.termux.app.backend.SshKeygenProcess;
+import com.termux.app.backend.SshKeys;
 import com.termux.app.backend.TurnWakeLockPolicy;
 import com.termux.app.home.SessionTitle;
 
@@ -794,20 +796,49 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         }, "samura-provider-connect").start();
     }
 
-    private void startSamuraBackend() {
-        if (mSamuraBackend != null) return;
-        File prefix = TermuxConstants.TERMUX_PREFIX_DIR;
-        File home = TermuxConstants.TERMUX_HOME_DIR;
+    public SshKeys.Status getSamuraSshKeyStatus() {
+        return SshKeys.status(TermuxConstants.TERMUX_HOME_DIR);
+    }
+
+    public SshKeys.Status samuraGenerateSshKey() {
+        return SshKeygenProcess.generate(new SshKeygenProcess.ProcessRunner(),
+            TermuxConstants.TERMUX_PREFIX_DIR, samuraSshEnv(),
+            TermuxConstants.TERMUX_HOME_DIR, "samura");
+    }
+
+    public SshKeys.Status samuraImportSshKey(String privateKeyText) {
+        return SshKeygenProcess.importKey(new SshKeygenProcess.ProcessRunner(),
+            TermuxConstants.TERMUX_PREFIX_DIR, samuraSshEnv(),
+            TermuxConstants.TERMUX_HOME_DIR, privateKeyText);
+    }
+
+    public boolean samuraDeleteSshKey() {
+        return SshKeys.delete(TermuxConstants.TERMUX_HOME_DIR);
+    }
+
+    private Map<String, String> samuraSshEnv() {
+        EnvBuilder envBuilder = samuraEnvBuilder();
+        return envBuilder.bionicEnv(envBuilder.baseEnv());
+    }
+
+    private EnvBuilder samuraEnvBuilder() {
         String existingPath = System.getenv("PATH");
         String path = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":"
             + (existingPath != null && !existingPath.isEmpty() ? existingPath : "/system/bin");
-        EnvBuilder envBuilder = new EnvBuilder(
+        return new EnvBuilder(
             TermuxConstants.TERMUX_PREFIX_DIR_PATH,
             TermuxConstants.TERMUX_HOME_DIR_PATH,
             TermuxConstants.TERMUX_HOME_DIR_PATH + "/tmp",
             TimeZone.getDefault().getID(),
             System.getenv("LANG"), System.getenv("TERM"),
             com.termux.BuildConfig.VERSION_NAME, System.getenv("ANDROID_ROOT"), path);
+    }
+
+    private void startSamuraBackend() {
+        if (mSamuraBackend != null) return;
+        File prefix = TermuxConstants.TERMUX_PREFIX_DIR;
+        File home = TermuxConstants.TERMUX_HOME_DIR;
+        EnvBuilder envBuilder = samuraEnvBuilder();
         SessionRegistry registry = new SessionRegistry(new SessionRegistry.StringStore() {
             @Override public String get(String key) {
                 return getSharedPreferences("samura-sessions", MODE_PRIVATE).getString(key, null);
