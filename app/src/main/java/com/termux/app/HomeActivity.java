@@ -913,6 +913,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 mScrollChangedListener);
         if (mJumpToLatestPill != null) {
             styleActionPill(mJumpToLatestPill);
+            UiIcons.attachLeading(mJumpToLatestPill, R.drawable.ic_arrow_down, mInkColor, 6);
             mJumpToLatestPill.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { onJumpToLatestClicked(); }
             });
@@ -1550,7 +1551,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // In-app provider connect entry, pinned under the model
             // list: opens the provider search sheet instead of
             // switching a model.
-            TextView addProvider = makeText("+  Add provider", 14f, mMuteColor);
+            TextView addProvider = makeText("Add provider", 14f, mMuteColor);
+            UiIcons.attachLeading(addProvider, R.drawable.ic_plus, mMuteColor, 10);
             addProvider.setGravity(Gravity.CENTER_VERTICAL);
             addProvider.setMinimumHeight(dp(44));
             addProvider.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -5074,7 +5076,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
 
         // #32: create affordance — same flow, sandboxed to app home.
-        TextView newProject = makeText("+  New project", 14f, mMuteColor);
+        TextView newProject = makeText("New project", 14f, mMuteColor);
+        UiIcons.attachLeading(newProject, R.drawable.ic_plus, mMuteColor, 10);
         newProject.setGravity(Gravity.CENTER_VERTICAL);
         newProject.setMinimumHeight(dp(58));
         newProject.setPadding(dp(32), dp(8), dp(12), dp(8));

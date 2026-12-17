@@ -181,7 +181,7 @@
         android:contentDescription="Jump to latest"
         android:focusable="true"
         android:minHeight="44dp"
-        android:text="↓ Latest"
+        android:text="Latest"
         android:textColor="@color/samura_ink"
         android:textSize="14sp"
         android:visibility="gone" />
