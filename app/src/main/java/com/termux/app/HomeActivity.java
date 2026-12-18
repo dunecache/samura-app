@@ -1888,14 +1888,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // #44 pin affordance: trailing >=44dp toggle. A clickable
             // child consumes its own taps, so the row's switch listener
             // never fires from a pin toggle.
-            TextView pinButton = makeText("\u2606", 16f, mMuteColor);
-            pinButton.setGravity(Gravity.CENTER);
-            pinButton.setMinimumWidth(dp(44));
-            pinButton.setMinimumHeight(dp(44));
+            ImageView pinButton = UiIcons.make(this, R.drawable.ic_pin, mMuteColor);
             pinButton.setClickable(true);
             pinButton.setFocusable(true);
             LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(44), dp(44));
             pinParams.setMargins(dp(8), 0, 0, 0);
             pinButton.setLayoutParams(pinParams);
             row.addView(pinButton);
@@ -1940,8 +1937,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
             if (selectable) {
                 final boolean pinned = pinnedIds.contains(valueOption.value);
-                rowHolder.pinButton.setText(pinned ? "\u2605" : "\u2606");
-                rowHolder.pinButton.setTextColor(pinned ? mLeafColor : mMuteColor);
+                rowHolder.pinButton.setImageResource(pinned
+                    ? R.drawable.ic_pin_filled : R.drawable.ic_pin);
+                UiIcons.tint(rowHolder.pinButton, pinned ? mLeafColor : mMuteColor);
                 rowHolder.pinButton.setContentDescription(
                         (pinned ? "Unpin " : "Pin ") + valueOption.label);
                 rowHolder.pinButton.setVisibility(View.VISIBLE);
@@ -1972,10 +1970,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             final View dot;
             final TextView label;
             final TextView valueView;
-            final TextView pinButton;
+            final ImageView pinButton;
 
             ModelRowHolder(LinearLayout row, View dot, TextView label,
-                           TextView valueView, TextView pinButton) {
+                           TextView valueView, ImageView pinButton) {
                 super(row);
                 this.row = row;
                 this.dot = dot;
@@ -3154,6 +3152,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.root = column;
 
         holder.errorLabelView = makeText("", 14f, mClayColor);
+        UiIcons.attachLeading(holder.errorLabelView, R.drawable.ic_dot, mClayColor, 6);
         holder.errorLabelView.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         column.addView(holder.errorLabelView);
@@ -3286,7 +3285,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.item = item;
         PromptError.Kind kind = item == null ? null : item.errorKind;
         String label = PromptError.label(kind);
-        setTextIfChanged(holder.errorLabelView, "\u25cf " + label);
+        setTextIfChanged(holder.errorLabelView, label);
         holder.errorLabelView.setVisibility(View.VISIBLE);
 
         String body = item == null ? "" : nullToEmpty(item.body);
