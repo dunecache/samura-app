@@ -1888,7 +1888,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // #44 pin affordance: trailing >=44dp toggle. A clickable
             // child consumes its own taps, so the row's switch listener
             // never fires from a pin toggle.
-            ImageView pinButton = UiIcons.make(this, R.drawable.ic_pin, mMuteColor);
+            ImageView pinButton = UiIcons.make(HomeActivity.this, R.drawable.ic_pin, mMuteColor);
             pinButton.setClickable(true);
             pinButton.setFocusable(true);
             LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(
