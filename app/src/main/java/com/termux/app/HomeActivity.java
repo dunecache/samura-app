@@ -1,5 +1,6 @@
 package com.termux.app;
 
+import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -14,6 +15,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -47,6 +49,7 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -64,6 +67,7 @@ import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BodyTap;
 import com.termux.app.home.BottomStick;
+import com.termux.app.home.CloseConfirm;
 import com.termux.app.home.ConfigChips;
 import com.termux.app.home.ElicitationForm;
 import com.termux.app.home.MarkdownListMarker;
@@ -451,6 +455,30 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // a switch target (see ActiveSessionGuard). Cleared on switch,
     // on delete failure, and when consumed.
     private String mPendingDeleteSessionId;
+    private final CloseConfirm mCloseConfirm = new CloseConfirm();
+    private final OnBackPressedCallback mBackCallback = new OnBackPressedCallback(true) {
+        @Override public void handleOnBackPressed() {
+            if (!mCloseConfirm.onBack(SystemClock.uptimeMillis())) {
+                showToast("Swipe back again to close");
+                return;
+            }
+            new AlertDialog.Builder(HomeActivity.this)
+                    .setTitle("Close Samura?")
+                    .setMessage("Sessions keep running in the background.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Close", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface dialog, int which) {
+                            finish();
+                        }
+                    })
+                    .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                        @Override public void onDismiss(DialogInterface dialog) {
+                            mCloseConfirm.reset();
+                        }
+                    })
+                    .show();
+        }
+    };
     // True after a delete-caused reset to a backend with no active
     // session: the subline stays "No session" (not "Starting
     // session") and no poll churns for a session that will never
@@ -834,6 +862,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Logger.logDebug(LOG_TAG, "onCreate");
+        getOnBackPressedDispatcher().addCallback(this, mBackCallback);
         captureDeepLink(getIntent());
 
         setContentView(R.layout.activity_home);
