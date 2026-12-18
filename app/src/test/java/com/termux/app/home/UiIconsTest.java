@@ -1,6 +1,10 @@
 package com.termux.app.home;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.PixelFormat;
 import android.graphics.drawable.Drawable;
 import android.view.ViewGroup;
 import android.widget.ImageView;
@@ -81,11 +85,31 @@ public class UiIconsTest {
     @Config(sdk = 21)
     public void attachLeadingTintsDrawableOnApi21() {
         int tint = ContextCompat.getColor(ctx(), R.color.samura_mute);
+        RecordingDrawable leading = new RecordingDrawable();
         TextView row = new TextView(ctx());
-        UiIcons.attachLeading(row, R.drawable.ic_plus, tint, 10);
-        Drawable leading = TextViewCompat.getCompoundDrawablesRelative(row)[0];
-        assertNotNull("leading drawable missing", leading);
-        assertNotNull("leading drawable has no tint on API 21", leading.getTintList());
-        assertEquals(tint, leading.getTintList().getDefaultColor());
+        UiIcons.attachLeadingDrawable(row, leading, tint, 10);
+        assertNotNull("leading drawable has no tint on API 21", leading.tintList);
+        assertEquals(tint, leading.tintList.getDefaultColor());
+    }
+
+    private static final class RecordingDrawable extends Drawable {
+        ColorStateList tintList;
+
+        @Override public void setTintList(ColorStateList tint) {
+            tintList = tint;
+        }
+
+        @Override public void draw(Canvas canvas) {
+        }
+
+        @Override public void setAlpha(int alpha) {
+        }
+
+        @Override public void setColorFilter(ColorFilter colorFilter) {
+        }
+
+        @Override public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
     }
 }

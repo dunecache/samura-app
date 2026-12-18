@@ -41,8 +41,14 @@ public final class UiIcons {
 
     public static void attachLeading(TextView target, @DrawableRes int drawableRes,
             int tintColor, int paddingDp) {
+        attachLeadingDrawable(target,
+            ContextCompat.getDrawable(target.getContext(), drawableRes),
+            tintColor, paddingDp);
+    }
+
+    static void attachLeadingDrawable(TextView target, Drawable drawable,
+            int tintColor, int paddingDp) {
         Context context = target.getContext();
-        Drawable drawable = ContextCompat.getDrawable(context, drawableRes);
         if (drawable != null) {
             drawable = drawable.mutate();
             int size = dp(context, ICON_SIZE_DP);
