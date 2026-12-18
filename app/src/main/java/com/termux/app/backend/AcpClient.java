@@ -33,10 +33,21 @@ public final class AcpClient {
         }
     }
 
+    private static final class PendingElicitation {
+        final Object rawId;
+        final JSONObject raw;
+
+        PendingElicitation(Object rawId, JSONObject raw) {
+            this.rawId = rawId;
+            this.raw = raw;
+        }
+    }
+
     private final AcpTransport transport;
     private final BackendListener listener;
     private final long requestTimeoutMs;
     private final Map<String, PendingPermission> pendingPermissions = new ConcurrentHashMap<>();
+    private final Map<String, PendingElicitation> pendingElicitations = new ConcurrentHashMap<>();
 
     public AcpClient(AcpTransport transport, BackendListener listener) {
         this(transport, listener, DEFAULT_REQUEST_TIMEOUT_MS);
@@ -63,10 +74,16 @@ public final class AcpClient {
             @Override
             public void run() {
                 int discarded = pendingPermissions.size();
+                int discardedQuestions = pendingElicitations.size();
                 pendingPermissions.clear();
+                pendingElicitations.clear();
                 if (discarded > 0 && listener != null) {
                     listener.onStatus("acp connection closed; discarded "
                         + discarded + " pending permission request(s)");
+                }
+                if (discardedQuestions > 0 && listener != null) {
+                    listener.onStatus("acp connection closed; discarded "
+                        + discardedQuestions + " pending question(s)");
                 }
             }
         });
@@ -83,6 +100,9 @@ public final class AcpClient {
             fs.put("writeTextFile", false);
             capabilities.put("fs", fs);
             capabilities.put("terminal", false);
+            JSONObject elicitation = new JSONObject();
+            elicitation.put("form", new JSONObject());
+            capabilities.put("elicitation", elicitation);
             params.put("clientCapabilities", capabilities);
             JSONObject info = new JSONObject();
             info.put("name", "Samura");
@@ -273,6 +293,16 @@ public final class AcpClient {
         return pendingPermissions.size();
     }
 
+    /**
+     * Drops pending permission requests for a terminal session so a
+     * finished/cancelled turn cannot resurrect a dead card on the next
+     * snapshot reconciliation. A null/empty session id drops all pending
+     * requests. Returns the number removed.
+     */
+    public int discardPendingPermissions(String sessionId) {
+        return discardPending(pendingPermissions, sessionId);
+    }
+
     /** Snapshot for a (re)appearing driver:
      *  [{requestId, sessionId, options, toolCall?}]. The toolCall (when
      *  the request carried one) lets the driver re-render the same
@@ -295,11 +325,108 @@ public final class AcpClient {
         return out;
     }
 
+    /**
+     * Answers a pending form elicitation exactly once; unknown ids are a
+     * no-op. Accept sends {@code {action:"accept", content:{...}}}; cancel
+     * sends {@code {action:"cancel"}}. Content is ignored when not accepting.
+     */
+    public void answerElicitation(String requestId, boolean accept, JSONObject content) {
+        PendingElicitation pending = pendingElicitations.remove(requestId);
+        if (pending == null) return;
+        JSONObject result = new JSONObject();
+        try {
+            result.put("action", accept ? "accept" : "cancel");
+            if (accept) {
+                result.put("content", content == null ? new JSONObject() : content);
+            }
+        } catch (Exception ignored) {
+        }
+        if (!transport.sendResult(pending.rawId, result) && listener != null) {
+            listener.onStatus("failed to send answer for question " + requestId);
+        }
+    }
+
+    public int pendingElicitationCount() {
+        return pendingElicitations.size();
+    }
+
+    /** Drops pending form elicitations for a terminal session; see
+     *  {@link #discardPendingPermissions(String)}. */
+    public int discardPendingElicitations(String sessionId) {
+        return discardPending(pendingElicitations, sessionId);
+    }
+
+    private static <T> int discardPending(Map<String, T> pending, String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) {
+            int count = pending.size();
+            pending.clear();
+            return count;
+        }
+        List<String> toRemove = new ArrayList<>();
+        for (Map.Entry<String, T> e : pending.entrySet()) {
+            T value = e.getValue();
+            JSONObject raw = null;
+            if (value instanceof PendingPermission) {
+                raw = ((PendingPermission) value).raw;
+            } else if (value instanceof PendingElicitation) {
+                raw = ((PendingElicitation) value).raw;
+            }
+            if (sessionMatches(raw, sessionId)) toRemove.add(e.getKey());
+        }
+        int removed = 0;
+        for (String key : toRemove) {
+            if (pending.remove(key) != null) removed++;
+        }
+        return removed;
+    }
+
+    private static boolean sessionMatches(JSONObject raw, String sessionId) {
+        JSONObject params = raw == null ? null : raw.optJSONObject("params");
+        return params != null && sessionId.equals(params.optString("sessionId", ""));
+    }
+
+    /** Snapshot for a (re)appearing driver:
+     *  [{requestId, sessionId, toolCallId?, message?, requestedSchema?}]. */
+    public java.util.List<JSONObject> pendingElicitationSnapshots() {
+        java.util.List<JSONObject> out = new java.util.ArrayList<>();
+        for (Map.Entry<String, PendingElicitation> e : pendingElicitations.entrySet()) {
+            JSONObject snap = new JSONObject();
+            JSONObject params = e.getValue().raw.optJSONObject("params");
+            try {
+                snap.put("requestId", e.getKey());
+                snap.put("sessionId", params == null ? "" : params.optString("sessionId", ""));
+                String toolCallId = params == null ? "" : params.optString("toolCallId", "");
+                if (!toolCallId.isEmpty()) snap.put("toolCallId", toolCallId);
+                String message = params == null ? "" : params.optString("message", "");
+                if (!message.isEmpty()) snap.put("message", message);
+                JSONObject schema = params == null ? null : params.optJSONObject("requestedSchema");
+                if (schema != null) snap.put("requestedSchema", schema);
+            } catch (Exception ignored) {
+            }
+            out.add(snap);
+        }
+        return out;
+    }
+
     private void handleReverse(JSONObject message) {
         Object rawId = message.opt("id");
-        if (!"session/request_permission".equals(message.optString("method"))) {
+        String method = message.optString("method");
+        if ("elicitation/create".equals(method)) {
+            JSONObject params = message.optJSONObject("params");
+            if (params == null) params = new JSONObject();
+            String requestId = String.valueOf(rawId);
+            pendingElicitations.put(requestId, new PendingElicitation(rawId, message));
+            JSONObject schema = params.optJSONObject("requestedSchema");
+            if (listener != null) {
+                listener.onElicitationRequest(requestId,
+                    params.optString("sessionId", ""),
+                    schema == null ? new JSONObject() : schema, message);
+            }
+            return;
+        }
+        if (!"session/request_permission".equals(method)) {
             transport.sendError(rawId,
-                AcpTransport.errorObject(-32601, "method not found: " + message.optString("method")));
+                AcpTransport.errorObject(-32601, "method not found: " + method));
             return;
         }
         JSONObject params = message.optJSONObject("params");

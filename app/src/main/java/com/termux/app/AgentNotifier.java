@@ -10,7 +10,10 @@ import android.service.notification.StatusBarNotification;
 
 import com.termux.R;
 import com.termux.app.backend.AgentAttention;
+import com.termux.app.backend.AgentStatus;
 import com.termux.shared.notification.NotificationUtils;
+import com.termux.shared.termux.TermuxConstants;
+import com.termux.shared.termux.TermuxConstants.TERMUX_APP.TERMUX_SERVICE;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -35,6 +38,8 @@ public final class AgentNotifier {
     public static final String EXTRA_SESSION_ID = "com.termux.app.agent.session_id";
     public static final String EXTRA_REQUEST_ID = "com.termux.app.agent.request_id";
 
+    public static final int STATUS_NOTIFICATION_ID =
+            TermuxConstants.TERMUX_APP_NOTIFICATION_ID;
     private static final int POP_ID_BASE = 2000;
     private static final int BRAND_COLOR = 0xFF607D8B;
 
@@ -45,6 +50,8 @@ public final class AgentNotifier {
     private final Map<String, Integer> idsBySession = new HashMap<>();
     private final Map<String, PopKind> kindBySession = new HashMap<>();
     private final Map<String, String> signatureBySession = new HashMap<>();
+    private final Map<String, String> headingBySession = new HashMap<>();
+    private final Map<String, String> requestIdBySession = new HashMap<>();
     private int nextId = POP_ID_BASE;
 
     public AgentNotifier(Context context) {
@@ -57,11 +64,60 @@ public final class AgentNotifier {
     public static void createChannels(Context context) {
         if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationUtils.setupNotificationChannel(context, CHANNEL_STATUS,
-                "Samura status", NotificationManager.IMPORTANCE_LOW);
+                context.getString(R.string.samura_status_channel_name),
+                NotificationManager.IMPORTANCE_LOW);
         NotificationUtils.setupNotificationChannel(context, CHANNEL_NEEDS_YOU,
-                "Needs you", NotificationManager.IMPORTANCE_HIGH);
+                context.getString(R.string.samura_needs_you_channel_name),
+                NotificationManager.IMPORTANCE_HIGH);
         NotificationUtils.setupNotificationChannel(context, CHANNEL_DONE,
-                "Agent done", NotificationManager.IMPORTANCE_HIGH);
+                context.getString(R.string.samura_done_channel_name),
+                NotificationManager.IMPORTANCE_HIGH);
+    }
+
+    /** Builds the sticky low-importance foreground status notification. */
+    public Notification buildStatusNotification(AgentStatus.Snapshot status) {
+        if (notificationManager == null || status == null) return null;
+        Intent contentIntent;
+        int requestCode;
+        if (status.state == AgentStatus.State.SETUP_FAILED) {
+            contentIntent = new Intent(context, SetupActivity.class);
+            contentIntent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            requestCode = 2;
+        } else if (status.sessionId != null) {
+            contentIntent = launchIntent(context, status.sessionId, null);
+            requestCode = 100 + (status.sessionId.hashCode() & 0x3fffffff);
+        } else {
+            contentIntent = new Intent(context, HomeActivity.class);
+            requestCode = 0;
+        }
+        PendingIntent pendingContentIntent = PendingIntent.getActivity(context,
+                requestCode, contentIntent, pendingIntentFlags());
+        Notification.Builder builder = NotificationUtils.geNotificationBuilder(
+                context, CHANNEL_STATUS, Notification.PRIORITY_LOW,
+                context.getString(R.string.application_name), status.text, null,
+                pendingContentIntent, null, NotificationUtils.NOTIFICATION_MODE_SILENT);
+        if (builder == null) return null;
+        builder.setShowWhen(false);
+        builder.setOnlyAlertOnce(true);
+        builder.setSmallIcon(R.drawable.ic_service_notification);
+        builder.setColor(BRAND_COLOR);
+        builder.setOngoing(true);
+        Intent stopIntent = new Intent(context, TermuxService.class)
+                .setAction(TERMUX_SERVICE.ACTION_STOP_SERVICE);
+        builder.addAction(android.R.drawable.ic_menu_close_clear_cancel,
+                context.getString(R.string.notification_action_stop),
+                PendingIntent.getService(context, 1, stopIntent,
+                        pendingIntentFlags()));
+        return builder.build();
+    }
+
+    /** Posts/updates the sticky status notification in place (untagged). */
+    public void updateStatus(AgentStatus.Snapshot status) {
+        if (notificationManager == null) return;
+        Notification notification = buildStatusNotification(status);
+        if (notification == null) return;
+        notificationManager.notify(STATUS_NOTIFICATION_ID, notification);
     }
 
     /** Deep-link intent targeting a session (and optionally a pending request). */
@@ -99,6 +155,8 @@ public final class AgentNotifier {
             idsBySession.clear();
             kindBySession.clear();
             signatureBySession.clear();
+            headingBySession.clear();
+            requestIdBySession.clear();
         }
         if (notificationManager == null) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -132,6 +190,8 @@ public final class AgentNotifier {
             id = idsBySession.remove(sessionId);
             kindBySession.remove(sessionId);
             signatureBySession.remove(sessionId);
+            headingBySession.remove(sessionId);
+            requestIdBySession.remove(sessionId);
         }
         if (id != null && notificationManager != null) {
             notificationManager.cancel(TAG, id);
@@ -160,10 +220,7 @@ public final class AgentNotifier {
         if (sessionId == null) sessionId = "";
         final int id;
         boolean unchanged;
-        String signature = kind + "|"
-                + (requestId == null ? "" : requestId) + "|"
-                + (heading == null ? "" : heading) + "|"
-                + (body == null ? "" : body);
+        String signature = signature(kind, requestId, heading, body);
         synchronized (this) {
             Integer existing = idsBySession.get(sessionId);
             if (existing == null) {
@@ -174,25 +231,83 @@ public final class AgentNotifier {
             kindBySession.put(sessionId,
                     kind == AgentAttention.Kind.NEEDS_YOU
                             ? PopKind.NEEDS_YOU : PopKind.DONE);
+            headingBySession.put(sessionId, heading == null ? "" : heading);
+            requestIdBySession.put(sessionId, requestId == null ? "" : requestId);
             unchanged = signature.equals(signatureBySession.get(sessionId));
             signatureBySession.put(sessionId, signature);
         }
         if (unchanged && isActiveAndShowing(id)) return;
         String channelId = kind == AgentAttention.Kind.NEEDS_YOU
                 ? CHANNEL_NEEDS_YOU : CHANNEL_DONE;
+        Notification notification = buildPopNotification(id, sessionId, requestId,
+                channelId, heading, body, false);
+        if (notification == null) return;
+        notificationManager.notify(TAG, id, notification);
+    }
+
+    /**
+     * Silently updates the body of a showing "Done" pop for
+     * {@code sessionId} when the session's semantic title lands after
+     * the prompt finished. Failed pops and other kinds are untouched;
+     * dismissed pops are not resurrected; the notification id and
+     * alert state are preserved.
+     */
+    public void updateDoneTitle(String sessionId, String title) {
+        if (notificationManager == null || sessionId == null
+                || title == null || title.trim().isEmpty()) {
+            return;
+        }
+        AgentAttention.Decision decision = AgentAttention.decide(
+                AgentAttention.Event.FINISHED, null, title, null, false);
+        final int id;
+        final String requestId;
+        String signature = signature(decision.kind, null,
+                decision.heading, decision.body);
+        synchronized (this) {
+            Integer existing = idsBySession.get(sessionId);
+            if (existing == null) return;
+            if (kindBySession.get(sessionId) != PopKind.DONE) return;
+            if (!decision.heading.equals(headingBySession.get(sessionId))) return;
+            if (signature.equals(signatureBySession.get(sessionId))) return;
+            id = existing;
+            requestId = requestIdBySession.get(sessionId);
+            signatureBySession.put(sessionId, signature);
+            headingBySession.put(sessionId, decision.heading);
+        }
+        if (!isActiveAndShowing(id)) return;
+        Notification notification = buildPopNotification(id, sessionId, requestId,
+                CHANNEL_DONE, decision.heading, decision.body, true);
+        if (notification == null) return;
+        notificationManager.notify(TAG, id, notification);
+    }
+
+    private static String signature(AgentAttention.Kind kind, String requestId,
+                                    String heading, String body) {
+        return kind + "|" + (requestId == null ? "" : requestId) + "|"
+                + (heading == null ? "" : heading) + "|"
+                + (body == null ? "" : body);
+    }
+
+    private Notification buildPopNotification(int id, String sessionId,
+                                              String requestId, String channelId,
+                                              String heading, String body,
+                                              boolean silent) {
         Intent launch = launchIntent(context, sessionId, requestId);
         PendingIntent contentIntent = PendingIntent.getActivity(context, id,
                 launch, pendingIntentFlags());
         Notification.Builder builder = NotificationUtils.geNotificationBuilder(
                 context, channelId, Notification.PRIORITY_HIGH,
                 "Samura \u00b7 " + heading, body, body,
-                contentIntent, null, NotificationUtils.NOTIFICATION_MODE_SOUND_AND_VIBRATE);
-        if (builder == null) return;
+                contentIntent, null,
+                silent ? NotificationUtils.NOTIFICATION_MODE_SILENT
+                        : NotificationUtils.NOTIFICATION_MODE_SOUND_AND_VIBRATE);
+        if (builder == null) return null;
         builder.setSmallIcon(R.drawable.ic_service_notification);
         builder.setColor(BRAND_COLOR);
         builder.setAutoCancel(true);
         builder.setGroup(TAG);
-        notificationManager.notify(TAG, id, builder.build());
+        builder.setOnlyAlertOnce(true);
+        return builder.build();
     }
 
     /** Guarded API 23+ check so an unchanged re-post does not re-alert a

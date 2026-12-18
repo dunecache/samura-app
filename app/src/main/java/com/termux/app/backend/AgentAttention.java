@@ -5,7 +5,6 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -16,7 +15,7 @@ import java.util.Map;
  */
 public final class AgentAttention {
 
-    public enum Event { PERMISSION, FINISHED, FAILED, CANCELLED }
+    public enum Event { PERMISSION, QUESTION, FINISHED, FAILED, CANCELLED }
 
     public enum Kind { NEEDS_YOU, DONE, NONE }
 
@@ -52,6 +51,8 @@ public final class AgentAttention {
             case PERMISSION:
                 return new Decision(Kind.NEEDS_YOU, "Needs you",
                         "Allow " + fallback(toolTitle, "tool") + "?");
+            case QUESTION:
+                return new Decision(Kind.NEEDS_YOU, "Needs you", "Answer question");
             case FINISHED:
                 return new Decision(Kind.DONE, "Done",
                         fallback(sessionTitle, "Session") + " finished");
@@ -66,30 +67,16 @@ public final class AgentAttention {
     }
 
     /**
-     * Classifies a prompt finish into the notification event. A
-     * user-initiated cancel wins; otherwise an explicit backend failure
-     * is FAILED, a backend-initiated cancel / non-normal stop reason is
-     * FAILED (worth a pop), and a normal stop reason is FINISHED.
+     * Classifies a typed prompt finish into the notification event. A
+     * user-initiated cancel wins; otherwise a backend success is FINISHED,
+     * while a backend-initiated cancel (a non-user cancel/non-normal stop)
+     * or failure is FAILED (worth a pop).
      */
     public static Event classifyPromptOutcome(boolean userCancelled,
-                                              boolean failedOutcome,
-                                              String stopReason) {
+                                              BackendListener.PromptOutcome outcome) {
         if (userCancelled) return Event.CANCELLED;
-        if (failedOutcome) return Event.FAILED;
-        if (stopReason != null
-                && stopReason.toLowerCase(Locale.ROOT).contains("cancel")) {
-            return Event.FAILED;
-        }
-        return isNormalStopReason(stopReason) ? Event.FINISHED : Event.FAILED;
-    }
-
-    private static boolean isNormalStopReason(String reason) {
-        if (reason == null) return false;
-        String trimmed = reason.trim();
-        if (trimmed.isEmpty()) return false;
-        return trimmed.equalsIgnoreCase("end_turn")
-                || trimmed.equalsIgnoreCase("max_tokens")
-                || trimmed.equalsIgnoreCase("max_turn_requests");
+        if (outcome == BackendListener.PromptOutcome.SUCCESS) return Event.FINISHED;
+        return Event.FAILED;
     }
 
     /** Tool title from a permission request's raw JSON-RPC message:
@@ -104,9 +91,9 @@ public final class AgentAttention {
     /** Tool title from a {@code toolCall} object: title -> name -> "tool". */
     public static String toolTitleFromToolCall(JSONObject toolCall) {
         if (toolCall == null) return "tool";
-        String title = toolCall.optString("title", "");
+        String title = toolCall.isNull("title") ? "" : toolCall.optString("title", "");
         if (title != null && !title.trim().isEmpty()) return title;
-        String name = toolCall.optString("name", "");
+        String name = toolCall.isNull("name") ? "" : toolCall.optString("name", "");
         if (name != null && !name.trim().isEmpty()) return name;
         return "tool";
     }
@@ -133,24 +120,47 @@ public final class AgentAttention {
      */
     public static List<PendingNotice> pendingNotices(
             List<AgentStatus.PendingPermission> snapshots, boolean away) {
+        return pendingNotices(snapshots, null, away);
+    }
+
+    /**
+     * Combined on-pause re-evaluation across pending permissions and form
+     * elicitations; at most one Needs-you notice per session (the most
+     * recent request for that session).
+     */
+    public static List<PendingNotice> pendingNotices(
+            List<AgentStatus.PendingPermission> snapshots,
+            List<AgentStatus.PendingElicitation> elicitations, boolean away) {
         List<PendingNotice> out = new ArrayList<>();
-        if (!away || snapshots == null) return out;
-        Map<String, AgentStatus.PendingPermission> latestBySession =
-                new LinkedHashMap<>();
-        for (AgentStatus.PendingPermission entry : snapshots) {
-            if (entry == null) continue;
-            String sid = entry.sessionId == null ? "" : entry.sessionId;
-            latestBySession.remove(sid);
-            latestBySession.put(sid, entry);
+        if (!away) return out;
+        Map<String, PendingNotice> latestBySession = new LinkedHashMap<>();
+        if (snapshots != null) {
+            for (AgentStatus.PendingPermission entry : snapshots) {
+                if (entry == null) continue;
+                String sid = entry.sessionId == null ? "" : entry.sessionId;
+                if (sid.isEmpty()) continue;
+                Decision decision = decide(Event.PERMISSION, entry.toolTitle,
+                        null, null, false);
+                if (decision.kind == Kind.NONE) continue;
+                latestBySession.remove(sid);
+                latestBySession.put(sid,
+                        new PendingNotice(sid, entry.requestId, decision));
+            }
         }
-        for (AgentStatus.PendingPermission entry : latestBySession.values()) {
-            String sid = entry.sessionId == null ? "" : entry.sessionId;
-            if (sid.isEmpty()) continue;
-            Decision decision = decide(Event.PERMISSION, entry.toolTitle,
-                    null, null, false);
-            if (decision.kind == Kind.NONE) continue;
-            out.add(new PendingNotice(sid, entry.requestId, decision));
+        if (elicitations != null) {
+            for (AgentStatus.PendingElicitation entry : elicitations) {
+                if (entry == null) continue;
+                String sid = entry.sessionId == null ? "" : entry.sessionId;
+                if (sid.isEmpty()) continue;
+                Decision decision = decide(Event.QUESTION, entry.title,
+                        null, null, false);
+                if (decision.kind == Kind.NONE) continue;
+                latestBySession.remove(sid);
+                latestBySession.put(sid,
+                        new PendingNotice(sid, entry.requestId, decision));
+            }
         }
+        out.addAll(latestBySession.values());
         return out;
     }
 

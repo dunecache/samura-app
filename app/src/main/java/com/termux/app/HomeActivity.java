@@ -43,6 +43,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -68,6 +69,7 @@ import com.termux.app.home.BodyTap;
 import com.termux.app.home.BottomStick;
 import com.termux.app.home.CloseConfirm;
 import com.termux.app.home.ConfigChips;
+import com.termux.app.home.ElicitationForm;
 import com.termux.app.home.MarkdownListMarker;
 import com.termux.app.home.MarkdownParser;
 import com.termux.app.home.ModelPicker;
@@ -83,6 +85,7 @@ import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TaskCard;
 import com.termux.app.home.TimelineReducer;
+import com.termux.app.home.UiIcons;
 import com.termux.app.home.TokenCounts;
 import com.termux.app.home.ToolCollapse;
 import com.termux.app.home.WriteCollapse;
@@ -155,6 +158,28 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         PendingPermission(String requestId) { this.requestId = requestId; }
     }
 
+    private static final class PendingElicitation {
+        final String requestId;
+        View cardView;
+        boolean answered;
+        PendingElicitation(String requestId) { this.requestId = requestId; }
+    }
+
+    private static final class ElicitationOptionRow {
+        final String value;
+        final LinearLayout row;
+        final TextView title;
+        final TextView description;
+
+        ElicitationOptionRow(String value, LinearLayout row, TextView title,
+                             TextView description) {
+            this.value = value;
+            this.row = row;
+            this.title = title;
+            this.description = description;
+        }
+    }
+
     // Markdown child view types for agent rows (#28): pooled per
     // segment index inside the agent column, reused across renders
     // of the same item when the segment kind at that index is
@@ -190,7 +215,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         final List<MarkdownChild> markdownChildren = new ArrayList<>();
         // THOUGHT / shell fold / collapsed write summary (#29).
         TextView labelView;
-        TextView chevronView;
+        ImageView chevronView;
         TextView bodyView;
         // TOOL.
         StepDotView dotView;
@@ -214,7 +239,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // the agent markdown fields above for subagent output).
         View taskSummaryRow;
         TextView taskLabelView;
-        TextView taskChevronView;
+        ImageView taskChevronView;
         String taskSummaryText;
         // Generic tool-card summary row (collapsed by default): same
         // one-line chrome as the live task cards above, with its own
@@ -222,7 +247,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // holder.
         View toolSummaryRow;
         TextView toolLabelView;
-        TextView toolChevronView;
+        ImageView toolChevronView;
         String toolSummaryText;
         TimelineReducer.Item markdownOwner;
         // ERROR (#error-display): dedicated fields so the pooled-
@@ -235,7 +260,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView errorRetryButton;
         TextView errorSwitchButton;
         TextView errorTerminalButton;
-        TextView errorDetailsToggle;
+        View errorDetailsToggle;
+        ImageView errorDetailsChevron;
         // Expanded-body tap record (#30): raw down/up of the
         // in-flight gesture on this holder's body views, fed to
         // BodyTap.isTap by the click handler. Written by a
@@ -260,7 +286,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private static final class EarlierFoldHolder {
         View root;
         TextView labelView;
-        TextView chevronView;
+        ImageView chevronView;
         LinearLayout expandedView;
     }
 
@@ -283,6 +309,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private final Set<String> mExpandedThoughts = new HashSet<>();
     private final List<PendingPermission> mPendingPermissions = new ArrayList<>();
     private final PendingPermissions mPermissionIds = new PendingPermissions();
+    private final List<PendingElicitation> mPendingElicitations = new ArrayList<>();
+    private final PendingPermissions mElicitationIds = new PendingPermissions();
 
     private TermuxService mService;
     private boolean mServiceBindRequested;
@@ -370,7 +398,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private TextView mContinueButton;
     private boolean mTickerRunning;
 
-    private TextView mSessionsButton;
+    private ImageView mSessionsButton;
     private TextView mTitleText;
     private TextView mStatusText;
     private RingView mRing;
@@ -401,7 +429,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private HorizontalScrollView mSlashScroll;
     private LinearLayout mSlashRow;
     private EditText mInput;
-    private TextView mSendButton;
+    private ImageView mSendButton;
     private TextView mModeChip;
     private TextView mModelChip;
     private TextView mEffortChip;
@@ -682,6 +710,20 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
         }
 
+        @Override public void onElicitationRequest(final String requestId, String sessionId,
+                                                   final JSONObject schema,
+                                                   final JSONObject raw) {
+            final String elicitationSessionId = sessionId;
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    if (mActiveSessionId != null && elicitationSessionId != null
+                            && !elicitationSessionId.isEmpty()
+                            && !elicitationSessionId.equals(mActiveSessionId)) return;
+                    addElicitationCard(requestId, raw);
+                }
+            });
+        }
+
         @Override public void onConfigChanged(final String configSessionId,
                                               final List<ConfigOptionInfo> options) {
             mMainHandler.post(new Runnable() {
@@ -782,21 +824,27 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
 
         @Override public void onPromptFinished(final String sessionId, String stopReasonOrError) {
+            onPromptFinished(sessionId, stopReasonOrError,
+                    BackendListener.PromptOutcome.SUCCESS);
+        }
+
+        @Override public void onPromptFinished(final String sessionId, String stopReasonOrError,
+                                               final BackendListener.PromptOutcome outcome) {
             final String reason = stopReasonOrError;
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
                     if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
                         mInFlight = false;
-                        boolean cancelled = reason != null
-                            && reason.toLowerCase().contains("cancel");
+                        boolean cancelled = outcome == BackendListener.PromptOutcome.CANCELLED;
                         mStopped = cancelled;
                         mReducer.onPromptFinished(cancelled);
-                        boolean errorFinish = reason != null && !cancelled
-                            && !PromptError.isNormalStopReason(reason)
+                        boolean errorFinish = outcome == BackendListener.PromptOutcome.FAILED
                             && sessionId != null && sessionId.equals(mActiveSessionId);
                         if (errorFinish) {
-                            String raw = reason.startsWith("prompt error: ")
-                                ? reason.substring("prompt error: ".length()) : reason;
+                            String raw = reason == null ? "" : reason;
+                            if (raw.startsWith("prompt error: ")) {
+                                raw = raw.substring("prompt error: ".length());
+                            }
                             PromptError.Kind kind = PromptError.classify(raw);
                             mReducer.appendPromptError(kind, PromptError.clean(raw), raw, mLastSentText);
                             mLastStatus = "";
@@ -851,7 +899,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mFooter = findViewById(R.id.home_footer);
         mToast = findViewById(R.id.home_toast);
 
-        mSessionsButton.setText("\u2261");
+        UiIcons.tint(mSessionsButton, mInkColor);
+        UiIcons.tint(mSendButton, mBgColor);
         mTitleText.setTypeface(MEDIUM);
         mRingText.setTypeface(MEDIUM);
         mSessionHeading.setTypeface(MEDIUM);
@@ -894,6 +943,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 mScrollChangedListener);
         if (mJumpToLatestPill != null) {
             styleActionPill(mJumpToLatestPill);
+            UiIcons.attachLeading(mJumpToLatestPill, R.drawable.ic_arrow_down, mInkColor, 6);
             mJumpToLatestPill.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { onJumpToLatestClicked(); }
             });
@@ -969,6 +1019,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mMainHandler.removeCallbacks(mAwayRunnable);
         tryRegisterListener();
         pushUiStateToService();
+        if (mService != null && !isChangingConfigurations()) {
+            mService.acknowledgeAgentStatus();
+        }
         updateTickerState();
         updateConfigChips();
     }
@@ -1033,6 +1086,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mChipRefreshAttempts = 0;
         mService.getProvisioningState().subscribe(mProvisioningListener);
         pushUiStateToService();
+        if (mResumed && !isChangingConfigurations()) {
+            mService.acknowledgeAgentStatus();
+        }
         tryRegisterListener();
         updateConfigChips();
         handleSessionOnConnect();
@@ -1074,6 +1130,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // for this driver; re-present them from the backend snapshot
         // (deduped by requestId in addPermissionCard).
         presentPendingPermissionSnapshots();
+        presentPendingElicitationSnapshots();
     }
 
     private void refreshActiveProjectFromService() {
@@ -1146,6 +1203,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             mService.acknowledgeAgentStatus();
             mService.setAgentUiSession(target);
             presentPendingPermissionSnapshots();
+            presentPendingElicitationSnapshots();
             return;
         }
         if (!isKnownSession(target)) {
@@ -1282,7 +1340,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mInput.setEnabled(hasSession && !mInFlight);
         mSendButton.setEnabled(hasSession);
         mSendButton.setAlpha(hasSession ? 1f : 0.4f);
-        mSendButton.setText(mInFlight ? "\u25a0" : "\u2191");
+        mSendButton.setImageResource(
+                mInFlight ? R.drawable.ic_stop : R.drawable.ic_send);
         mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
         updateContinueRowState();
         updateConfigChips();
@@ -1522,7 +1581,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // In-app provider connect entry, pinned under the model
             // list: opens the provider search sheet instead of
             // switching a model.
-            TextView addProvider = makeText("+  Add provider", 14f, mMuteColor);
+            TextView addProvider = makeText("Add provider", 14f, mMuteColor);
+            UiIcons.attachLeading(addProvider, R.drawable.ic_plus, mMuteColor, 10);
             addProvider.setGravity(Gravity.CENTER_VERTICAL);
             addProvider.setMinimumHeight(dp(44));
             addProvider.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -1857,14 +1917,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // #44 pin affordance: trailing >=44dp toggle. A clickable
             // child consumes its own taps, so the row's switch listener
             // never fires from a pin toggle.
-            TextView pinButton = makeText("\u2606", 16f, mMuteColor);
-            pinButton.setGravity(Gravity.CENTER);
-            pinButton.setMinimumWidth(dp(44));
-            pinButton.setMinimumHeight(dp(44));
+            ImageView pinButton = UiIcons.make(HomeActivity.this, R.drawable.ic_pin, mMuteColor);
             pinButton.setClickable(true);
             pinButton.setFocusable(true);
             LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(44), dp(44));
             pinParams.setMargins(dp(8), 0, 0, 0);
             pinButton.setLayoutParams(pinParams);
             row.addView(pinButton);
@@ -1909,8 +1966,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
             if (selectable) {
                 final boolean pinned = pinnedIds.contains(valueOption.value);
-                rowHolder.pinButton.setText(pinned ? "\u2605" : "\u2606");
-                rowHolder.pinButton.setTextColor(pinned ? mLeafColor : mMuteColor);
+                rowHolder.pinButton.setImageResource(pinned
+                    ? R.drawable.ic_pin_filled : R.drawable.ic_pin);
+                UiIcons.tint(rowHolder.pinButton, pinned ? mLeafColor : mMuteColor);
                 rowHolder.pinButton.setContentDescription(
                         (pinned ? "Unpin " : "Pin ") + valueOption.label);
                 rowHolder.pinButton.setVisibility(View.VISIBLE);
@@ -1941,10 +1999,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             final View dot;
             final TextView label;
             final TextView valueView;
-            final TextView pinButton;
+            final ImageView pinButton;
 
             ModelRowHolder(LinearLayout row, View dot, TextView label,
-                           TextView valueView, TextView pinButton) {
+                           TextView valueView, ImageView pinButton) {
                 super(row);
                 this.row = row;
                 this.dot = dot;
@@ -2261,7 +2319,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         EarlierFoldHolder fold = mEarlierFold;
         setTextIfChanged(fold.labelView, "Earlier: " + earlier.size() + " updates");
         fold.expandedView.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
-        setTextIfChanged(fold.chevronView, mEarlierExpanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(fold.chevronView, mEarlierExpanded);
         reconcileSlots(fold.expandedView, buildSlots(earlier), mEarlierViews, 0, !hasLive);
         // Move only when misplaced: detach/attach would restart dots.
         if (fold.root.getParent() != mTimelineContainer
@@ -2294,8 +2352,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         summary.addView(fold.labelView);
 
-        fold.chevronView = makeText("\u203a", 18f, mMuteColor);
-        fold.chevronView.setGravity(Gravity.CENTER);
+        fold.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         fold.chevronView.setMinimumWidth(dp(44));
         fold.chevronView.setMinimumHeight(dp(44));
         summary.addView(fold.chevronView);
@@ -2314,7 +2371,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 mEarlierExpanded = !mEarlierExpanded;
                 fold.expandedView.setVisibility(
                     mEarlierExpanded ? View.VISIBLE : View.GONE);
-                fold.chevronView.setText(mEarlierExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(fold.chevronView, mEarlierExpanded);
             }
         });
         return fold;
@@ -2445,8 +2502,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         summary.addView(holder.labelView);
 
         final String key = shellKey(slot.items.get(0));
-        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.chevronView.setMinimumWidth(dp(44));
         holder.chevronView.setMinimumHeight(dp(44));
         summary.addView(holder.chevronView);
@@ -2472,7 +2528,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mExpandedShells.remove(key);
                 }
                 holder.bodyView.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
-                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
         return holder;
@@ -2492,7 +2548,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         setTextIfChanged(holder.bodyView, lines.toString());
         boolean expanded = mExpandedShells.contains(shellKey(slot.items.get(0)));
         holder.bodyView.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
     private ItemViewHolder createHolder(Slot slot) {
@@ -3059,8 +3115,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         summary.addView(holder.labelView);
 
-        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.chevronView.setMinimumWidth(dp(44));
         holder.chevronView.setMinimumHeight(dp(44));
         summary.addView(holder.chevronView);
@@ -3089,7 +3144,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mExpandedThoughts.remove(key);
                 }
                 holder.bodyView.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
-                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
         return holder;
@@ -3101,7 +3156,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         setTextIfChanged(holder.bodyView, mReducer.displayBody(item));
         boolean expanded = mExpandedThoughts.contains(thoughtKey(item));
         holder.bodyView.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
     private String thoughtLabel(TimelineReducer.Item item, long nowMs) {
@@ -3126,6 +3181,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.root = column;
 
         holder.errorLabelView = makeText("", 14f, mClayColor);
+        UiIcons.attachLeading(holder.errorLabelView, R.drawable.ic_dot, mClayColor, 6);
         holder.errorLabelView.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         column.addView(holder.errorLabelView);
@@ -3211,13 +3267,23 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         actions.setVisibility(View.GONE);
         column.addView(actions);
 
-        holder.errorDetailsToggle = makeText("Details \u203a", 14f, mMuteColor);
-        holder.errorDetailsToggle.setGravity(Gravity.CENTER_VERTICAL);
-        holder.errorDetailsToggle.setMinimumHeight(dp(44));
-        holder.errorDetailsToggle.setClickable(true);
-        holder.errorDetailsToggle.setFocusable(true);
-        holder.errorDetailsToggle.setVisibility(View.GONE);
-        holder.errorDetailsToggle.setOnClickListener(new View.OnClickListener() {
+        LinearLayout detailsToggle = new LinearLayout(this);
+        detailsToggle.setOrientation(LinearLayout.HORIZONTAL);
+        detailsToggle.setGravity(Gravity.CENTER_VERTICAL);
+        detailsToggle.setMinimumHeight(dp(44));
+        detailsToggle.setClickable(true);
+        detailsToggle.setFocusable(true);
+        detailsToggle.setVisibility(View.GONE);
+        TextView detailsLabel = makeText("Details", 14f, mMuteColor);
+        detailsLabel.setGravity(Gravity.CENTER_VERTICAL);
+        detailsLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        detailsToggle.addView(detailsLabel);
+        ImageView detailsChevron = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
+        detailsChevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        detailsToggle.addView(detailsChevron);
+        holder.errorDetailsToggle = detailsToggle;
+        holder.errorDetailsChevron = detailsChevron;
+        detailsToggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 TimelineReducer.Item current = holder.item;
                 if (current == null || current.id == null || current.id.isEmpty()) return;
@@ -3250,7 +3316,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.item = item;
         PromptError.Kind kind = item == null ? null : item.errorKind;
         String label = PromptError.label(kind);
-        setTextIfChanged(holder.errorLabelView, "\u25cf " + label);
+        setTextIfChanged(holder.errorLabelView, label);
         holder.errorLabelView.setVisibility(View.VISIBLE);
 
         String body = item == null ? "" : nullToEmpty(item.body);
@@ -3307,7 +3373,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.errorDetailView.setVisibility(
             showDetails && expanded ? View.VISIBLE : View.GONE);
         holder.errorDetailsToggle.setVisibility(showDetails ? View.VISIBLE : View.GONE);
-        holder.errorDetailsToggle.setText(expanded ? "Details \u2304" : "Details \u203a");
+        holder.errorDetailsToggle.setContentDescription(
+            expanded ? "Details, expanded" : "Details, collapsed");
+        UiIcons.setExpanded(holder.errorDetailsChevron, expanded);
         holder.errorDetailsToggle.setEnabled(showDetails);
         holder.errorDetailsToggle.setAlpha(showDetails ? 1f : 0.4f);
     }
@@ -3396,8 +3464,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         writeSummary.addView(holder.labelView);
 
-        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.chevronView.setMinimumWidth(dp(44));
         holder.chevronView.setMinimumHeight(dp(44));
         writeSummary.addView(holder.chevronView);
@@ -3419,7 +3486,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     && !nullToEmpty(current.body).isEmpty() ? View.VISIBLE : View.GONE);
                 holder.detailView.setVisibility(nowExpanded
                     && !nullToEmpty(current.detail).isEmpty() ? View.VISIBLE : View.GONE);
-                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
 
@@ -3444,8 +3511,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         taskSummary.addView(holder.taskLabelView);
 
-        holder.taskChevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.taskChevronView.setGravity(Gravity.CENTER);
+        holder.taskChevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.taskChevronView.setMinimumWidth(dp(44));
         holder.taskChevronView.setMinimumHeight(dp(44));
         taskSummary.addView(holder.taskChevronView);
@@ -3464,8 +3530,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 // following, so a tap never force-scrolls). Body
                 // taps (#30) share this latch via BodyTap.toggle.
                 applyTaskExpandedVisibility(holder, current, nowExpanded);
-                setTextIfChanged(holder.taskChevronView,
-                    nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.taskChevronView, nowExpanded);
             }
         });
 
@@ -3490,8 +3555,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         toolSummary.addView(holder.toolLabelView);
 
-        holder.toolChevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.toolChevronView.setGravity(Gravity.CENTER);
+        holder.toolChevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.toolChevronView.setMinimumWidth(dp(44));
         holder.toolChevronView.setMinimumHeight(dp(44));
         toolSummary.addView(holder.toolChevronView);
@@ -3506,8 +3570,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 String key = actionRowKey(current);
                 boolean nowExpanded = BodyTap.toggle(mExpandedTools, key);
                 applyToolExpandedVisibility(holder, current, nowExpanded);
-                setTextIfChanged(holder.toolChevronView,
-                    nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.toolChevronView, nowExpanded);
             }
         });
 
@@ -3708,7 +3771,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             holder.labelView.setText(sb);
             holder.writeSummaryText = plain;
         }
-        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
     /** Expanded-body visibility for a task card (#35): shell tasks
@@ -3923,14 +3986,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         BodyTap.toggle(latch, key);
         if (taskItem) {
             applyTaskExpandedVisibility(holder, current, false);
-            setTextIfChanged(holder.taskChevronView, "\u203a");
+            UiIcons.setExpanded(holder.taskChevronView, false);
         } else if (toolItem) {
             applyToolExpandedVisibility(holder, current, false);
-            setTextIfChanged(holder.toolChevronView, "\u203a");
+            UiIcons.setExpanded(holder.toolChevronView, false);
         } else {
             holder.bodyView.setVisibility(View.GONE);
             holder.detailView.setVisibility(View.GONE);
-            holder.chevronView.setText("\u203a");
+            UiIcons.setExpanded(holder.chevronView, false);
         }
     }
 
@@ -3996,7 +4059,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         boolean expanded = TaskCard.isExpanded(item,
             mExpandedTasks.contains(actionRowKey(item)));
-        setTextIfChanged(holder.taskChevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.taskChevronView, expanded);
         String description = plain + (expanded
             ? ". Expanded. Tap to collapse." : ". Tap to expand.");
         CharSequence currentDescription =
@@ -4039,7 +4102,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         boolean expanded = ToolCollapse.isExpanded(item,
             mExpandedTools.contains(actionRowKey(item)));
-        setTextIfChanged(holder.toolChevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.toolChevronView, expanded);
         String description = plain + (expanded
             ? ". Expanded. Tap to collapse." : ". Tap to expand.");
         CharSequence currentDescription =
@@ -4283,7 +4346,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         pending.cardView = card;
         mPendingPermissions.add(pending);
         mPermissionContainer.addView(card);
-        mPermissionContainer.setVisibility(View.VISIBLE);
+        updatePermissionContainerVisibility();
     }
 
     private void removePermissionCard(PendingPermission pending) {
@@ -4291,15 +4354,483 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (pending.cardView != null && pending.cardView.getParent() == mPermissionContainer) {
             mPermissionContainer.removeView(pending.cardView);
         }
-        mPermissionContainer.setVisibility(
-            mPendingPermissions.isEmpty() ? View.GONE : View.VISIBLE);
+        updatePermissionContainerVisibility();
     }
 
     private void clearPermissionCards() {
         mPermissionIds.clear();
+        for (PendingPermission pending : mPendingPermissions) {
+            if (pending.cardView != null
+                    && pending.cardView.getParent() == mPermissionContainer) {
+                mPermissionContainer.removeView(pending.cardView);
+            }
+        }
         mPendingPermissions.clear();
-        mPermissionContainer.removeAllViews();
-        mPermissionContainer.setVisibility(View.GONE);
+        updatePermissionContainerVisibility();
+    }
+
+    private void updatePermissionContainerVisibility() {
+        if (mPermissionContainer == null) return;
+        mPermissionContainer.setVisibility(
+            mPendingPermissions.isEmpty() && mPendingElicitations.isEmpty()
+                ? View.GONE : View.VISIBLE);
+    }
+
+    private void presentPendingElicitationSnapshots() {
+        if (mService == null) return;
+        List<JSONObject> snapshots = mService.getSamuraPendingElicitationSnapshots();
+        if (snapshots == null) return;
+        for (JSONObject snap : snapshots) {
+            if (snap == null) continue;
+            String requestId = snap.optString("requestId", "");
+            if (requestId.isEmpty()) continue;
+            String sessionId = snap.optString("sessionId", "");
+            if (mActiveSessionId != null && !sessionId.isEmpty()
+                    && !sessionId.equals(mActiveSessionId)) continue;
+            try {
+                JSONObject params = new JSONObject();
+                params.put("sessionId", sessionId);
+                String toolCallId = snap.optString("toolCallId", "");
+                if (!toolCallId.isEmpty()) params.put("toolCallId", toolCallId);
+                String message = snap.optString("message", "");
+                if (!message.isEmpty()) params.put("message", message);
+                JSONObject schema = snap.optJSONObject("requestedSchema");
+                if (schema != null) params.put("requestedSchema", schema);
+                JSONObject raw = new JSONObject();
+                raw.put("params", params);
+                addElicitationCard(requestId, raw);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void addElicitationCard(final String requestId, JSONObject raw) {
+        if (requestId == null) return;
+        if (!mElicitationIds.admit(requestId)) return;
+        JSONObject params = raw == null ? null : raw.optJSONObject("params");
+        JSONObject schema = params == null ? null : params.optJSONObject("requestedSchema");
+        String message = params == null ? "" : params.optString("message", "");
+        if (message == null || message.trim().isEmpty()) message = "Question";
+        final ElicitationForm.Form form = ElicitationForm.parse(schema);
+        final ElicitationForm.Answer answer = new ElicitationForm.Answer();
+
+        final PendingElicitation pending = new PendingElicitation(requestId);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(ContextCompat.getDrawable(this, R.drawable.home_card_background));
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardParams.setMargins(0, 0, 0, dp(10));
+        card.setLayoutParams(cardParams);
+
+        TextView titleView = makeText(message, 15f, mInkColor);
+        titleView.setTypeface(MEDIUM);
+        card.addView(titleView);
+
+        if (form.isEmpty()) {
+            TextView empty = makeText("No questions provided", 13.5f, mMuteColor);
+            empty.setLayoutParams(marginParams(0, 8, 0, 0));
+            card.addView(empty);
+        } else {
+            for (ElicitationForm.Field field : form.fields()) {
+                card.addView(buildElicitationField(field, answer));
+            }
+        }
+
+        final TextView errorView = makeText("", 12.5f, mBadColor);
+        errorView.setVisibility(View.GONE);
+        errorView.setLayoutParams(marginParams(0, 10, 0, 0));
+        card.addView(errorView);
+
+        LinearLayout buttonsRow = new LinearLayout(this);
+        buttonsRow.setOrientation(LinearLayout.HORIZONTAL);
+        buttonsRow.setLayoutParams(marginParams(0, 12, 0, 0));
+
+        TextView cancelButton = makeText("Cancel", 14f, mInkColor);
+        cancelButton.setTypeface(MEDIUM);
+        cancelButton.setGravity(Gravity.CENTER);
+        cancelButton.setMinimumHeight(dp(44));
+        cancelButton.setBackground(pillDrawable());
+        cancelButton.setClickable(true);
+        cancelButton.setFocusable(true);
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cancelParams.setMargins(dp(4), 0, dp(4), 0);
+        cancelButton.setLayoutParams(cancelParams);
+        cancelButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (pending.answered) return;
+                pending.answered = true;
+                if (!mElicitationIds.claim(pending.requestId)) return;
+                removeElicitationCard(pending);
+                if (mService != null) {
+                    mService.samuraAnswerElicitation(pending.requestId, false, null);
+                }
+            }
+        });
+        buttonsRow.addView(cancelButton);
+
+        TextView answerButton = makeText("Answer", 14f, mInkColor);
+        answerButton.setTypeface(MEDIUM);
+        answerButton.setGravity(Gravity.CENTER);
+        answerButton.setMinimumHeight(dp(44));
+        answerButton.setBackground(pillDrawable());
+        answerButton.setClickable(true);
+        answerButton.setFocusable(true);
+        LinearLayout.LayoutParams answerParams = new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        answerParams.setMargins(dp(4), 0, dp(4), 0);
+        answerButton.setLayoutParams(answerParams);
+        answerButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (pending.answered) return;
+                String error = ElicitationForm.validationError(form, answer);
+                if (error != null) {
+                    errorView.setText(error);
+                    errorView.setVisibility(View.VISIBLE);
+                    return;
+                }
+                JSONObject content = ElicitationForm.toContent(form, answer);
+                pending.answered = true;
+                if (!mElicitationIds.claim(pending.requestId)) return;
+                removeElicitationCard(pending);
+                if (mService != null) {
+                    mService.samuraAnswerElicitation(pending.requestId, true, content);
+                }
+            }
+        });
+        buttonsRow.addView(answerButton);
+        card.addView(buttonsRow);
+
+        pending.cardView = card;
+        mPendingElicitations.add(pending);
+        mPermissionContainer.addView(card);
+        updatePermissionContainerVisibility();
+    }
+
+    private void removeElicitationCard(PendingElicitation pending) {
+        mPendingElicitations.remove(pending);
+        if (pending.cardView != null
+                && pending.cardView.getParent() == mPermissionContainer) {
+            mPermissionContainer.removeView(pending.cardView);
+        }
+        updatePermissionContainerVisibility();
+    }
+
+    private void clearElicitationCards() {
+        mElicitationIds.clear();
+        for (PendingElicitation pending : mPendingElicitations) {
+            if (pending.cardView != null
+                    && pending.cardView.getParent() == mPermissionContainer) {
+                mPermissionContainer.removeView(pending.cardView);
+            }
+        }
+        mPendingElicitations.clear();
+        updatePermissionContainerVisibility();
+    }
+
+    private LinearLayout.LayoutParams marginParams(int left, int top, int right, int bottom) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(dp(left), dp(top), dp(right), dp(bottom));
+        return params;
+    }
+
+    private Drawable selectableRowDrawable(boolean selected) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setCornerRadius(dp(12));
+        drawable.setColor(selected ? mLeafColor : mBgColor);
+        drawable.setStroke(dp(1), selected ? mLeafColor : mLineColor);
+        return drawable;
+    }
+
+    private void styleElicitationOption(ElicitationOptionRow row, boolean selected) {
+        row.row.setBackground(selectableRowDrawable(selected));
+        row.title.setTextColor(selected ? mBgColor : mInkColor);
+        if (row.description != null) {
+            row.description.setTextColor(selected ? mBgColor : mMuteColor);
+        }
+    }
+
+    private EditText makeElicitationInput(String hint, int inputType) {
+        EditText input = new EditText(this);
+        if (inputType != 0) input.setInputType(inputType);
+        input.setSingleLine(true);
+        input.setTextSize(14f);
+        input.setHint(hint);
+        input.setTextColor(mInkColor);
+        input.setHintTextColor(mMuteColor);
+        input.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setMinimumHeight(dp(44));
+        return input;
+    }
+
+    private LinearLayout buildElicitationField(final ElicitationForm.Field field,
+                                               final ElicitationForm.Answer answer) {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setLayoutParams(marginParams(0, 12, 0, 0));
+
+        String title = field.title;
+        if (field.required) title = title + " *";
+        TextView titleView = makeText(title, 13.5f, mInkColor);
+        titleView.setTypeface(MEDIUM);
+        container.addView(titleView);
+
+        if (field.description != null && !field.description.trim().isEmpty()) {
+            TextView descView = makeText(field.description, 12f, mMuteColor);
+            descView.setLayoutParams(marginParams(0, 2, 0, 0));
+            container.addView(descView);
+        }
+
+        if (ElicitationForm.TYPE_SELECT.equals(field.type)) {
+            final String[] selected = new String[] {null};
+            final String[] initialCustom = new String[] {null};
+            if (field.hasDefault && field.defaultValue != null) {
+                String dv = String.valueOf(field.defaultValue);
+                boolean matches = false;
+                for (ElicitationForm.Option option : field.options) {
+                    if (option.value.equals(dv)) { matches = true; break; }
+                }
+                if (matches) {
+                    selected[0] = dv;
+                    answer.setSelection(field.key, dv);
+                } else if (field.custom) {
+                    initialCustom[0] = dv;
+                    answer.setCustom(field.key, dv);
+                }
+            }
+            final List<ElicitationOptionRow> optionRows = new ArrayList<>();
+            final Runnable refreshOptions = new Runnable() {
+                @Override public void run() {
+                    for (ElicitationOptionRow row : optionRows) {
+                        styleElicitationOption(row, row.value.equals(selected[0]));
+                    }
+                }
+            };
+            final EditText customInput = field.custom
+                    ? makeElicitationInput(field.customTitle, EditorInfo.TYPE_CLASS_TEXT)
+                    : null;
+            for (ElicitationForm.Option option : field.options) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(12), dp(10), dp(12), dp(10));
+                row.setMinimumHeight(dp(44));
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setLayoutParams(marginParams(0, 6, 0, 0));
+                TextView optionTitle = makeText(option.title, 13.5f, mInkColor);
+                optionTitle.setTypeface(MEDIUM);
+                row.addView(optionTitle);
+                TextView optionDesc = null;
+                if (option.description != null && !option.description.isEmpty()) {
+                    optionDesc = makeText(option.description, 11.5f, mMuteColor);
+                    row.addView(optionDesc);
+                }
+                final ElicitationOptionRow optRow =
+                        new ElicitationOptionRow(option.value, row, optionTitle, optionDesc);
+                optionRows.add(optRow);
+                final String value = option.value;
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        selected[0] = value;
+                        answer.setSelection(field.key, value);
+                        if (customInput != null) {
+                            customInput.setText("");
+                            answer.setCustom(field.key, "");
+                        }
+                        refreshOptions.run();
+                    }
+                });
+                container.addView(row);
+            }
+            if (customInput != null) {
+                if (initialCustom[0] != null) customInput.setText(initialCustom[0]);
+                customInput.setLayoutParams(marginParams(0, 8, 0, 0));
+                customInput.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start,
+                                                            int count, int after) { }
+                    @Override public void onTextChanged(CharSequence s, int start,
+                                                        int before, int count) { }
+                    @Override public void afterTextChanged(Editable s) {
+                        String value = s == null ? "" : s.toString();
+                        answer.setCustom(field.key, value);
+                        if (!value.trim().isEmpty()) {
+                            selected[0] = null;
+                            answer.clearSelection(field.key);
+                            refreshOptions.run();
+                        }
+                    }
+                });
+                container.addView(customInput);
+            }
+            refreshOptions.run();
+        } else if (ElicitationForm.TYPE_MULTISELECT.equals(field.type)) {
+            final Set<String> selectedValues = new LinkedHashSet<>();
+            if (field.hasDefault && field.defaultValue instanceof List) {
+                for (Object v : (List<?>) field.defaultValue) {
+                    if (v != null) selectedValues.add(String.valueOf(v));
+                }
+                answer.setMulti(field.key, selectedValues);
+            }
+            final List<ElicitationOptionRow> optionRows = new ArrayList<>();
+            final Runnable refreshOptions = new Runnable() {
+                @Override public void run() {
+                    for (ElicitationOptionRow row : optionRows) {
+                        styleElicitationOption(row, selectedValues.contains(row.value));
+                    }
+                }
+            };
+            for (ElicitationForm.Option option : field.options) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(12), dp(10), dp(12), dp(10));
+                row.setMinimumHeight(dp(44));
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setLayoutParams(marginParams(0, 6, 0, 0));
+                TextView optionTitle = makeText(option.title, 13.5f, mInkColor);
+                optionTitle.setTypeface(MEDIUM);
+                row.addView(optionTitle);
+                TextView optionDesc = null;
+                if (option.description != null && !option.description.isEmpty()) {
+                    optionDesc = makeText(option.description, 11.5f, mMuteColor);
+                    row.addView(optionDesc);
+                }
+                final ElicitationOptionRow optRow =
+                        new ElicitationOptionRow(option.value, row, optionTitle, optionDesc);
+                optionRows.add(optRow);
+                final String value = option.value;
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (!selectedValues.remove(value)) selectedValues.add(value);
+                        answer.setMulti(field.key, selectedValues);
+                        refreshOptions.run();
+                    }
+                });
+                container.addView(row);
+            }
+            if (field.custom) {
+                EditText customInput =
+                        makeElicitationInput(field.customTitle, EditorInfo.TYPE_CLASS_TEXT);
+                customInput.setLayoutParams(marginParams(0, 8, 0, 0));
+                customInput.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start,
+                                                            int count, int after) { }
+                    @Override public void onTextChanged(CharSequence s, int start,
+                                                        int before, int count) { }
+                    @Override public void afterTextChanged(Editable s) {
+                        answer.setCustom(field.key,
+                                s == null ? "" : s.toString());
+                    }
+                });
+                container.addView(customInput);
+            }
+            refreshOptions.run();
+        } else if (ElicitationForm.TYPE_BOOLEAN.equals(field.type)) {
+            final Boolean[] current = new Boolean[] {null};
+            if (field.hasDefault && field.defaultValue instanceof Boolean) {
+                current[0] = (Boolean) field.defaultValue;
+                answer.setBoolean(field.key, current[0].booleanValue());
+            }
+            LinearLayout boolRow = new LinearLayout(this);
+            boolRow.setOrientation(LinearLayout.HORIZONTAL);
+            boolRow.setLayoutParams(marginParams(0, 6, 0, 0));
+            final TextView yes = makeText("Yes", 13.5f, mInkColor);
+            final TextView no = makeText("No", 13.5f, mInkColor);
+            final Runnable refreshBool = new Runnable() {
+                @Override public void run() {
+                    styleBoolOption(yes, current[0] != null && current[0].booleanValue());
+                    styleBoolOption(no, current[0] != null && !current[0].booleanValue());
+                }
+            };
+            styleBoolButton(yes);
+            styleBoolButton(no);
+            LinearLayout.LayoutParams yesParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            yesParams.setMargins(dp(4), 0, dp(4), 0);
+            yes.setLayoutParams(yesParams);
+            LinearLayout.LayoutParams noParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            noParams.setMargins(dp(4), 0, dp(4), 0);
+            no.setLayoutParams(noParams);
+            yes.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    current[0] = Boolean.TRUE;
+                    answer.setBoolean(field.key, true);
+                    refreshBool.run();
+                }
+            });
+            no.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    current[0] = Boolean.FALSE;
+                    answer.setBoolean(field.key, false);
+                    refreshBool.run();
+                }
+            });
+            boolRow.addView(yes);
+            boolRow.addView(no);
+            container.addView(boolRow);
+            refreshBool.run();
+        } else if (ElicitationForm.TYPE_NUMBER.equals(field.type)) {
+            int inputType = EditorInfo.TYPE_CLASS_NUMBER
+                    | EditorInfo.TYPE_NUMBER_FLAG_SIGNED;
+            if (!field.integer) inputType |= EditorInfo.TYPE_NUMBER_FLAG_DECIMAL;
+            final EditText input = makeElicitationInput("Number", inputType);
+            if (field.hasDefault && field.defaultValue != null) {
+                String dv = String.valueOf(field.defaultValue);
+                input.setText(dv);
+                answer.setText(field.key, dv);
+            }
+            input.setLayoutParams(marginParams(0, 6, 0, 0));
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start,
+                                                        int count, int after) { }
+                @Override public void onTextChanged(CharSequence s, int start,
+                                                    int before, int count) { }
+                @Override public void afterTextChanged(Editable s) {
+                    answer.setText(field.key, s == null ? "" : s.toString());
+                }
+            });
+            container.addView(input);
+        } else {
+            final EditText input = makeElicitationInput("Type your answer",
+                    EditorInfo.TYPE_CLASS_TEXT);
+            if (field.hasDefault && field.defaultValue != null) {
+                String dv = String.valueOf(field.defaultValue);
+                input.setText(dv);
+                answer.setText(field.key, dv);
+            }
+            input.setLayoutParams(marginParams(0, 6, 0, 0));
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start,
+                                                        int count, int after) { }
+                @Override public void onTextChanged(CharSequence s, int start,
+                                                    int before, int count) { }
+                @Override public void afterTextChanged(Editable s) {
+                    answer.setText(field.key, s == null ? "" : s.toString());
+                }
+            });
+            container.addView(input);
+        }
+        return container;
+    }
+
+    private void styleBoolButton(TextView button) {
+        button.setTypeface(MEDIUM);
+        button.setGravity(Gravity.CENTER);
+        button.setMinimumHeight(dp(44));
+        button.setClickable(true);
+        button.setFocusable(true);
+    }
+
+    private void styleBoolOption(TextView button, boolean selected) {
+        button.setBackground(selectableRowDrawable(selected));
+        button.setTextColor(selected ? mBgColor : mInkColor);
     }
 
     private static String permissionDetail(JSONObject toolCall) {
@@ -4578,7 +5109,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
 
         // #32: create affordance — same flow, sandboxed to app home.
-        TextView newProject = makeText("+  New project", 14f, mMuteColor);
+        TextView newProject = makeText("New project", 14f, mMuteColor);
+        UiIcons.attachLeading(newProject, R.drawable.ic_plus, mMuteColor, 10);
         newProject.setGravity(Gravity.CENTER_VERTICAL);
         newProject.setMinimumHeight(dp(58));
         newProject.setPadding(dp(32), dp(8), dp(12), dp(8));
@@ -5174,6 +5706,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mReducer.setLoadMode(true);
         if (mService != null) mService.samuraLoadSession(sessionId);
         presentPendingPermissionSnapshots();
+        presentPendingElicitationSnapshots();
     }
 
     private void startNewSessionFromSheet() {
@@ -5301,6 +5834,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mEarlierFold = null;
         if (mTimelineContainer != null) mTimelineContainer.removeAllViews();
         clearPermissionCards();
+        clearElicitationCards();
         mExpandedThoughts.clear();
         mHiddenActionRows.clear();
         mExpandedShells.clear();

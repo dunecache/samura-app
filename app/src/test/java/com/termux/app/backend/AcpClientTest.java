@@ -28,17 +28,29 @@ public class AcpClientTest {
 
     static final class RecordingListener implements BackendListener {
         final ConcurrentLinkedQueue<JSONObject> updates = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<String> statuses = new ConcurrentLinkedQueue<>();
         final CountDownLatch permissionLatch = new CountDownLatch(1);
         volatile String permissionRequestId;
         volatile JSONArray permissionOptions;
+        final CountDownLatch elicitationLatch = new CountDownLatch(1);
+        volatile String elicitationRequestId;
+        volatile String elicitationSessionId;
+        volatile JSONObject elicitationSchema;
 
-        @Override public void onStatus(String status) { }
+        @Override public void onStatus(String status) { statuses.add(status); }
         @Override public void onUpdate(JSONObject params) { updates.add(params); }
         @Override public void onPermissionRequest(String requestId, String sessionId,
                                                   JSONArray options, JSONObject raw) {
             permissionRequestId = requestId;
             permissionOptions = options;
             permissionLatch.countDown();
+        }
+        @Override public void onElicitationRequest(String requestId, String sessionId,
+                                                   JSONObject schema, JSONObject raw) {
+            elicitationRequestId = requestId;
+            elicitationSessionId = sessionId;
+            elicitationSchema = schema;
+            elicitationLatch.countDown();
         }
         @Override public void onPromptFinished(String sessionId, String stopReasonOrError) { }
         @Override public void onConfigChanged(String sessionId,
@@ -90,6 +102,8 @@ public class AcpClientTest {
                 JSONObject ip = init.getJSONObject("params");
                 assertEquals(1, ip.getInt("protocolVersion"));
                 assertEquals(false, ip.getJSONObject("clientCapabilities").getBoolean("terminal"));
+                assertTrue(ip.getJSONObject("clientCapabilities")
+                    .getJSONObject("elicitation").has("form"));
                 send("{\"jsonrpc\":\"2.0\",\"id\":" + init.get("id")
                     + ",\"result\":{\"protocolVersion\":1}}");
 
@@ -230,5 +244,212 @@ public class AcpClientTest {
         // answering after close is a silent no-op (must not throw or send)
         client.answerPermission("0", "once");
         serverOut.close();
+    }
+
+    @Test
+    public void discardPendingPermissionsBySessionAndAll() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        serverOut.write(("{"
+            + "\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/request_permission\",\"params\":"
+            + "{\"sessionId\":\"ses_a\",\"options\":[{\"optionId\":\"once\"}]}}\n"
+            + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/request_permission\",\"params\":"
+            + "{\"sessionId\":\"ses_b\",\"options\":[{\"optionId\":\"once\"}]}}\n"
+            + "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/request_permission\",\"params\":"
+            + "{\"sessionId\":\"ses_a\",\"options\":[{\"optionId\":\"once\"}]}}\n")
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        serverOut.flush();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline && client.pendingPermissionCount() != 3) {
+            Thread.sleep(25);
+        }
+        assertEquals(3, client.pendingPermissionCount());
+        assertEquals(2, client.discardPendingPermissions("ses_a"));
+        assertEquals(1, client.pendingPermissionSnapshots().size());
+        assertEquals("ses_b", client.pendingPermissionSnapshots().get(0)
+            .optString("sessionId"));
+        assertEquals(1, client.discardPendingPermissions(null));
+        assertEquals(0, client.pendingPermissionCount());
+        transport.close();
+        serverOut.close();
+        serverIn.close();
+    }
+
+    @Test
+    public void discardPendingElicitationsBySessionAndAll() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        serverOut.write((elicitationRequest(11, "ses_a", "One").toString() + "\n"
+            + elicitationRequest(12, "ses_b", "Two").toString() + "\n")
+            .getBytes(StandardCharsets.UTF_8));
+        serverOut.flush();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline && client.pendingElicitationCount() != 2) {
+            Thread.sleep(25);
+        }
+        assertEquals(2, client.pendingElicitationCount());
+        assertEquals(1, client.discardPendingElicitations("ses_a"));
+        assertEquals(1, client.pendingElicitationCount());
+        assertEquals("ses_b", client.pendingElicitationSnapshots().get(0)
+            .optString("sessionId"));
+        assertEquals(1, client.discardPendingElicitations(""));
+        assertEquals(0, client.pendingElicitationCount());
+        transport.close();
+        serverOut.close();
+        serverIn.close();
+    }
+
+    private static JSONObject elicitationRequest(int id, String sessionId, String message)
+            throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("jsonrpc", "2.0");
+        req.put("id", id);
+        req.put("method", "elicitation/create");
+        JSONObject params = new JSONObject();
+        params.put("mode", "form");
+        params.put("sessionId", sessionId);
+        params.put("toolCallId", "call_" + id);
+        params.put("message", message);
+        JSONObject schema = new JSONObject();
+        schema.put("type", "object");
+        JSONObject props = new JSONObject();
+        JSONObject q0 = new JSONObject();
+        q0.put("type", "string");
+        q0.put("title", "Color");
+        JSONArray oneOf = new JSONArray();
+        JSONObject red = new JSONObject();
+        red.put("const", "Red");
+        red.put("title", "Red");
+        oneOf.put(red);
+        q0.put("oneOf", oneOf);
+        props.put("q0", q0);
+        JSONObject custom = new JSONObject();
+        custom.put("type", "string");
+        custom.put("title", "Color (other)");
+        props.put("q0_custom", custom);
+        schema.put("properties", props);
+        params.put("requestedSchema", schema);
+        req.put("params", params);
+        return req;
+    }
+
+    @Test
+    public void elicitationReverseAcceptAndSnapshot() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        JSONObject req = elicitationRequest(7, "ses_q", "Questions");
+        serverOut.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        serverOut.flush();
+        assertTrue(listener.elicitationLatch.await(10, TimeUnit.SECONDS));
+        assertEquals("7", listener.elicitationRequestId);
+        assertEquals("ses_q", listener.elicitationSessionId);
+        assertNotNull(listener.elicitationSchema);
+        assertEquals(1, client.pendingElicitationCount());
+        java.util.List<JSONObject> snaps = client.pendingElicitationSnapshots();
+        assertEquals(1, snaps.size());
+        assertEquals("7", snaps.get(0).optString("requestId"));
+        assertEquals("ses_q", snaps.get(0).optString("sessionId"));
+        assertEquals("call_7", snaps.get(0).optString("toolCallId"));
+        assertEquals("Questions", snaps.get(0).optString("message"));
+        assertNotNull(snaps.get(0).optJSONObject("requestedSchema"));
+
+        JSONObject content = new JSONObject();
+        content.put("q0", "Red");
+        client.answerElicitation("7", true, content);
+        // duplicate answer must be a no-op
+        client.answerElicitation("7", true, content);
+        assertEquals(0, client.pendingElicitationCount());
+        BufferedReader replyReader = new BufferedReader(
+                new InputStreamReader(serverIn, StandardCharsets.UTF_8));
+        JSONObject reply = new JSONObject(replyReader.readLine());
+        assertEquals(7, reply.getInt("id"));
+        JSONObject result = reply.getJSONObject("result");
+        assertEquals("accept", result.getString("action"));
+        assertEquals("Red", result.getJSONObject("content").getString("q0"));
+        transport.close();
+        serverOut.close();
+    }
+
+    @Test
+    public void elicitationReverseCancelSendsCancelAction() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        JSONObject req = elicitationRequest(8, "ses_q", "Questions");
+        serverOut.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        serverOut.flush();
+        assertTrue(listener.elicitationLatch.await(10, TimeUnit.SECONDS));
+        client.answerElicitation("8", false, new JSONObject());
+        assertEquals(0, client.pendingElicitationCount());
+        BufferedReader replyReader = new BufferedReader(
+                new InputStreamReader(serverIn, StandardCharsets.UTF_8));
+        JSONObject reply = new JSONObject(replyReader.readLine());
+        assertEquals(8, reply.getInt("id"));
+        JSONObject result = reply.getJSONObject("result");
+        assertEquals("cancel", result.getString("action"));
+        assertTrue(!result.has("content"));
+        transport.close();
+        serverOut.close();
+    }
+
+    @Test
+    public void pendingElicitationsSnapshotAndClearOnClose() throws Exception {
+        PipedInputStream clientIn = new PipedInputStream();
+        PipedOutputStream serverOut = new PipedOutputStream(clientIn);
+        PipedOutputStream clientOut = new PipedOutputStream();
+        PipedInputStream serverIn = new PipedInputStream(clientOut);
+        AcpTransport transport = new AcpTransport(clientIn, clientOut);
+        RecordingListener listener = new RecordingListener();
+        AcpClient client = new AcpClient(transport, listener);
+        transport.start();
+        JSONObject req = elicitationRequest(9, "ses_q", "Questions");
+        serverOut.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        serverOut.flush();
+        assertTrue(listener.elicitationLatch.await(10, TimeUnit.SECONDS));
+        assertEquals(1, client.pendingElicitationCount());
+        transport.close();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline
+                && client.pendingElicitationCount() != 0) {
+            Thread.sleep(25);
+        }
+        assertEquals(0, client.pendingElicitationCount());
+        boolean sawDiscardStatus = false;
+        while (System.currentTimeMillis() < deadline && !sawDiscardStatus) {
+            for (String status : listener.statuses) {
+                if (status != null && status.contains("discarded 1 pending question(s)")) {
+                    sawDiscardStatus = true;
+                }
+            }
+            if (!sawDiscardStatus) Thread.sleep(25);
+        }
+        assertTrue(sawDiscardStatus);
+        // answering after close is a silent no-op (must not throw or send)
+        client.answerElicitation("9", true, new JSONObject());
+        serverOut.close();
+        serverIn.close();
     }
 }

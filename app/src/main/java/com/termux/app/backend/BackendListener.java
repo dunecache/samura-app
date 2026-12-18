@@ -9,7 +9,7 @@ import java.util.List;
 public interface BackendListener {
     /** Explicit prompt outcome supplied by the backend (not inferred
      *  from the stop-reason string). */
-    enum PromptOutcome { SUCCESS, FAILED }
+    enum PromptOutcome { SUCCESS, CANCELLED, FAILED }
 
     void onStatus(String status);
 
@@ -18,6 +18,15 @@ public interface BackendListener {
 
     /** Agent reverse request; {@code options} are the agent-supplied choices. */
     void onPermissionRequest(String requestId, String sessionId, JSONArray options, JSONObject raw);
+
+    /**
+     * Agent reverse form elicitation (the question tool). {@code schema} is
+     * the raw {@code requestedSchema}; {@code raw} is the full JSON-RPC
+     * message. Answer through the backend's elicitation reply API.
+     */
+    default void onElicitationRequest(String requestId, String sessionId,
+                                      JSONObject schema, JSONObject raw) {
+    }
 
     /**
      * A {@code session/prompt} call finished: {@code stopReasonOrError} is
