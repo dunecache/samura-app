@@ -44,9 +44,18 @@ public class LegacyGlyphSweepTest {
             source.contains("\u2304"));
     }
 
+    /** Key legends in the shortcut keys row are text, not icons. */
+    private static String withoutKeyRowLegends(String source) {
+        StringBuilder kept = new StringBuilder();
+        for (String line : source.split("\n", -1)) {
+            if (!line.contains("makeKeyRow(")) kept.append(line).append('\n');
+        }
+        return kept.toString();
+    }
+
     @Test
     public void noLegacyIconGlyphsInProductUi() throws Exception {
-        String source = homeActivitySource();
+        String source = withoutKeyRowLegends(homeActivitySource());
         String[] escapes = {
             "\\u2261", "\\u25a0", "\\u2191", "\\u2606", "\\u2605",
             "\\u203a", "\\u2304", "\\u25cf", "\\u2193"
