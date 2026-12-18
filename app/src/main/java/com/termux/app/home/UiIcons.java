@@ -51,12 +51,12 @@ public final class UiIcons {
         Context context = target.getContext();
         if (drawable != null) {
             drawable = drawable.mutate();
+            drawable.setTintList(ColorStateList.valueOf(tintColor));
             int size = dp(context, ICON_SIZE_DP);
             drawable.setBounds(0, 0, size, size);
         }
         target.setCompoundDrawablePadding(dp(context, paddingDp));
         TextViewCompat.setCompoundDrawablesRelative(target, drawable, null, null, null);
-        TextViewCompat.setCompoundDrawableTintList(target, ColorStateList.valueOf(tintColor));
     }
 
     private static int dp(Context context, int value) {

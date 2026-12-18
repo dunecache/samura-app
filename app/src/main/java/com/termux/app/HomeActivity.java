@@ -3247,8 +3247,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         detailsToggle.setVisibility(View.GONE);
         TextView detailsLabel = makeText("Details", 14f, mMuteColor);
         detailsLabel.setGravity(Gravity.CENTER_VERTICAL);
+        detailsLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         detailsToggle.addView(detailsLabel);
         ImageView detailsChevron = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
+        detailsChevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         detailsToggle.addView(detailsChevron);
         holder.errorDetailsToggle = detailsToggle;
         holder.errorDetailsChevron = detailsChevron;
@@ -3342,6 +3344,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.errorDetailView.setVisibility(
             showDetails && expanded ? View.VISIBLE : View.GONE);
         holder.errorDetailsToggle.setVisibility(showDetails ? View.VISIBLE : View.GONE);
+        holder.errorDetailsToggle.setContentDescription(
+            expanded ? "Details, expanded" : "Details, collapsed");
         UiIcons.setExpanded(holder.errorDetailsChevron, expanded);
         holder.errorDetailsToggle.setEnabled(showDetails);
         holder.errorDetailsToggle.setAlpha(showDetails ? 1f : 0.4f);
