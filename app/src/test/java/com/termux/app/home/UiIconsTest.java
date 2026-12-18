@@ -15,6 +15,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -74,5 +75,17 @@ public class UiIconsTest {
         assertNotNull(TextViewCompat.getCompoundDrawablesRelative(row)[0]);
         assertEquals(dp(10), row.getCompoundDrawablePadding());
         assertEquals("Add provider", row.getText().toString());
+    }
+
+    @Test
+    @Config(sdk = 21)
+    public void attachLeadingTintsDrawableOnApi21() {
+        int tint = ContextCompat.getColor(ctx(), R.color.samura_mute);
+        TextView row = new TextView(ctx());
+        UiIcons.attachLeading(row, R.drawable.ic_plus, tint, 10);
+        Drawable leading = TextViewCompat.getCompoundDrawablesRelative(row)[0];
+        assertNotNull("leading drawable missing", leading);
+        assertNotNull("leading drawable has no tint on API 21", leading.getTintList());
+        assertEquals(tint, leading.getTintList().getDefaultColor());
     }
 }

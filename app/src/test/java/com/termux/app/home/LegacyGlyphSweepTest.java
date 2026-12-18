@@ -70,4 +70,18 @@ public class LegacyGlyphSweepTest {
             assertFalse(ch + " remains in activity_home", layoutXml().contains(ch));
         }
     }
+
+    @Test
+    public void errorDetailsToggleKeepsAccessibleLabelAndState() throws Exception {
+        String source = homeActivitySource();
+        assertTrue("Details toggle must set a content description",
+            source.contains("holder.errorDetailsToggle.setContentDescription("));
+        assertTrue("Details toggle must describe expanded state",
+            source.contains("\"Details, expanded\""));
+        assertTrue("Details toggle must describe collapsed state",
+            source.contains("\"Details, collapsed\""));
+        assertTrue("Decorative chevron must be hidden from accessibility",
+            source.contains("detailsChevron.setImportantForAccessibility(")
+                && source.contains("IMPORTANT_FOR_ACCESSIBILITY_NO"));
+    }
 }
