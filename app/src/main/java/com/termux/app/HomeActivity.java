@@ -41,6 +41,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -80,6 +81,7 @@ import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TaskCard;
 import com.termux.app.home.TimelineReducer;
+import com.termux.app.home.UiIcons;
 import com.termux.app.home.TokenCounts;
 import com.termux.app.home.ToolCollapse;
 import com.termux.app.home.WriteCollapse;
@@ -209,7 +211,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         final List<MarkdownChild> markdownChildren = new ArrayList<>();
         // THOUGHT / shell fold / collapsed write summary (#29).
         TextView labelView;
-        TextView chevronView;
+        ImageView chevronView;
         TextView bodyView;
         // TOOL.
         StepDotView dotView;
@@ -233,7 +235,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // the agent markdown fields above for subagent output).
         View taskSummaryRow;
         TextView taskLabelView;
-        TextView taskChevronView;
+        ImageView taskChevronView;
         String taskSummaryText;
         // Generic tool-card summary row (collapsed by default): same
         // one-line chrome as the live task cards above, with its own
@@ -241,7 +243,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // holder.
         View toolSummaryRow;
         TextView toolLabelView;
-        TextView toolChevronView;
+        ImageView toolChevronView;
         String toolSummaryText;
         TimelineReducer.Item markdownOwner;
         // ERROR (#error-display): dedicated fields so the pooled-
@@ -254,7 +256,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView errorRetryButton;
         TextView errorSwitchButton;
         TextView errorTerminalButton;
-        TextView errorDetailsToggle;
+        View errorDetailsToggle;
+        ImageView errorDetailsChevron;
         // Expanded-body tap record (#30): raw down/up of the
         // in-flight gesture on this holder's body views, fed to
         // BodyTap.isTap by the click handler. Written by a
@@ -279,7 +282,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private static final class EarlierFoldHolder {
         View root;
         TextView labelView;
-        TextView chevronView;
+        ImageView chevronView;
         LinearLayout expandedView;
     }
 
@@ -391,7 +394,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private TextView mContinueButton;
     private boolean mTickerRunning;
 
-    private TextView mSessionsButton;
+    private ImageView mSessionsButton;
     private TextView mTitleText;
     private TextView mStatusText;
     private RingView mRing;
@@ -422,7 +425,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private HorizontalScrollView mSlashScroll;
     private LinearLayout mSlashRow;
     private EditText mInput;
-    private TextView mSendButton;
+    private ImageView mSendButton;
     private TextView mModeChip;
     private TextView mModelChip;
     private TextView mEffortChip;
@@ -867,7 +870,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mFooter = findViewById(R.id.home_footer);
         mToast = findViewById(R.id.home_toast);
 
-        mSessionsButton.setText("\u2261");
+        UiIcons.tint(mSessionsButton, mInkColor);
+        UiIcons.tint(mSendButton, mBgColor);
         mTitleText.setTypeface(MEDIUM);
         mRingText.setTypeface(MEDIUM);
         mSessionHeading.setTypeface(MEDIUM);
@@ -910,6 +914,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 mScrollChangedListener);
         if (mJumpToLatestPill != null) {
             styleActionPill(mJumpToLatestPill);
+            UiIcons.attachLeading(mJumpToLatestPill, R.drawable.ic_arrow_down, mInkColor, 6);
             mJumpToLatestPill.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { onJumpToLatestClicked(); }
             });
@@ -1306,7 +1311,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mInput.setEnabled(hasSession && !mInFlight);
         mSendButton.setEnabled(hasSession);
         mSendButton.setAlpha(hasSession ? 1f : 0.4f);
-        mSendButton.setText(mInFlight ? "\u25a0" : "\u2191");
+        mSendButton.setImageResource(
+                mInFlight ? R.drawable.ic_stop : R.drawable.ic_send);
         mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
         updateContinueRowState();
         updateConfigChips();
@@ -1546,7 +1552,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // In-app provider connect entry, pinned under the model
             // list: opens the provider search sheet instead of
             // switching a model.
-            TextView addProvider = makeText("+  Add provider", 14f, mMuteColor);
+            TextView addProvider = makeText("Add provider", 14f, mMuteColor);
+            UiIcons.attachLeading(addProvider, R.drawable.ic_plus, mMuteColor, 10);
             addProvider.setGravity(Gravity.CENTER_VERTICAL);
             addProvider.setMinimumHeight(dp(44));
             addProvider.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -1881,14 +1888,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // #44 pin affordance: trailing >=44dp toggle. A clickable
             // child consumes its own taps, so the row's switch listener
             // never fires from a pin toggle.
-            TextView pinButton = makeText("\u2606", 16f, mMuteColor);
-            pinButton.setGravity(Gravity.CENTER);
-            pinButton.setMinimumWidth(dp(44));
-            pinButton.setMinimumHeight(dp(44));
+            ImageView pinButton = UiIcons.make(HomeActivity.this, R.drawable.ic_pin, mMuteColor);
             pinButton.setClickable(true);
             pinButton.setFocusable(true);
             LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(44), dp(44));
             pinParams.setMargins(dp(8), 0, 0, 0);
             pinButton.setLayoutParams(pinParams);
             row.addView(pinButton);
@@ -1933,8 +1937,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
             if (selectable) {
                 final boolean pinned = pinnedIds.contains(valueOption.value);
-                rowHolder.pinButton.setText(pinned ? "\u2605" : "\u2606");
-                rowHolder.pinButton.setTextColor(pinned ? mLeafColor : mMuteColor);
+                rowHolder.pinButton.setImageResource(pinned
+                    ? R.drawable.ic_pin_filled : R.drawable.ic_pin);
+                UiIcons.tint(rowHolder.pinButton, pinned ? mLeafColor : mMuteColor);
                 rowHolder.pinButton.setContentDescription(
                         (pinned ? "Unpin " : "Pin ") + valueOption.label);
                 rowHolder.pinButton.setVisibility(View.VISIBLE);
@@ -1965,10 +1970,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             final View dot;
             final TextView label;
             final TextView valueView;
-            final TextView pinButton;
+            final ImageView pinButton;
 
             ModelRowHolder(LinearLayout row, View dot, TextView label,
-                           TextView valueView, TextView pinButton) {
+                           TextView valueView, ImageView pinButton) {
                 super(row);
                 this.row = row;
                 this.dot = dot;
@@ -2285,7 +2290,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         EarlierFoldHolder fold = mEarlierFold;
         setTextIfChanged(fold.labelView, "Earlier: " + earlier.size() + " updates");
         fold.expandedView.setVisibility(mEarlierExpanded ? View.VISIBLE : View.GONE);
-        setTextIfChanged(fold.chevronView, mEarlierExpanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(fold.chevronView, mEarlierExpanded);
         reconcileSlots(fold.expandedView, buildSlots(earlier), mEarlierViews, 0, !hasLive);
         // Move only when misplaced: detach/attach would restart dots.
         if (fold.root.getParent() != mTimelineContainer
@@ -2318,8 +2323,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         summary.addView(fold.labelView);
 
-        fold.chevronView = makeText("\u203a", 18f, mMuteColor);
-        fold.chevronView.setGravity(Gravity.CENTER);
+        fold.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         fold.chevronView.setMinimumWidth(dp(44));
         fold.chevronView.setMinimumHeight(dp(44));
         summary.addView(fold.chevronView);
@@ -2338,7 +2342,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 mEarlierExpanded = !mEarlierExpanded;
                 fold.expandedView.setVisibility(
                     mEarlierExpanded ? View.VISIBLE : View.GONE);
-                fold.chevronView.setText(mEarlierExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(fold.chevronView, mEarlierExpanded);
             }
         });
         return fold;
@@ -2469,8 +2473,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         summary.addView(holder.labelView);
 
         final String key = shellKey(slot.items.get(0));
-        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.chevronView.setMinimumWidth(dp(44));
         holder.chevronView.setMinimumHeight(dp(44));
         summary.addView(holder.chevronView);
@@ -2496,7 +2499,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mExpandedShells.remove(key);
                 }
                 holder.bodyView.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
-                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
         return holder;
@@ -2516,7 +2519,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         setTextIfChanged(holder.bodyView, lines.toString());
         boolean expanded = mExpandedShells.contains(shellKey(slot.items.get(0)));
         holder.bodyView.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
     private ItemViewHolder createHolder(Slot slot) {
@@ -3083,8 +3086,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         summary.addView(holder.labelView);
 
-        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.chevronView.setMinimumWidth(dp(44));
         holder.chevronView.setMinimumHeight(dp(44));
         summary.addView(holder.chevronView);
@@ -3113,7 +3115,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     mExpandedThoughts.remove(key);
                 }
                 holder.bodyView.setVisibility(nowExpanded ? View.VISIBLE : View.GONE);
-                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
         return holder;
@@ -3125,7 +3127,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         setTextIfChanged(holder.bodyView, mReducer.displayBody(item));
         boolean expanded = mExpandedThoughts.contains(thoughtKey(item));
         holder.bodyView.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
     private String thoughtLabel(TimelineReducer.Item item, long nowMs) {
@@ -3150,6 +3152,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.root = column;
 
         holder.errorLabelView = makeText("", 14f, mClayColor);
+        UiIcons.attachLeading(holder.errorLabelView, R.drawable.ic_dot, mClayColor, 6);
         holder.errorLabelView.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         column.addView(holder.errorLabelView);
@@ -3235,13 +3238,23 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         actions.setVisibility(View.GONE);
         column.addView(actions);
 
-        holder.errorDetailsToggle = makeText("Details \u203a", 14f, mMuteColor);
-        holder.errorDetailsToggle.setGravity(Gravity.CENTER_VERTICAL);
-        holder.errorDetailsToggle.setMinimumHeight(dp(44));
-        holder.errorDetailsToggle.setClickable(true);
-        holder.errorDetailsToggle.setFocusable(true);
-        holder.errorDetailsToggle.setVisibility(View.GONE);
-        holder.errorDetailsToggle.setOnClickListener(new View.OnClickListener() {
+        LinearLayout detailsToggle = new LinearLayout(this);
+        detailsToggle.setOrientation(LinearLayout.HORIZONTAL);
+        detailsToggle.setGravity(Gravity.CENTER_VERTICAL);
+        detailsToggle.setMinimumHeight(dp(44));
+        detailsToggle.setClickable(true);
+        detailsToggle.setFocusable(true);
+        detailsToggle.setVisibility(View.GONE);
+        TextView detailsLabel = makeText("Details", 14f, mMuteColor);
+        detailsLabel.setGravity(Gravity.CENTER_VERTICAL);
+        detailsLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        detailsToggle.addView(detailsLabel);
+        ImageView detailsChevron = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
+        detailsChevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        detailsToggle.addView(detailsChevron);
+        holder.errorDetailsToggle = detailsToggle;
+        holder.errorDetailsChevron = detailsChevron;
+        detailsToggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 TimelineReducer.Item current = holder.item;
                 if (current == null || current.id == null || current.id.isEmpty()) return;
@@ -3274,7 +3287,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.item = item;
         PromptError.Kind kind = item == null ? null : item.errorKind;
         String label = PromptError.label(kind);
-        setTextIfChanged(holder.errorLabelView, "\u25cf " + label);
+        setTextIfChanged(holder.errorLabelView, label);
         holder.errorLabelView.setVisibility(View.VISIBLE);
 
         String body = item == null ? "" : nullToEmpty(item.body);
@@ -3331,7 +3344,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.errorDetailView.setVisibility(
             showDetails && expanded ? View.VISIBLE : View.GONE);
         holder.errorDetailsToggle.setVisibility(showDetails ? View.VISIBLE : View.GONE);
-        holder.errorDetailsToggle.setText(expanded ? "Details \u2304" : "Details \u203a");
+        holder.errorDetailsToggle.setContentDescription(
+            expanded ? "Details, expanded" : "Details, collapsed");
+        UiIcons.setExpanded(holder.errorDetailsChevron, expanded);
         holder.errorDetailsToggle.setEnabled(showDetails);
         holder.errorDetailsToggle.setAlpha(showDetails ? 1f : 0.4f);
     }
@@ -3420,8 +3435,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         writeSummary.addView(holder.labelView);
 
-        holder.chevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.chevronView.setGravity(Gravity.CENTER);
+        holder.chevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.chevronView.setMinimumWidth(dp(44));
         holder.chevronView.setMinimumHeight(dp(44));
         writeSummary.addView(holder.chevronView);
@@ -3443,7 +3457,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     && !nullToEmpty(current.body).isEmpty() ? View.VISIBLE : View.GONE);
                 holder.detailView.setVisibility(nowExpanded
                     && !nullToEmpty(current.detail).isEmpty() ? View.VISIBLE : View.GONE);
-                holder.chevronView.setText(nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
 
@@ -3468,8 +3482,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         taskSummary.addView(holder.taskLabelView);
 
-        holder.taskChevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.taskChevronView.setGravity(Gravity.CENTER);
+        holder.taskChevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.taskChevronView.setMinimumWidth(dp(44));
         holder.taskChevronView.setMinimumHeight(dp(44));
         taskSummary.addView(holder.taskChevronView);
@@ -3488,8 +3501,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 // following, so a tap never force-scrolls). Body
                 // taps (#30) share this latch via BodyTap.toggle.
                 applyTaskExpandedVisibility(holder, current, nowExpanded);
-                setTextIfChanged(holder.taskChevronView,
-                    nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.taskChevronView, nowExpanded);
             }
         });
 
@@ -3514,8 +3526,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         toolSummary.addView(holder.toolLabelView);
 
-        holder.toolChevronView = makeText("\u203a", 18f, mMuteColor);
-        holder.toolChevronView.setGravity(Gravity.CENTER);
+        holder.toolChevronView = UiIcons.make(this, R.drawable.ic_chevron, mMuteColor);
         holder.toolChevronView.setMinimumWidth(dp(44));
         holder.toolChevronView.setMinimumHeight(dp(44));
         toolSummary.addView(holder.toolChevronView);
@@ -3530,8 +3541,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 String key = actionRowKey(current);
                 boolean nowExpanded = BodyTap.toggle(mExpandedTools, key);
                 applyToolExpandedVisibility(holder, current, nowExpanded);
-                setTextIfChanged(holder.toolChevronView,
-                    nowExpanded ? "\u2304" : "\u203a");
+                UiIcons.setExpanded(holder.toolChevronView, nowExpanded);
             }
         });
 
@@ -3732,7 +3742,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             holder.labelView.setText(sb);
             holder.writeSummaryText = plain;
         }
-        setTextIfChanged(holder.chevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
     /** Expanded-body visibility for a task card (#35): shell tasks
@@ -3947,14 +3957,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         BodyTap.toggle(latch, key);
         if (taskItem) {
             applyTaskExpandedVisibility(holder, current, false);
-            setTextIfChanged(holder.taskChevronView, "\u203a");
+            UiIcons.setExpanded(holder.taskChevronView, false);
         } else if (toolItem) {
             applyToolExpandedVisibility(holder, current, false);
-            setTextIfChanged(holder.toolChevronView, "\u203a");
+            UiIcons.setExpanded(holder.toolChevronView, false);
         } else {
             holder.bodyView.setVisibility(View.GONE);
             holder.detailView.setVisibility(View.GONE);
-            holder.chevronView.setText("\u203a");
+            UiIcons.setExpanded(holder.chevronView, false);
         }
     }
 
@@ -4020,7 +4030,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         boolean expanded = TaskCard.isExpanded(item,
             mExpandedTasks.contains(actionRowKey(item)));
-        setTextIfChanged(holder.taskChevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.taskChevronView, expanded);
         String description = plain + (expanded
             ? ". Expanded. Tap to collapse." : ". Tap to expand.");
         CharSequence currentDescription =
@@ -4063,7 +4073,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         boolean expanded = ToolCollapse.isExpanded(item,
             mExpandedTools.contains(actionRowKey(item)));
-        setTextIfChanged(holder.toolChevronView, expanded ? "\u2304" : "\u203a");
+        UiIcons.setExpanded(holder.toolChevronView, expanded);
         String description = plain + (expanded
             ? ". Expanded. Tap to collapse." : ". Tap to expand.");
         CharSequence currentDescription =
@@ -5070,7 +5080,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
 
         // #32: create affordance — same flow, sandboxed to app home.
-        TextView newProject = makeText("+  New project", 14f, mMuteColor);
+        TextView newProject = makeText("New project", 14f, mMuteColor);
+        UiIcons.attachLeading(newProject, R.drawable.ic_plus, mMuteColor, 10);
         newProject.setGravity(Gravity.CENTER_VERTICAL);
         newProject.setMinimumHeight(dp(58));
         newProject.setPadding(dp(32), dp(8), dp(12), dp(8));
