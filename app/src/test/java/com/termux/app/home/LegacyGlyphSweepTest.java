@@ -22,6 +22,15 @@ public class LegacyGlyphSweepTest {
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
     }
 
+    private static String layoutXml() throws Exception {
+        String rel = "src/main/res/layout/activity_home.xml";
+        File file = new File(rel);
+        if (!file.isFile()) file = new File("app/" + rel);
+        assertTrue("activity_home.xml not found from "
+            + new File(".").getAbsolutePath(), file.isFile());
+        return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
     @Test
     public void noChevronGlyphsInHomeActivity() throws Exception {
         String source = homeActivitySource();
@@ -33,5 +42,23 @@ public class LegacyGlyphSweepTest {
             source.contains("\u203a"));
         assertFalse("expanded chevron char remains",
             source.contains("\u2304"));
+    }
+
+    @Test
+    public void noLegacyIconGlyphsInProductUi() throws Exception {
+        String source = homeActivitySource();
+        String[] escapes = {
+            "\\u2261", "\\u25a0", "\\u2191", "\\u2606", "\\u2605",
+            "\\u203a", "\\u2304", "\\u25cf", "\\u2193"
+        };
+        for (String escape : escapes) {
+            assertFalse(escape + " remains in HomeActivity", source.contains(escape));
+        }
+        String[] chars = {"\u2261", "\u25a0", "\u2191", "\u2606", "\u2605",
+            "\u203a", "\u2304", "\u25cf", "\u2193"};
+        for (String ch : chars) {
+            assertFalse(ch + " remains in HomeActivity", source.contains(ch));
+            assertFalse(ch + " remains in activity_home", layoutXml().contains(ch));
+        }
     }
 }
