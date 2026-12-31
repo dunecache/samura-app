@@ -4,12 +4,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CharsetDecoder;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
@@ -113,48 +107,54 @@ public final class AttachmentTypes {
      * between chunks (and the final flush requires a clean end).
      */
     static boolean isValidUtf8Text(File file) {
-        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        // Hand-rolled single-pass DFA (no CharsetDecoder): each byte is
+        // consumed exactly once, so chunk boundaries — including a
+        // multi-byte character split across reads — cannot stall or
+        // confuse the scan. Rejects NUL bytes, malformed sequences,
+        // overlong encodings, surrogates, and truncated tails.
         byte[] chunk = new byte[8192];
-        // Input buffer carries a possibly-split trailing character
-        // between chunks: unconsumed bytes stay (compact) until the
-        // next read completes them.
-        ByteBuffer bytes = ByteBuffer.allocate(chunk.length + 4);
-        CharBuffer chars = CharBuffer.allocate(chunk.length + 4);
+        int remaining = 0;      // continuation bytes still expected
+        int codePoint = 0;      // accumulator for the current character
+        int minValue = 0;       // smallest legal value for its length
         try (InputStream in = new FileInputStream(file)) {
             int read;
             while ((read = in.read(chunk)) >= 0) {
-                if (read == 0) continue;
                 for (int i = 0; i < read; i++) {
-                    if (chunk[i] == 0) return false;
-                }
-                bytes.put(chunk, 0, read);
-                bytes.flip();
-                while (bytes.hasRemaining()) {
-                    int before = bytes.remaining();
-                    chars.clear();
-                    decoder.decode(bytes, chars, false);
-                    if (bytes.remaining() == before) {
-                        // Only an incomplete trailing character is
-                        // left; keep it for the next chunk.
-                        break;
+                    int b = chunk[i] & 0xFF;
+                    if (b == 0) return false;
+                    if (remaining == 0) {
+                        if (b < 0x80) {
+                            // ASCII (NUL already rejected above).
+                        } else if (b >= 0xC2 && b <= 0xDF) {
+                            remaining = 1;
+                            codePoint = b & 0x1F;
+                            minValue = 0x80;
+                        } else if (b >= 0xE0 && b <= 0xEF) {
+                            remaining = 2;
+                            codePoint = b & 0x0F;
+                            minValue = 0x800;
+                        } else if (b >= 0xF0 && b <= 0xF4) {
+                            remaining = 3;
+                            codePoint = b & 0x07;
+                            minValue = 0x10000;
+                        } else {
+                            return false;
+                        }
+                    } else {
+                        if ((b & 0xC0) != 0x80) return false;
+                        codePoint = (codePoint << 6) | (b & 0x3F);
+                        if (--remaining == 0) {
+                            if (codePoint < minValue
+                                    || codePoint > 0x10FFFF
+                                    || (codePoint >= 0xD800
+                                            && codePoint <= 0xDFFF)) {
+                                return false;
+                            }
+                        }
                     }
                 }
-                bytes.compact();
             }
-            bytes.flip();
-            while (bytes.hasRemaining()) {
-                chars.clear();
-                // End of input: a truncated trailing character is
-                // malformed here and throws, as it should.
-                decoder.decode(bytes, chars, true);
-            }
-            chars.clear();
-            decoder.flush(chars);
-            return true;
-        } catch (CharacterCodingException e) {
-            return false;
+            return remaining == 0;
         } catch (IOException e) {
             return false;
         }
