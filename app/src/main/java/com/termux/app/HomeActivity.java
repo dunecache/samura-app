@@ -84,6 +84,8 @@ import com.termux.app.home.SessionTitle;
 import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TaskCard;
+import com.termux.app.home.DiffLines;
+import com.termux.app.home.SlashCommands;
 import com.termux.app.home.TimelineReducer;
 import com.termux.app.home.UiIcons;
 import com.termux.app.home.TokenCounts;
