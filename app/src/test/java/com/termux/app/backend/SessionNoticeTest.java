@@ -15,7 +15,6 @@ import java.util.List;
  * {@code session_info_update} retry/compaction markers, schema titles,
  * and {@code config_option_update} option sets.
  */
-@Ignore("CI bisect probe B")
 public class SessionNoticeTest {
 
     private static JSONObject params(String sessionId, String updateJson)

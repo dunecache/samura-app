@@ -323,7 +323,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("CI bisect probe B")
     public void availableCommandInfosCarryDescriptions() throws Exception {
         // #29: the picker needs descriptions (and the optional input
         // hint when an agent sends one), not just names.
@@ -512,7 +511,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("CI bisect probe B")
     public void diffFallsBackToRawInputOldNewString() throws Exception {
         // #34: edit tools whose updates carry rawInput old/newString
         // (before diff enrichment) still render a diff; the raw blobs
@@ -538,7 +536,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("CI bisect probe B")
     public void pureDeletionDiffCapturesOldSideOnly() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(params(

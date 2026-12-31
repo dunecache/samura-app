@@ -107,7 +107,6 @@ public class ActiveSessionGuardTest {
     }
 
     @Test
-    @Ignore("CI bisect probe B")
     public void sessionStatusOutranksWorkingButNotStopped() {
         // #20: a scheduled retry / running compaction explains the stall,
         // so it replaces "Working" while in flight...

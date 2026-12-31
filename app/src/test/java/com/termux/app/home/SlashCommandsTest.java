@@ -14,7 +14,6 @@ import java.util.List;
  * the slash token is typed, hiding once arguments begin, and cursor
  * insertion that preserves surrounding text.
  */
-@Ignore("CI bisect probe B")
 public class SlashCommandsTest {
 
     private static final List<TimelineReducer.CommandInfo> COMMANDS = Arrays.asList(
