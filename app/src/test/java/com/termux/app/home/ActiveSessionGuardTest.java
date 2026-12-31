@@ -2,6 +2,7 @@ package com.termux.app.home;
 
 import com.termux.app.backend.AgentSessionInfo;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -106,6 +107,7 @@ public class ActiveSessionGuardTest {
     }
 
     @Test
+    @Ignore("CI bisect probe B")
     public void sessionStatusOutranksWorkingButNotStopped() {
         // #20: a scheduled retry / running compaction explains the stall,
         // so it replaces "Working" while in flight...

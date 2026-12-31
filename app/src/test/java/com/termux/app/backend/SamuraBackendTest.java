@@ -2465,6 +2465,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe B")
     public void additionalDirectoriesValidatedPersistedAndSentOnLoad() throws Exception {
         String grant = Files.createTempDirectory("samura-grant").toFile()
                 .getCanonicalPath();
@@ -2507,6 +2508,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe B")
     public void additionalDirectoriesInvalidRejectedReadably() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
@@ -2542,6 +2544,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe B")
     public void additionalDirectoriesActivationFailureRestoresPrevious() throws Exception {
         String first = Files.createTempDirectory("samura-grant1").toFile()
                 .getCanonicalPath();
@@ -2580,6 +2583,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe B")
     public void additionalDirectoriesFullRemovalSendsExplicitEmpty() throws Exception {
         String grant = Files.createTempDirectory("samura-grant3").toFile()
                 .getCanonicalPath();

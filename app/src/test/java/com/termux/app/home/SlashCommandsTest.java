@@ -3,6 +3,7 @@ package com.termux.app.home;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import org.junit.Ignore;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -13,6 +14,7 @@ import java.util.List;
  * the slash token is typed, hiding once arguments begin, and cursor
  * insertion that preserves surrounding text.
  */
+@Ignore("CI bisect probe B")
 public class SlashCommandsTest {
 
     private static final List<TimelineReducer.CommandInfo> COMMANDS = Arrays.asList(

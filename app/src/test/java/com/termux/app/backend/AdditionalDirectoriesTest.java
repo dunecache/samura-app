@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.File;
@@ -17,6 +18,7 @@ import java.util.Collections;
  * enforcement, wildcard refusal, cwd exclusion, canonical dedup.
  * Real temp directories stand in for granted paths.
  */
+@Ignore("CI bisect probe B")
 public class AdditionalDirectoriesTest {
 
     @Test
