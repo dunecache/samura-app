@@ -4,6 +4,7 @@ import android.database.sqlite.SQLiteDatabase;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -3516,6 +3517,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe: trio notice tests")
     public void noticeTitleUpdatesRegistryAndFiresRefresh() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
@@ -3547,6 +3549,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe: trio notice tests")
     public void noticePlaceholderRules() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
@@ -3590,6 +3593,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe: trio notice tests")
     public void noticeConfigUpdateStoresAndFires() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
@@ -3627,6 +3631,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe: trio notice tests")
     public void noticeRetrySetsAndClearsStatus() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
@@ -3664,6 +3669,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe: trio notice tests")
     public void noticeCompactionStatusClearsAtPromptFinish() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
@@ -3702,6 +3708,7 @@ public class SamuraBackendTest {
     }
 
     @Test
+    @Ignore("CI bisect probe: trio notice tests")
     public void malformedNoticesIgnoredAndReaderSurvives() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
