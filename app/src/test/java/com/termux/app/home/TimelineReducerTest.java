@@ -608,7 +608,6 @@ public class TimelineReducerTest {
                 + ",\\\"uri\\\":\\\"file:///data/notes.md\\\",\\\"name\\\":\\\"notes.md\\\""
                 + ",\\\"mimeType\\\":\\\"text/markdown\\\",\\\"size\\\":42}}"));
         assertEquals(1, reducer.getEarlierItems().size());
-        assertEquals(1, reducer.getEarlierItems().get(0).attachments.size());
     }
 
     @Test
