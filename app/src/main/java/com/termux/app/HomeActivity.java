@@ -5049,6 +5049,31 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 }
             }
         });
+        showSessionsSheetContent(dialog);
+        dialog.show();
+        configureSessionsSheetBehavior(dialog);
+        // Refresh on open: the rows above are the cached snapshot;
+        // onAgentSessionsRefreshed rebuilds them once the agent's
+        // current list (with titles) lands.
+        mService.samuraRefreshSessions();
+    }
+
+    /** Builds the sessions-sheet content into the dialog (#26 added
+     *  the grant manager, which reuses the whole sheet as its host so
+     *  row rebuilds stay consistent). The caller owns show/behavior/
+     *  dismiss wiring, except the refresh-on-open which only the
+     *  primary open should trigger. */
+    private void showSessionsSheetContent(final BottomSheetDialog dialog) {
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface dismissed) {
+                if (mSessionsDialog == dialog) {
+                    mSessionsDialog = null;
+                    mSessionsRows = null;
+                    mProjectRows = null;
+                    mOpenProjectSwipe = null;
+                }
+            }
+        });
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
@@ -5136,12 +5161,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         scrollView.addView(content);
         dialog.setContentView(scrollView);
         styleSheet(dialog);
-        dialog.show();
-        configureSessionsSheetBehavior(dialog);
-        // Refresh on open: the rows above are the cached snapshot;
-        // onAgentSessionsRefreshed rebuilds them once the agent's
-        // current list (with titles) lands.
-        mService.samuraRefreshSessions();
     }
 
     /**
@@ -5704,14 +5723,20 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         ? info.title : (local == null ? null : local.title);
                 String cwd = info.cwd != null && !info.cwd.isEmpty()
                         ? info.cwd : (local == null ? "" : local.cwd);
+                // Grants (#26): agent-reported set wins, local stored
+                // grants fill in where the agent reported none yet.
+                List<String> dirs = info.additionalDirectories != null
+                        && !info.additionalDirectories.isEmpty()
+                        ? info.additionalDirectories
+                        : (local == null ? null : local.additionalDirectories);
                 rows.add(new AgentSessionInfo(info.sessionId, cwd, title,
-                        info.updatedAt));
+                        info.updatedAt, dirs));
             }
         }
         for (SessionRegistry.SessionInfo info : registryById.values()) {
             if (seen.add(info.sessionId)) {
                 rows.add(new AgentSessionInfo(info.sessionId, info.cwd,
-                        info.title, ""));
+                        info.title, "", info.additionalDirectories));
             }
         }
         return rows;
@@ -5802,6 +5827,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         ? info.cwd : "Session";
                 texts.addView(makeText(sub, 12f, mMuteColor));
             }
+            // Granted directories (#26) are visible on the row itself,
+            // in every bucket, not just inside the manager sheet.
+            int dirCount = info.additionalDirectories == null
+                    ? 0 : info.additionalDirectories.size();
+            if (dirCount > 0) {
+                texts.addView(makeText("+" + dirCount + " dir"
+                        + (dirCount == 1 ? "" : "s"), 12f, mMuteColor));
+            }
             row.addView(texts);
 
             // Delete affordance (#20): trailing text button with a
@@ -5812,6 +5845,31 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // session the screen goes session-less — no replacement
             // is created, see onAgentSessionsRefreshed); failure
             // rebuilds them re-enabled via the onStatus hook.
+            // Directory grants (#26): trailing "Dirs" button beside
+            // Delete; consumes its own taps so the row's switch
+            // listener never fires, and opens the manager sheet for
+            // this session while the sessions sheet stays underneath.
+            TextView dirsButton = makeText("Dirs", 13f, mLeafColor);
+            dirsButton.setTypeface(MEDIUM);
+            dirsButton.setGravity(Gravity.CENTER);
+            dirsButton.setMinimumWidth(dp(44));
+            dirsButton.setMinimumHeight(dp(44));
+            dirsButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+            dirsButton.setClickable(true);
+            dirsButton.setFocusable(true);
+            dirsButton.setContentDescription("Additional directories for " + name);
+            LinearLayout.LayoutParams dirsParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dirsParams.setMargins(dp(8), 0, 0, 0);
+            dirsButton.setLayoutParams(dirsParams);
+            final String dirsSessionId = info.sessionId;
+            dirsButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showAdditionalDirectoriesSheet(dirsSessionId);
+                }
+            });
+            row.addView(dirsButton);
+
             TextView deleteButton = makeText("Delete", 13f, mBadColor);
             deleteButton.setTypeface(MEDIUM);
             deleteButton.setGravity(Gravity.CENTER);
@@ -5850,6 +5908,218 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             container.addView(row);
             }
         }
+    }
+
+    /**
+     * Additional-directories manager (#26): lists the session's grants
+     * with per-row removal, plus an add path (absolute path input with
+     * readable validation errors). Saves go through the service, which
+     * persists the set per session and activates it agent-side via
+     * resume — removal therefore takes effect from the next prompt,
+     * with no history replay. The sessions sheet is dismissed first:
+     * the dialog stack underneath this one is fragile (see the
+     * sessions sheet's manual drag handling), and on close we reopen
+     * the sessions sheet so its refreshed rows show the new grants.
+     */
+    private void showAdditionalDirectoriesSheet(final String sessionId) {
+        if (mService == null || sessionId == null) return;
+        if (mSessionsDialog != null) {
+            mSessionsDialog.dismiss();
+        }
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        final List<String> grants = new ArrayList<>(
+            mService.getSamuraAdditionalDirectories(sessionId));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText("Additional directories", 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(4));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        TextView hint = makeText(
+            "Folders the agent may read in this session, beyond its "
+                + "project folder. Changes apply on the next prompt.",
+            13f, mMuteColor);
+        LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintParams.setMargins(0, 0, 0, dp(10));
+        hint.setLayoutParams(hintParams);
+        content.addView(hint);
+
+        final LinearLayout grantRows = new LinearLayout(this);
+        grantRows.setOrientation(LinearLayout.VERTICAL);
+        grantRows.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final Runnable rebuildRows = new Runnable() {
+            @Override public void run() {
+                grantRows.removeAllViews();
+                if (grants.isEmpty()) {
+                    TextView none = makeText("No additional directories", 13f, mMuteColor);
+                    none.setLayoutParams(new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+                    grantRows.addView(none);
+                    return;
+                }
+                for (final String dir : grants) {
+                    LinearLayout grantRow = new LinearLayout(HomeActivity.this);
+                    grantRow.setOrientation(LinearLayout.HORIZONTAL);
+                    grantRow.setGravity(Gravity.CENTER_VERTICAL);
+                    grantRow.setMinimumHeight(dp(44));
+                    LinearLayout.LayoutParams grantRowParams =
+                        new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    grantRowParams.setMargins(0, 0, 0, dp(2));
+                    grantRow.setLayoutParams(grantRowParams);
+                    TextView pathView = makeText(dir, 13f, mInkColor);
+                    pathView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                    pathView.setMaxLines(1);
+                    pathView.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    grantRow.addView(pathView);
+                    TextView removeButton = makeText("Remove", 13f, mBadColor);
+                    removeButton.setTypeface(MEDIUM);
+                    removeButton.setGravity(Gravity.CENTER);
+                    removeButton.setMinimumWidth(dp(56));
+                    removeButton.setMinimumHeight(dp(44));
+                    removeButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+                    removeButton.setClickable(true);
+                    removeButton.setFocusable(true);
+                    removeButton.setContentDescription("Remove " + dir);
+                    removeButton.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            grants.remove(dir);
+                            String error = saveAdditionalDirectories(sessionId, grants);
+                            if (error != null) {
+                                showToast(error);
+                                grants.add(0, dir);
+                            } else {
+                                showToast("Removed: " + dir);
+                            }
+                            rebuildRows.run();
+                        }
+                    });
+                    grantRow.addView(removeButton);
+                    grantRows.addView(grantRow);
+                }
+            }
+        };
+        rebuildRows.run();
+        content.addView(grantRows);
+
+        final EditText pathInput = new EditText(this);
+        pathInput.setSingleLine();
+        pathInput.setHint("/absolute/path");
+        pathInput.setTextColor(mInkColor);
+        pathInput.setHintTextColor(mMuteColor);
+        pathInput.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        pathInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams pathParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pathParams.setMargins(0, dp(12), 0, 0);
+        pathInput.setLayoutParams(pathParams);
+        content.addView(pathInput);
+
+        TextView addButton = makeText("Add directory", 15f, mBgColor);
+        addButton.setTypeface(MEDIUM);
+        addButton.setGravity(Gravity.CENTER);
+        addButton.setMinimumHeight(dp(44));
+        addButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        addButton.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_send_background));
+        addButton.setClickable(true);
+        addButton.setFocusable(true);
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        addParams.setMargins(0, dp(12), 0, 0);
+        addButton.setLayoutParams(addParams);
+        addButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String entered = pathInput.getText() == null
+                        ? "" : pathInput.getText().toString().trim();
+                if (entered.isEmpty()) {
+                    showToast("Enter an absolute path");
+                    return;
+                }
+                if (grants.contains(entered)) {
+                    showToast("Already added: " + entered);
+                    return;
+                }
+                List<String> next = new ArrayList<>(grants);
+                next.add(entered);
+                String error = saveAdditionalDirectories(sessionId, next);
+                if (error != null) {
+                    showToast(error);
+                    return;
+                }
+                grants.clear();
+                grants.addAll(next);
+                pathInput.setText("");
+                showToast("Added: " + entered);
+                rebuildRows.run();
+            }
+        });
+        content.addView(addButton);
+
+        TextView doneButton = makeText("Done", 15f, mLeafColor);
+        doneButton.setTypeface(MEDIUM);
+        doneButton.setGravity(Gravity.CENTER);
+        doneButton.setMinimumHeight(dp(44));
+        doneButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        doneButton.setClickable(true);
+        doneButton.setFocusable(true);
+        LinearLayout.LayoutParams doneParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        doneParams.setMargins(0, dp(6), 0, 0);
+        doneButton.setLayoutParams(doneParams);
+        doneButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+        content.addView(doneButton);
+
+        ScrollView scrollView = new ScrollView(this);
+        content.setLayoutParams(new ScrollView.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        int screenWidthPx = getResources().getDisplayMetrics().widthPixels;
+        int screenHeightPx = getResources().getDisplayMetrics().heightPixels;
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(screenWidthPx,
+                View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int scrollHeightPx = SessionsSheetSizing.boundedHeightPx(
+            content.getMeasuredHeight(), screenHeightPx);
+        scrollView.setLayoutParams(new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, scrollHeightPx));
+        scrollView.setNestedScrollingEnabled(true);
+        scrollView.addView(content);
+        dialog.setContentView(scrollView);
+        styleSheet(dialog);
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface dismissed) {
+                showSessionsSheet();
+            }
+        });
+        dialog.show();
+        configureSessionsSheetBehavior(dialog);
+    }
+
+    /** Persists + activates one session's grant set (#26); returns a
+     *  readable error or null. Activation itself is async agent-side;
+     *  a failure rolls the stored set back and reports via onStatus. */
+    private String saveAdditionalDirectories(String sessionId, List<String> grants) {
+        if (mService == null) return "backend unavailable";
+        return mService.samuraSetAdditionalDirectories(sessionId, grants);
     }
 
     private void switchToSession(String sessionId) {

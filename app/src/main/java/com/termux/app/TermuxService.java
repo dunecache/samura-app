@@ -381,6 +381,27 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         return mSamuraBackend == null ? null : mSamuraBackend.getActiveSessionId();
     }
 
+    /** Additional directory grants stored for a session (#26); empty
+     *  when no backend exists yet or the session has none. */
+    public List<String> getSamuraAdditionalDirectories(String sessionId) {
+        return mSamuraBackend == null
+            ? Collections.<String>emptyList()
+            : mSamuraBackend.getAdditionalDirectories(sessionId);
+    }
+
+    /**
+     * Replaces a session's additional directory grants (#26). Returns
+     * {@code null} on success or a readable error (validation or
+     * backend unavailable) for the caller to toast; nothing is
+     * persisted on error.
+     */
+    public String samuraSetAdditionalDirectories(String sessionId,
+                                                 List<String> directories) {
+        SamuraBackend backend = mSamuraBackend;
+        if (backend == null) return "backend unavailable";
+        return backend.setAdditionalDirectories(sessionId, directories);
+    }
+
     /** Pending permission snapshots for (re)presentation by the driver. */
     public List<JSONObject> getSamuraPendingPermissionSnapshots() {
         return mSamuraBackend == null

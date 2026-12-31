@@ -630,6 +630,83 @@ public final class SamuraBackend {
         }
     }
 
+    /** Additional directory grants stored for a session (#26); empty
+     *  when the session is unknown or has none. */
+    public List<String> getAdditionalDirectories(String sessionId) {
+        if (sessionId == null || registry == null) {
+            return java.util.Collections.emptyList();
+        }
+        synchronized (lock) {
+            return registry.getAdditionalDirectories(sessionId);
+        }
+    }
+
+    /**
+     * Replaces a session's additional directory grants (#26) and applies
+     * them agent-side. Validation mirrors the agent's rules plus local
+     * existence checks ({@link AdditionalDirectories}) and rejects the
+     * whole set readably when any entry is invalid — grants are never
+     * partially widened. On success the normalized set is persisted per
+     * session and, when a handle is live, activated immediately via
+     * {@code session/resume} (which re-activates roots without replaying
+     * history; its config result is deliberately not stored, so chips
+     * and the active session never move). With no live handle the grants
+     * persist and ride the next load/resume. Returns {@code null} on
+     * success or a readable error.
+     */
+    public String setAdditionalDirectories(final String sessionId,
+                                           List<String> requested) {
+        if (sessionId == null || sessionId.isEmpty() || registry == null) {
+            return "Unknown session";
+        }
+        final String sid = sessionId;
+        final AcpHandle h = handle;
+        final String cwd;
+        final List<String> previous;
+        synchronized (lock) {
+            SessionRegistry.SessionInfo info = registry.get(sid);
+            if (info == null) return "Unknown session: " + sid;
+            cwd = info.cwd != null && !info.cwd.isEmpty()
+                    ? info.cwd : homeDir.getPath();
+            previous = registry.getAdditionalDirectories(sid);
+        }
+        AdditionalDirectories.Result result =
+                AdditionalDirectories.validate(requested, cwd);
+        if (!result.isOk()) return result.error;
+        final List<String> grants = result.directories;
+        synchronized (lock) {
+            if (registry.get(sid) == null) return "Unknown session: " + sid;
+            registry.setAdditionalDirectories(sid, grants);
+            registry.save();
+        }
+        if (h == null || !h.isAlive()) return null;
+        h.client().resumeSession(sid, cwd, null, grants,
+                new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject r) {
+                        // Activation only: resume's configOptions are
+                        // unchanged by a root change and must not fire
+                        // onConfigChanged (no chip/active movement).
+                    }
+                }, new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject error) {
+                        String message = error == null ? "unknown error"
+                                : error.optString("message", error.toString());
+                        boolean restored = false;
+                        synchronized (lock) {
+                            if (handle == h && registry.get(sid) != null) {
+                                registry.setAdditionalDirectories(sid, previous);
+                                registry.save();
+                                restored = true;
+                            }
+                        }
+                        listener.onStatus("additional directories failed ["
+                                + sid + "]: " + message
+                                + (restored ? " (previous grants restored)" : ""));
+                    }
+                });
+        return null;
+    }
+
     /**
      * Asks the agent to switch one config option (model/effort/mode) for a
      * session. Only an agent-confirmed success (a refreshed configOptions
@@ -921,7 +998,11 @@ public final class SamuraBackend {
         }
         SessionRegistry.SessionInfo info = registry.get(sessionId);
         String cwd = info != null && info.cwd != null ? info.cwd : homeDir.getPath();
-        h.client().loadSession(sessionId, cwd, new Consumer<JSONObject>() {
+        // Stored grants ride every load (#26): the agent replaces the
+        // session's root set with this request's, so omitting them
+        // would silently drop previously granted directories.
+        h.client().loadSession(sessionId, cwd, null,
+                getAdditionalDirectories(sessionId), new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 List<ConfigOptionInfo> stored;
                 synchronized (lock) {
@@ -1066,6 +1147,19 @@ public final class SamuraBackend {
             if (registry != null) {
                 for (AgentSessionInfo info : snapshot) {
                     registry.upsert(info.sessionId, info.cwd, info.title);
+                    // #26: session/list echoes the agent-stored grants.
+                    // Adopt a reported set, but never clear local grants
+                    // from an absent field: a just-made local grant whose
+                    // resume-activation is still in flight would race a
+                    // refresh landing first, and every local change is
+                    // activated via load/resume anyway, which rewrites
+                    // the agent-side metadata either way.
+                    if (!info.additionalDirectories.isEmpty()
+                            || registry.getAdditionalDirectories(
+                                    info.sessionId).isEmpty()) {
+                        registry.setAdditionalDirectories(info.sessionId,
+                                info.additionalDirectories);
+                    }
                 }
                 if (complete) {
                     String activeId = registry.getActiveId();
@@ -1202,7 +1296,11 @@ public final class SamuraBackend {
         final String cwd = info != null && info.cwd != null && !info.cwd.isEmpty()
                 ? info.cwd : homeDir.getPath();
         final String sourceTitle = info == null ? null : info.title;
-        h.client().forkSession(sid, cwd, new Consumer<AcpClient.NewSessionResult>() {
+        // Forks inherit the source's grants (#26): pass them explicitly,
+        // or the agent's replace-with-request activation drops them.
+        final List<String> sourceDirs = getAdditionalDirectories(sid);
+        h.client().forkSession(sid, cwd, null, sourceDirs,
+                new Consumer<AcpClient.NewSessionResult>() {
             @Override public void accept(AcpClient.NewSessionResult result) {
                 List<ConfigOptionInfo> stored;
                 boolean stale;
@@ -1211,7 +1309,7 @@ public final class SamuraBackend {
                     stored = null;
                     if (!stale) {
                         registry.put(new SessionRegistry.SessionInfo(
-                                result.sessionId, cwd, sourceTitle));
+                                result.sessionId, cwd, sourceTitle, sourceDirs));
                         registry.save();
                         // Supersede refreshes started before this fork
                         // (their snapshots predate it), mirroring
@@ -1263,7 +1361,10 @@ public final class SamuraBackend {
         }
         SessionRegistry.SessionInfo info = registry.get(sessionId);
         String cwd = info != null && info.cwd != null ? info.cwd : homeDir.getPath();
-        h.client().resumeSession(sessionId, cwd, new Consumer<JSONObject>() {
+        // Stored grants ride resume too (#26), same replace semantics
+        // as load.
+        h.client().resumeSession(sessionId, cwd, null,
+                getAdditionalDirectories(sessionId), new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 List<ConfigOptionInfo> stored;
                 synchronized (lock) {
@@ -1965,7 +2066,10 @@ public final class SamuraBackend {
         SessionRegistry.SessionInfo info = active == null ? null : registry.get(active);
         if (info != null) {
             final String activeId = active;
-            h.client().loadSession(active, info.cwd, new Consumer<JSONObject>() {
+            // Grants ride the respawn load too (#26), or the agent's
+            // replace-with-request activation would drop them.
+            h.client().loadSession(active, info.cwd, null,
+                    getAdditionalDirectories(active), new Consumer<JSONObject>() {
                 @Override public void accept(JSONObject r) {
                     List<ConfigOptionInfo> stored;
                     synchronized (lock) {

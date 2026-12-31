@@ -17,6 +17,7 @@ import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -176,6 +177,7 @@ public class SamuraBackendTest {
         final List<JSONObject> deleteParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> forkParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> resumeParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> loadParamsJson = new CopyOnWriteArrayList<>();
         final List<JSONObject> closeParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> steeringParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> promptParams = new CopyOnWriteArrayList<>();
@@ -372,6 +374,12 @@ public class SamuraBackendTest {
                     + newId + "\",\"configOptions\":" + configOptionsJson() + "}}");
             } else if ("session/load".equals(method)) {
                 JSONObject loadParams = msg.optJSONObject("params");
+                if (loadParams != null) {
+                    try {
+                        loadParamsJson.add(new JSONObject(loadParams.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
                 addAgentSessionIfAbsent(
                         loadParams == null ? "" : loadParams.optString("sessionId", ""),
                         loadParams == null ? "" : loadParams.optString("cwd", ""));
@@ -2438,6 +2446,167 @@ public class SamuraBackendTest {
                     "ses_other".equals(p.optString("sessionId", ""))
                             && "/work/other".equals(p.optString("cwd", ""))));
             assertTrue(listener.configChangedSessions.contains("ses_other"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    // --- additional directories (#26) ---
+
+    private static boolean paramsHaveDirs(JSONObject params, List<String> expected) {
+        if (params == null || !params.has("additionalDirectories")) return false;
+        JSONArray dirs = params.optJSONArray("additionalDirectories");
+        if (dirs == null || dirs.length() != expected.size()) return false;
+        for (int i = 0; i < dirs.length(); i++) {
+            if (!expected.get(i).equals(dirs.optString(i, ""))) return false;
+        }
+        return true;
+    }
+
+    @Test
+    public void additionalDirectoriesValidatedPersistedAndSentOnLoad() throws Exception {
+        String grant = Files.createTempDirectory("samura-grant").toFile()
+                .getCanonicalPath();
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            // Messy spelling ("<dir>/.") is canonicalized.
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList(grant + "/.")));
+            await("grant active via resume", () -> factory.server(0).resumeParams
+                    .stream().anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(grant))));
+            await("grant read back", () -> backend
+                    .getAdditionalDirectories(sessionId)
+                    .equals(Collections.singletonList(grant)));
+
+            // Persisted per session across registry reload.
+            SessionRegistry reloaded = new SessionRegistry(store);
+            reloaded.load();
+            assertEquals(Collections.singletonList(grant),
+                    reloaded.getAdditionalDirectories(sessionId));
+
+            // Stored grants ride every load (replace semantics).
+            int loadsBefore = factory.server(0).loadParamsJson.size();
+            backend.loadSession(sessionId);
+            await("load carries grants", () -> factory.server(0).loadParamsJson
+                    .stream().skip(loadsBefore).anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(grant))));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void additionalDirectoriesInvalidRejectedReadably() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            String relative = backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList("relative/dir"));
+            assertNotNull(relative);
+            assertTrue(relative.contains("absolute"));
+            String missing = backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList("/no/such/path/here"));
+            assertNotNull(missing);
+            assertTrue(missing.contains("does not exist"));
+            assertTrue(backend.getAdditionalDirectories(sessionId).isEmpty());
+
+            // Nothing was persisted or sent as a grant: the next load
+            // carries an explicit empty list, never the rejected paths.
+            int loadsBefore = factory.server(0).loadParamsJson.size();
+            backend.loadSession(sessionId);
+            await("load after rejection", () -> factory.server(0).loadParamsJson
+                    .stream().skip(loadsBefore).anyMatch(p ->
+                            p.has("additionalDirectories")
+                            && p.optJSONArray("additionalDirectories").length() == 0));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void additionalDirectoriesActivationFailureRestoresPrevious() throws Exception {
+        String first = Files.createTempDirectory("samura-grant1").toFile()
+                .getCanonicalPath();
+        String second = Files.createTempDirectory("samura-grant2").toFile()
+                .getCanonicalPath();
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList(first)));
+            await("first grant activated", () -> factory.server(0).resumeParams
+                    .stream().anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(first))));
+
+            factory.server(0).resumeError = true;
+            assertNull("optimistic save; failure surfaces async",
+                    backend.setAdditionalDirectories(sessionId,
+                            Collections.singletonList(second)));
+            final String prefix = "additional directories failed [" + sessionId + "]";
+            await("failure reported", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.startsWith(prefix)
+                            && s.contains("previous grants restored")));
+            await("previous grants restored", () -> backend
+                    .getAdditionalDirectories(sessionId)
+                    .equals(Collections.singletonList(first)));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void additionalDirectoriesFullRemovalSendsExplicitEmpty() throws Exception {
+        String grant = Files.createTempDirectory("samura-grant3").toFile()
+                .getCanonicalPath();
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList(grant)));
+            await("grant activated", () -> factory.server(0).resumeParams
+                    .stream().anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(grant))));
+
+            // Removing the last grant must reach the agent (explicit
+            // empty list), or the old root would keep working.
+            final int resumesBefore = factory.server(0).resumeParams.size();
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.<String>emptyList()));
+            await("empty grant list sent", () -> factory.server(0).resumeParams
+                    .stream().skip(resumesBefore).anyMatch(p -> paramsHaveDirs(p,
+                            Collections.<String>emptyList())));
+            assertTrue(backend.getAdditionalDirectories(sessionId).isEmpty());
         } finally {
             backend.stop();
         }

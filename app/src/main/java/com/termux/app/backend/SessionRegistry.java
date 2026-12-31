@@ -24,11 +24,34 @@ public final class SessionRegistry {
         public final String sessionId;
         public String cwd;
         public String title;
+        /** Additional directory grants for this session (#26), in grant
+         *  order; empty when none. Persisted with the session record and
+         *  passed to the agent on new/load/resume/fork, so a grant made
+         *  once survives restarts without re-adding. */
+        public List<String> additionalDirectories = new ArrayList<>();
 
         public SessionInfo(String sessionId, String cwd, String title) {
+            this(sessionId, cwd, title, null);
+        }
+
+        public SessionInfo(String sessionId, String cwd, String title,
+                           List<String> additionalDirectories) {
             this.sessionId = sessionId;
             this.cwd = cwd;
             this.title = title;
+            setAdditionalDirectories(additionalDirectories);
+        }
+
+        private void setAdditionalDirectories(List<String> dirs) {
+            additionalDirectories = new ArrayList<>();
+            if (dirs != null) {
+                for (String dir : dirs) {
+                    if (dir != null && !dir.isEmpty()
+                            && !additionalDirectories.contains(dir)) {
+                        additionalDirectories.add(dir);
+                    }
+                }
+            }
         }
     }
 
@@ -77,8 +100,17 @@ public final class SessionRegistry {
                     if (o == null) continue;
                     String id = o.optString("sessionId", "");
                     if (id.isEmpty()) continue;
+                    java.util.List<String> dirs = new ArrayList<>();
+                    JSONArray dirArr = o.optJSONArray("additionalDirectories");
+                    if (dirArr != null) {
+                        for (int d = 0; d < dirArr.length(); d++) {
+                            String dir = dirArr.optString(d, "");
+                            if (!dir.isEmpty()) dirs.add(dir);
+                        }
+                    }
                     byId.put(id, new SessionInfo(id, o.optString("cwd", ""),
-                        o.has("title") && !o.isNull("title") ? o.optString("title") : null));
+                        o.has("title") && !o.isNull("title") ? o.optString("title") : null,
+                        dirs));
                 }
             }
             String active = store.get(KEY_ACTIVE);
@@ -126,6 +158,12 @@ public final class SessionRegistry {
                 o.put("sessionId", info.sessionId);
                 o.put("cwd", info.cwd == null ? "" : info.cwd);
                 if (info.title != null) o.put("title", info.title);
+                if (info.additionalDirectories != null
+                        && !info.additionalDirectories.isEmpty()) {
+                    JSONArray dirArr = new JSONArray();
+                    for (String dir : info.additionalDirectories) dirArr.put(dir);
+                    o.put("additionalDirectories", dirArr);
+                }
                 arr.put(o);
             }
             store.put(KEY_SESSIONS, arr.toString());
@@ -175,6 +213,35 @@ public final class SessionRegistry {
         }
         if (cwd != null && !cwd.isEmpty()) existing.cwd = cwd;
         if (title != null && !title.isEmpty()) existing.title = title;
+    }
+
+    /**
+     * Additional directory grants for one session (#26); a copy, empty
+     * when the session is unknown or has none. Grants are already
+     * validated by the backend before storage; this accessor never
+     * widens access on its own.
+     */
+    public synchronized List<String> getAdditionalDirectories(String sessionId) {
+        SessionInfo info = sessionId == null ? null : byId.get(sessionId);
+        if (info == null || info.additionalDirectories == null) {
+            return new ArrayList<>();
+        }
+        return new ArrayList<>(info.additionalDirectories);
+    }
+
+    /**
+     * Replaces one known session's additional directory grants (#26)
+     * wholesale (the agent treats the list as the complete resulting
+     * set on load/resume). Unknown sessions are a no-op — it must never
+     * resurrect a deleted or pruned entry. Callers persist via
+     * {@link #save()}.
+     */
+    public synchronized void setAdditionalDirectories(String sessionId,
+                                                      List<String> dirs) {
+        if (sessionId == null) return;
+        SessionInfo info = byId.get(sessionId);
+        if (info == null) return;
+        info.setAdditionalDirectories(dirs);
     }
 
     /** Updates only the title of a known session; unknown ids (and a

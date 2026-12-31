@@ -47,6 +47,40 @@ public class SessionRegistryTest {
     }
 
     @Test
+    public void additionalDirectoriesRoundTripAndReplace() {
+        MemStore store = new MemStore();
+        SessionRegistry reg = new SessionRegistry(store);
+        reg.load();
+        reg.put(new SessionRegistry.SessionInfo("ses_1", "/home/a", "A",
+                Arrays.asList("/data/one", "/data/two", "/data/one")));
+        reg.put(new SessionRegistry.SessionInfo("ses_2", "/home/b", null));
+        reg.save();
+
+        SessionRegistry reg2 = new SessionRegistry(store);
+        reg2.load();
+        // Duplicates collapsed at construction; order preserved.
+        assertEquals(Arrays.asList("/data/one", "/data/two"),
+                reg2.getAdditionalDirectories("ses_1"));
+        assertTrue(reg2.getAdditionalDirectories("ses_2").isEmpty());
+        assertTrue(reg2.getAdditionalDirectories("ses_unknown").isEmpty());
+
+        // Unknown sessions cannot be resurrected by a grant write.
+        reg2.setAdditionalDirectories("ses_unknown",
+                Arrays.asList("/data/x"));
+        assertNull(reg2.get("ses_unknown"));
+
+        // Wholesale replace (incl. full removal) survives the store.
+        reg2.setAdditionalDirectories("ses_1", Arrays.asList("/data/three"));
+        reg2.save();
+        SessionRegistry reg3 = new SessionRegistry(store);
+        reg3.load();
+        assertEquals(Arrays.asList("/data/three"),
+                reg3.getAdditionalDirectories("ses_1"));
+        reg3.setAdditionalDirectories("ses_1", null);
+        assertTrue(reg3.getAdditionalDirectories("ses_1").isEmpty());
+    }
+
+    @Test
     public void upsertMergesWithoutClobberingKnownValues() {
         SessionRegistry reg = new SessionRegistry(new MemStore());
         reg.put(new SessionRegistry.SessionInfo("ses_1", "/home/a", "A"));

@@ -159,7 +159,17 @@ public final class AcpClient {
     public void newSessionFull(String cwd, JSONArray mcpServers,
                                final Consumer<NewSessionResult> onOk,
                                final Consumer<JSONObject> onErr) {
-        JSONObject params = sessionParams(null, cwd, mcpServers);
+        newSessionFull(cwd, mcpServers, null, onOk, onErr);
+    }
+
+    /** {@code session/new} with additional directory grants (#26): the
+     *  grants are stored on the created session agent-side. */
+    public void newSessionFull(String cwd, JSONArray mcpServers,
+                               List<String> additionalDirectories,
+                               final Consumer<NewSessionResult> onOk,
+                               final Consumer<JSONObject> onErr) {
+        JSONObject params = sessionParams(null, cwd, mcpServers,
+                additionalDirectories);
         transport.sendRequest("session/new", params, new Consumer<JSONObject>() {
             @Override
             public void accept(JSONObject result) {
@@ -189,7 +199,19 @@ public final class AcpClient {
      */
     public void loadSession(String sessionId, String cwd, JSONArray mcpServers,
                             Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
-        transport.sendRequest("session/load", sessionParams(sessionId, cwd, mcpServers),
+        loadSession(sessionId, cwd, mcpServers, null, onOk, onErr);
+    }
+
+    /**
+     * {@code session/load} with additional directory grants (#26): a
+     * non-empty list is sent as the complete resulting root set for the
+     * loaded session; null/empty omits the param entirely.
+     */
+    public void loadSession(String sessionId, String cwd, JSONArray mcpServers,
+                            List<String> additionalDirectories,
+                            Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        transport.sendRequest("session/load",
+                sessionParams(sessionId, cwd, mcpServers, additionalDirectories),
                 onOk, onErr, requestTimeoutMs);
     }
 
@@ -211,7 +233,18 @@ public final class AcpClient {
     public void forkSession(String sessionId, String cwd, JSONArray mcpServers,
                             final Consumer<NewSessionResult> onOk,
                             final Consumer<JSONObject> onErr) {
-        transport.sendRequest("session/fork", sessionParams(sessionId, cwd, mcpServers),
+        forkSession(sessionId, cwd, mcpServers, null, onOk, onErr);
+    }
+
+    /** Fork with additional directory grants (#26): the fork inherits
+     *  the source's roots only when the caller passes them (the agent
+     *  replaces the inherited set with this request's). */
+    public void forkSession(String sessionId, String cwd, JSONArray mcpServers,
+                            List<String> additionalDirectories,
+                            final Consumer<NewSessionResult> onOk,
+                            final Consumer<JSONObject> onErr) {
+        transport.sendRequest("session/fork",
+                sessionParams(sessionId, cwd, mcpServers, additionalDirectories),
                 new Consumer<JSONObject>() {
                     @Override
                     public void accept(JSONObject result) {
@@ -240,7 +273,20 @@ public final class AcpClient {
 
     public void resumeSession(String sessionId, String cwd, JSONArray mcpServers,
                               Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
-        transport.sendRequest("session/resume", sessionParams(sessionId, cwd, mcpServers),
+        resumeSession(sessionId, cwd, mcpServers, null, onOk, onErr);
+    }
+
+    /**
+     * {@code session/resume} with additional directory grants (#26):
+     * resume re-activates the given root set agent-side, which makes it
+     * the apply path for grant changes on an attached session (no
+     * replay, unlike load).
+     */
+    public void resumeSession(String sessionId, String cwd, JSONArray mcpServers,
+                              List<String> additionalDirectories,
+                              Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        transport.sendRequest("session/resume",
+                sessionParams(sessionId, cwd, mcpServers, additionalDirectories),
                 onOk, onErr, requestTimeoutMs);
     }
 
@@ -606,11 +652,34 @@ public final class AcpClient {
 
     private static JSONObject sessionParams(String sessionId, String cwd,
                                             JSONArray mcpServers) {
+        return sessionParams(sessionId, cwd, mcpServers, null);
+    }
+
+    /**
+     * Full lifecycle params (#26): {@code additionalDirectories} is
+     * sent whenever the caller supplies a list — including an explicit
+     * empty one, which is how a full removal clears the agent-side
+     * roots (the agent treats a present list as the complete resulting
+     * root set on load/resume/fork and stores it for
+     * {@code session/list} echo). {@code null} omits the key entirely,
+     * preserving the exact pre-#26 wire shape for callers that do not
+     * track grants.
+     */
+    private static JSONObject sessionParams(String sessionId, String cwd,
+                                            JSONArray mcpServers,
+                                            List<String> additionalDirectories) {
         JSONObject params = new JSONObject();
         try {
             if (sessionId != null) params.put("sessionId", sessionId);
             params.put("cwd", cwd);
             params.put("mcpServers", mcpServers == null ? new JSONArray() : mcpServers);
+            if (additionalDirectories != null) {
+                JSONArray dirs = new JSONArray();
+                for (String dir : additionalDirectories) {
+                    if (dir != null && !dir.isEmpty()) dirs.put(dir);
+                }
+                params.put("additionalDirectories", dirs);
+            }
         } catch (Exception ignored) {
         }
         return params;
