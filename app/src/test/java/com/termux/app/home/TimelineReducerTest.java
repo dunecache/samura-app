@@ -604,8 +604,7 @@ public class TimelineReducerTest {
                 + ",\\\"content\\\":{\\\"type\\\":\\\"resource_link\\\""
                 + ",\\\"uri\\\":\\\"file:///data/notes.md\\\",\\\"name\\\":\\\"notes.md\\\""
                 + ",\\\"mimeType\\\":\\\"text/markdown\\\",\\\"size\\\":42}}"));
-        reducer.setLoadMode(false);
-        TimelineReducer.Item item = reducer.getItems().get(0);
+        TimelineReducer.Item item = reducer.getEarlierItems().get(0);
         assertEquals("", item.body);
         assertEquals(1, item.attachments.size());
         Attachment display = item.attachments.get(0);
