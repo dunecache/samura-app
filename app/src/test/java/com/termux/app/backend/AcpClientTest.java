@@ -2,7 +2,6 @@ package com.termux.app.backend;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -576,7 +575,6 @@ public class AcpClientTest {
     }
 
     @Test
-    @Ignore("probe-#22")
     public void promptWithAttachmentsBuildsOrderedBlocks() throws Exception {
         Pipes pipes = new Pipes();
         try {
@@ -618,7 +616,6 @@ public class AcpClientTest {
     }
 
     @Test
-    @Ignore("probe-#22")
     public void attachmentOnlyPromptOmitsTextBlock() throws Exception {
         Pipes pipes = new Pipes();
         try {
@@ -642,7 +639,6 @@ public class AcpClientTest {
     }
 
     @Test
-    @Ignore("probe-#22")
     public void textOnlyPromptShapeUnchanged() throws Exception {
         Pipes pipes = new Pipes();
         try {
