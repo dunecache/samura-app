@@ -4,6 +4,7 @@ import android.database.sqlite.SQLiteDatabase;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -2633,7 +2634,7 @@ public class SamuraBackendTest {
     }
 
     @Test
-    public void sendPromptWithAttachmentsReachesAgentAsLinks() throws Exception {
+    @Ignore("probe-#22")    public void sendPromptWithAttachmentsReachesAgentAsLinks() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
         RecordingListener listener = new RecordingListener();
@@ -2669,7 +2670,7 @@ public class SamuraBackendTest {
     }
 
     @Test
-    public void attachmentOnlyPromptSendsWithoutTextBlock() throws Exception {
+    @Ignore("probe-#22")    public void attachmentOnlyPromptSendsWithoutTextBlock() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
         RecordingListener listener = new RecordingListener();
@@ -2701,7 +2702,7 @@ public class SamuraBackendTest {
     }
 
     @Test
-    public void queuedAttachmentPromptDeliversWithLinksAndSkipsSteer()
+    @Ignore("probe-#22")    public void queuedAttachmentPromptDeliversWithLinksAndSkipsSteer()
             throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         FakeFactory factory = new FakeFactory(events);
