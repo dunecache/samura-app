@@ -322,6 +322,28 @@ public class TimelineReducerTest {
     }
 
     @Test
+    public void availableCommandInfosCarryDescriptions() throws Exception {
+        // #29: the picker needs descriptions (and the optional input
+        // hint when an agent sends one), not just names.
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":["
+                + "{\"name\":\"compact\",\"description\":\"Compact the session\",\"input\":{\"hint\":\"<focus>\"}},"
+                + "{\"name\":\"run-skill\",\"description\":\"Skill: run tests\"},"
+                + "{\"name\":\"bare\"}]}"));
+        java.util.List<TimelineReducer.CommandInfo> infos =
+                reducer.getAvailableCommandInfos();
+        assertEquals(3, infos.size());
+        assertEquals("Compact the session", infos.get(0).description);
+        assertEquals("<focus>", infos.get(0).inputHint);
+        assertEquals("Skill: run tests", infos.get(1).description);
+        assertEquals("", infos.get(2).description);
+        // Names stay in lockstep for the legacy accessor.
+        assertEquals(java.util.Arrays.asList("compact", "run-skill", "bare"),
+                reducer.getAvailableCommands());
+    }
+
+    @Test
     public void unknownKindAndMalformedParamsIgnored() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(params("{\"sessionUpdate\":\"plan_update\",\"plan\":[]}"));

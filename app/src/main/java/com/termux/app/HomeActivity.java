@@ -2233,27 +2233,53 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private void updateSlashRow() {
         String text = mInput.getText() == null ? "" : mInput.getText().toString();
-        List<String> commands = mReducer.getAvailableCommands();
+        // Filtering lives in SlashCommands (#29): descriptions ride
+        // along, typing after the slash narrows the row, and a
+        // space-terminated token (complete command + arguments) hides
+        // it so the line sends normally.
+        List<TimelineReducer.CommandInfo> suggestions = SlashCommands.filter(
+                mReducer.getAvailableCommandInfos(), text);
         mSlashRow.removeAllViews();
-        if (!text.startsWith("/") || commands.isEmpty()) {
+        if (suggestions.isEmpty()) {
             mSlashScroll.setVisibility(View.GONE);
             return;
         }
-        for (String name : commands) {
-            mSlashRow.addView(makeSlashButton(name));
+        for (TimelineReducer.CommandInfo command : suggestions) {
+            mSlashRow.addView(makeSlashButton(command));
         }
         mSlashScroll.setVisibility(View.VISIBLE);
     }
 
-    private TextView makeSlashButton(final String name) {
-        TextView button = makeText("/" + name, 12f, mInkColor);
+    private TextView makeSlashButton(final TimelineReducer.CommandInfo command) {
+        final String name = command.name;
+        // "/name" in ink, then the agent description (and input hint
+        // when sent) muted: built-in commands, user commands, and
+        // skills read distinguishably by their descriptions (#29).
+        SpannableStringBuilder label = new SpannableStringBuilder("/" + name);
+        String detail = command.description;
+        if (command.inputHint != null && !command.inputHint.isEmpty()) {
+            detail = detail.isEmpty() ? command.inputHint
+                    : detail + " " + command.inputHint;
+        }
+        if (detail != null && !detail.isEmpty()) {
+            int start = label.length();
+            label.append(" \u2014 ").append(detail);
+            label.setSpan(new ForegroundColorSpan(mMuteColor), start,
+                    label.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        TextView button = makeText("", 12f, mInkColor);
+        button.setText(label);
         button.setTypeface(Typeface.MONOSPACE);
         button.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
         button.setPadding(dp(12), dp(8), dp(12), dp(8));
         button.setMinimumHeight(dp(44));
-        button.setGravity(Gravity.CENTER);
+        button.setGravity(Gravity.CENTER_VERTICAL);
+        button.setMaxLines(1);
+        button.setEllipsize(TextUtils.TruncateAt.END);
+        button.setMaxWidth(dp(300));
         button.setClickable(true);
         button.setFocusable(true);
+        button.setContentDescription(label.toString());
         LinearLayout.LayoutParams params =
             new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2261,9 +2287,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         button.setLayoutParams(params);
         button.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                String value = "/" + name;
-                mInput.setText(value);
-                mInput.setSelection(value.length());
+                // Insert at the cursor, preserving text around the
+                // token (#29) instead of replacing the whole input.
+                String current = mInput.getText() == null ? ""
+                        : mInput.getText().toString();
+                int cursor = mInput.getSelectionStart();
+                if (cursor < 0) cursor = current.length();
+                SlashCommands.InsertResult result =
+                        SlashCommands.insertAtCursor(current, cursor, name);
+                mInput.setText(result.text);
+                mInput.setSelection(result.cursor);
             }
         });
         return button;

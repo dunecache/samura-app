@@ -44,6 +44,41 @@ public final class TimelineReducer {
      *  text of the item currently streaming while a prompt is in flight. */
     public static final String STREAMING_CURSOR = " \u258d";
 
+    /** One entry of an {@code available_commands_update} (#29): a
+     *  slash command (built-in, user-defined, or a skill — the agent
+     *  sends them all in the one list) with its human description.
+     *  The optional input hint is schema-allowed but not emitted by
+     *  the pinned agent; parsed when present. */
+    public static final class CommandInfo {
+        public final String name;
+        public final String description;
+        public final String inputHint;
+
+        public CommandInfo(String name, String description, String inputHint) {
+            this.name = name == null ? "" : name;
+            this.description = description == null ? "" : description;
+            this.inputHint = inputHint == null ? "" : inputHint;
+        }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof CommandInfo)) return false;
+            CommandInfo other = (CommandInfo) o;
+            return name.equals(other.name)
+                    && description.equals(other.description)
+                    && inputHint.equals(other.inputHint);
+        }
+
+        @Override public int hashCode() {
+            return java.util.Objects.hash(name, description, inputHint);
+        }
+
+        @Override public String toString() {
+            return "CommandInfo{name=" + name + ",description=" + description
+                    + ",inputHint=" + inputHint + "}";
+        }
+    }
+
     /** One timeline row. Fields are mutated by the reducer as updates
      *  arrive; {@link #getItems()} returns a snapshot list of the live
      *  items (immutable-ish: treat the items themselves as read-only). */
@@ -156,6 +191,9 @@ public final class TimelineReducer {
      *  completion message stream (best-effort; shape unproven). */
     private final Map<String, Item> subagentChunksByKey = new HashMap<>();
     private final List<String> availableCommands = new ArrayList<>();
+    /** Full command entries (#29) parallel to {@code availableCommands}:
+     *  names plus descriptions for the slash-row picker. */
+    private final List<CommandInfo> availableCommandInfos = new ArrayList<>();
     private long usageUsed;
     private long usageSize;
     private final Clock clock;
@@ -268,13 +306,25 @@ public final class TimelineReducer {
                 JSONArray arr = update.optJSONArray("availableCommands");
                 if (arr != null) {
                     List<String> names = new ArrayList<>();
+                    List<CommandInfo> infos = new ArrayList<>();
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject o = arr.optJSONObject(i);
                         String name = o != null ? o.optString("name", "") : arr.optString(i, "");
-                        if (!name.isEmpty()) names.add(name);
+                        if (name.isEmpty()) continue;
+                        names.add(name);
+                        String description = o != null
+                                ? o.optString("description", "") : "";
+                        String hint = "";
+                        if (o != null) {
+                            JSONObject input = o.optJSONObject("input");
+                            if (input != null) hint = input.optString("hint", "");
+                        }
+                        infos.add(new CommandInfo(name, description, hint));
                     }
                     availableCommands.clear();
                     availableCommands.addAll(names);
+                    availableCommandInfos.clear();
+                    availableCommandInfos.addAll(infos);
                 }
             }
             // Unknown kinds are ignored by design.
@@ -321,6 +371,7 @@ public final class TimelineReducer {
         subagentByChildSession.clear();
         subagentChunksByKey.clear();
         availableCommands.clear();
+        availableCommandInfos.clear();
         usageUsed = 0;
         usageSize = 0;
         promptInFlight = false;
@@ -526,6 +577,12 @@ public final class TimelineReducer {
 
     public synchronized List<String> getAvailableCommands() {
         return new ArrayList<>(availableCommands);
+    }
+
+    /** Full command entries (name + description) from the latest
+     *  {@code available_commands_update}; empty before the first. */
+    public synchronized List<CommandInfo> getAvailableCommandInfos() {
+        return new ArrayList<>(availableCommandInfos);
     }
 
     private void handleUserChunk(JSONObject update) {
