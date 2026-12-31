@@ -192,6 +192,20 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // in DiffLines.
     private static final int DIFF_MAX_RENDERED_LINES = 120;
 
+    // Composer attachment picker (#22): request code + the text MIME
+    // types offered in slice 1 (capability stub is text-only until the
+    // model catalog lands; byte classification remains the authority).
+    private static final int REQ_ATTACH_FILES = 4101;
+    private static final String[] ATTACH_TEXT_MIME_TYPES = {
+            "text/plain", "text/markdown", "text/x-markdown",
+            "text/x-java-source", "text/javascript", "text/x-python",
+            "text/x-csrc", "text/x-c++src", "text/x-kotlin",
+            "text/x-shellscript", "text/yaml", "application/yaml",
+            "text/x-yaml", "application/json", "application/xml",
+            "text/xml", "text/csv", "text/html", "text/css",
+            "image/svg+xml"
+    };
+
     private static final int MD_TEXT = 0;
     private static final int MD_CODE = 1;
     private static final int MD_TABLE = 2;
@@ -212,6 +226,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // USER: root text itself or its bubble. AGENT rows render
         // markdown into markdownView instead (textView stays null).
         TextView textView;
+        // USER bubble attachments (#22): chip column inside the sent
+        // bubble above the text; rebuilt only when the item or its
+        // attachment count changes (userAttachmentsItem/Count cache).
+        LinearLayout userAttachmentsView;
+        TimelineReducer.Item userAttachmentsItem;
+        int userAttachmentsCount = -1;
         // AGENT markdown (#28): column of pooled segment children,
         // plus the last source/segments rendered into it, so an
         // unchanged rebind (including a per-chunk rebind whose text
@@ -450,6 +470,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private LinearLayout mSlashRow;
     private EditText mInput;
     private ImageView mSendButton;
+    // Composer attachments (#22): attach button + pending-chip tray.
+    private ImageView mAttachButton;
+    private View mAttachTray;
+    private LinearLayout mAttachRow;
+    /** Staged copies awaiting send, in pick order. */
+    private final List<Attachment> mPendingAttachments = new ArrayList<>();
+    /** Picker URIs waiting for sequential staging (budget-exact). */
+    private final List<Uri> mStagingQueue = new ArrayList<>();
+    private boolean mStagingInFlight;
     private TextView mModeChip;
     private TextView mModelChip;
     private TextView mEffortChip;
@@ -930,6 +959,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSlashRow = findViewById(R.id.home_slash_row);
         mInput = findViewById(R.id.home_input);
         mSendButton = findViewById(R.id.home_send_button);
+        mAttachButton = findViewById(R.id.home_attach_button);
+        mAttachTray = findViewById(R.id.home_attach_tray);
+        mAttachRow = findViewById(R.id.home_attach_row);
+        if (mAttachButton != null) {
+            mAttachButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    launchAttachPicker();
+                }
+            });
+        }
         mModeChip = findViewById(R.id.home_mode_chip);
         mModelChip = findViewById(R.id.home_model_chip);
         mEffortChip = findViewById(R.id.home_effort_chip);
@@ -1321,6 +1360,194 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateStatusSubline();
     }
 
+    /**
+     * Opens the system file picker for composer attachments (#22).
+     * Slice 1 offers text kinds only (the capability stub resolves
+     * text-only until the model catalog lands); the staged bytes are
+     * classified authoritatively before anything is kept.
+     */
+    private void launchAttachPicker() {
+        if (mService == null || mActiveSessionId == null || mInFlight) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, ATTACH_TEXT_MIME_TYPES);
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(intent, REQ_ATTACH_FILES);
+        } catch (ActivityNotFoundException e) {
+            showToast("No file picker available");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_ATTACH_FILES
+                || resultCode != RESULT_OK || data == null) {
+            return;
+        }
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        mStagingQueue.addAll(uris);
+        stageNextAttachment();
+    }
+
+    /**
+     * Stages queued picks one at a time (#22): sequential staging keeps
+     * the remaining per-prompt budget exact. A stage that lands after a
+     * session transition is discarded rather than leaking into the new
+     * session's composer.
+     */
+    private void stageNextAttachment() {
+        if (mStagingInFlight) return;
+        final Uri uri = mStagingQueue.isEmpty()
+                ? null : mStagingQueue.remove(0);
+        if (uri == null || mService == null) {
+            updateComposerState();
+            return;
+        }
+        final String sessionId = mActiveSessionId;
+        mStagingInFlight = true;
+        updateComposerState();
+        long remaining = AttachmentStore.MAX_TOTAL_BYTES
+                - pendingAttachmentBytes();
+        mService.samuraStageAttachment(uri, remaining,
+            new java.util.function.Consumer<Attachment>() {
+                @Override public void accept(final Attachment staged) {
+                    mMainHandler.post(new Runnable() {
+                        @Override public void run() {
+                            mStagingInFlight = false;
+                            if (sessionId != null
+                                    && sessionId.equals(mActiveSessionId)
+                                    && mService != null) {
+                                mPendingAttachments.add(staged);
+                            } else if (mService != null) {
+                                mService.samuraDiscardAttachment(staged.token);
+                            }
+                            rebuildAttachTray();
+                            updateComposerState();
+                            stageNextAttachment();
+                        }
+                    });
+                }
+            },
+            new java.util.function.Consumer<String>() {
+                @Override public void accept(final String error) {
+                    mMainHandler.post(new Runnable() {
+                        @Override public void run() {
+                            mStagingInFlight = false;
+                            showToast(error);
+                            updateComposerState();
+                            stageNextAttachment();
+                        }
+                    });
+                }
+            });
+    }
+
+    private long pendingAttachmentBytes() {
+        long total = 0;
+        for (Attachment attachment : mPendingAttachments) {
+            total += attachment.sizeBytes;
+        }
+        return total;
+    }
+
+    /**
+     * Clears pending attachments and their staged copies (#22): session
+     * transitions funnel through here via {@link #resetTimelineState},
+     * so a switch/new/delete never inherits the old composer's files.
+     * Sent attachments are not pending anymore and are untouched.
+     */
+    private void clearPendingAttachments() {
+        mStagingQueue.clear();
+        if (!mPendingAttachments.isEmpty() && mService != null) {
+            for (Attachment attachment : mPendingAttachments) {
+                mService.samuraDiscardAttachment(attachment.token);
+            }
+        }
+        mPendingAttachments.clear();
+        rebuildAttachTray();
+    }
+
+    /** Rebuilds the pending-chip tray (#22) from the staged set. */
+    private void rebuildAttachTray() {
+        if (mAttachRow == null || mAttachTray == null) return;
+        mAttachRow.removeAllViews();
+        if (mPendingAttachments.isEmpty()) {
+            mAttachTray.setVisibility(View.GONE);
+            return;
+        }
+        mAttachTray.setVisibility(View.VISIBLE);
+        for (final Attachment attachment : mPendingAttachments) {
+            LinearLayout chip = new LinearLayout(this);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setMinimumHeight(dp(44));
+            LinearLayout.LayoutParams chipParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipParams.setMarginEnd(dp(14));
+            chip.setLayoutParams(chipParams);
+            TextView label = makeText(attachment.displayName + " \u00b7 "
+                    + formatAttachmentSize(attachment.sizeBytes),
+                    12.5f, mInkColor);
+            label.setMaxLines(1);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            label.setMaxWidth(dp(200));
+            chip.addView(label);
+            TextView remove = makeText("Remove", 12.5f, mBadColor);
+            remove.setTypeface(MEDIUM);
+            remove.setGravity(Gravity.CENTER);
+            remove.setMinimumWidth(dp(44));
+            remove.setMinimumHeight(dp(44));
+            remove.setPadding(dp(8), dp(10), dp(4), dp(10));
+            remove.setClickable(true);
+            remove.setFocusable(true);
+            remove.setContentDescription("Remove " + attachment.displayName);
+            LinearLayout.LayoutParams removeParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            removeParams.setMarginStart(dp(4));
+            remove.setLayoutParams(removeParams);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    mPendingAttachments.remove(attachment);
+                    if (mService != null) {
+                        mService.samuraDiscardAttachment(attachment.token);
+                    }
+                    rebuildAttachTray();
+                    updateComposerState();
+                }
+            });
+            chip.addView(remove);
+            mAttachRow.addView(chip);
+        }
+    }
+
+    /** Short human size for attachment chips ("42 B", "1.5 KB", "3.0 MB"). */
+    private static String formatAttachmentSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) {
+            return String.format(java.util.Locale.US, "%.1f KB",
+                    bytes / 1024.0);
+        }
+        return String.format(java.util.Locale.US, "%.1f MB",
+                bytes / (1024.0 * 1024.0));
+    }
+
     private void onSendClicked() {
         if (mService == null) return;
         if (mInFlight) {
@@ -1329,8 +1556,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         if (mActiveSessionId == null) return;
         String text = mInput.getText().toString().trim();
-        if (text.isEmpty()) return;
-        sendPromptText(text, true);
+        // Attachment-only sends are allowed (#22): text may be empty
+        // when staged files are pending. Neither is never sent.
+        if (text.isEmpty() && mPendingAttachments.isEmpty()) return;
+        List<Attachment> attachments = new ArrayList<>(mPendingAttachments);
+        mPendingAttachments.clear();
+        rebuildAttachTray();
+        sendPromptText(text, attachments, true);
     }
 
     /** Stop parity (#21, mockup {@code li.now.stopped}): cancel the
@@ -1359,6 +1591,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void sendPromptText(String text, boolean clearInput) {
+        sendPromptText(text, Collections.<Attachment>emptyList(), clearInput);
+    }
+
+    /**
+     * Shared send path (#22): the local echo carries the staged
+     * attachments for display, and the service sends text (when
+     * non-empty) plus one {@code resource_link} per file. Staged copies
+     * persist after send until the backend-start/session-delete sweep.
+     */
+    private void sendPromptText(String text, List<Attachment> attachments,
+                                boolean clearInput) {
         mLastSentText = text;
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
@@ -1367,13 +1610,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // echo and the streamed reply follow to the bottom.
         mBottomStick.resetToStuck();
         mReducer.onPromptStarted();
-        mReducer.appendLocalUser(text);
+        mReducer.appendLocalUser(text, attachments);
         mInFlight = true;
         renderTimeline();
         updateComposerState();
         updateStatusSubline();
         if (clearInput) mInput.setText("");
-        mService.samuraSendPrompt(mActiveSessionId, text);
+        mService.samuraSendPrompt(mActiveSessionId, text, attachments);
     }
 
     private void updateComposerState() {
@@ -1384,6 +1627,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setImageResource(
                 mInFlight ? R.drawable.ic_stop : R.drawable.ic_send);
         mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
+        // Attach (#22) is offered only with a live, idle session and no
+        // staging in flight (slice 1's capability stub is always
+        // resolved: text-only).
+        if (mAttachButton != null) {
+            boolean canAttach = hasSession && !mInFlight && !mStagingInFlight;
+            mAttachButton.setEnabled(canAttach);
+            mAttachButton.setAlpha(canAttach ? 1f : 0.4f);
+        }
         updateContinueRowState();
         updateConfigChips();
     }
@@ -2655,7 +2906,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         switch (item.kind) {
             case USER:
                 holder.item = item;
+                bindUserAttachments(holder, item);
                 setTextIfChanged(holder.textView, nullToEmpty(item.body));
+                // Attachment-only prompts have no text to show (#22).
+                holder.textView.setVisibility(
+                        nullToEmpty(item.body).isEmpty()
+                                ? View.GONE : View.VISIBLE);
                 break;
             case AGENT:
                 bindAgentHolder(holder, item);
@@ -2683,17 +2939,70 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         row.setPadding(0, dp(8), 0, dp(8));
         holder.root = row;
 
-        holder.textView = makeText("", 14f, mInkColor);
-        holder.textView.setBackground(
+        // Sent bubble (#22): a vertical column inside the existing
+        // sent background — attachment chips on top (when the prompt
+        // carried files), prompt text below.
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.VERTICAL);
+        bubble.setBackground(
             ContextCompat.getDrawable(this, R.drawable.home_sent_background));
-        holder.textView.setPadding(dp(14), dp(10), dp(14), dp(10));
+        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.gravity = Gravity.END;
         params.setMargins(dp(40), 0, 0, 0);
-        holder.textView.setLayoutParams(params);
-        row.addView(holder.textView);
+        bubble.setLayoutParams(params);
+
+        holder.userAttachmentsView = new LinearLayout(this);
+        holder.userAttachmentsView.setOrientation(LinearLayout.VERTICAL);
+        holder.userAttachmentsView.setVisibility(View.GONE);
+        bubble.addView(holder.userAttachmentsView);
+
+        holder.textView = makeText("", 14f, mInkColor);
+        bubble.addView(holder.textView);
+        row.addView(bubble);
         return holder;
+    }
+
+    /**
+     * Sent-bubble attachment chips (#22): one muted label row per file
+     * (name + size), display-only. Rebuilt only when the bound item or
+     * its attachment count changed, so ordinary rebinds (streaming
+     * replies below) skip the work.
+     */
+    private void bindUserAttachments(ItemViewHolder holder,
+                                     TimelineReducer.Item item) {
+        if (holder.userAttachmentsView == null) return;
+        List<Attachment> attachments = item.attachments == null
+                ? Collections.<Attachment>emptyList() : item.attachments;
+        if (holder.userAttachmentsItem == item
+                && holder.userAttachmentsCount == attachments.size()) {
+            return;
+        }
+        holder.userAttachmentsItem = item;
+        holder.userAttachmentsCount = attachments.size();
+        holder.userAttachmentsView.removeAllViews();
+        if (attachments.isEmpty()) {
+            holder.userAttachmentsView.setVisibility(View.GONE);
+            return;
+        }
+        holder.userAttachmentsView.setVisibility(View.VISIBLE);
+        for (Attachment attachment : attachments) {
+            TextView chip = makeText(attachment.displayName + " \u00b7 "
+                    + formatAttachmentSize(attachment.sizeBytes),
+                    12.5f, mInkColor);
+            chip.setTypeface(MEDIUM);
+            chip.setMaxLines(1);
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setMaxWidth(dp(260));
+            LinearLayout.LayoutParams chipParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipParams.setMargins(0, 0, 0, dp(4));
+            chip.setLayoutParams(chipParams);
+            holder.userAttachmentsView.addView(chip);
+        }
     }
 
     private ItemViewHolder createAgentHolder() {
@@ -6313,6 +6622,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // session: a switch/adoption never inherits it (a session that
         // compacted in the background shows no stale status on return).
         mSessionStatus = "";
+        // Pending composer attachments belong to the old session's
+        // composer (#22): clear them and delete their staged copies so
+        // a switch/new/delete never inherits staged files.
+        clearPendingAttachments();
         mPendingConfig = null;
         mActiveConfigOptions = null;
         mChipRefreshAttempts = 0;

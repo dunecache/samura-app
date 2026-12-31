@@ -1,5 +1,8 @@
 package com.termux.app.home;
 
+import com.termux.app.backend.Attachment;
+import com.termux.app.backend.AttachmentKind;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -547,6 +550,104 @@ public class TimelineReducerTest {
         assertEquals("gone", item.diffOldText);
         assertEquals("", item.diffNewText);
         assertTrue("deletion-only diff still renders", item.hasDiff());
+    }
+
+    // --- composer attachments (#22) ---
+
+    private static Attachment stagedAttachment(String token, String name) {
+        return new Attachment(token, name, AttachmentKind.TEXT, "text/plain",
+                42, "/files/opencode/attachments/" + token + "/" + name);
+    }
+
+    @Test
+    public void localEchoCarriesAttachmentsAndAdoptionKeepsThem()
+            throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.appendLocalUser("look at this",
+                java.util.Collections.singletonList(
+                        stagedAttachment("tok1", "notes.md")));
+        TimelineReducer.Item echo = reducer.getItems().get(0);
+        assertEquals(1, echo.attachments.size());
+        assertEquals("notes.md", echo.attachments.get(0).displayName);
+        assertTrue(echo.attachments.get(0).hasLocalPath());
+
+        reducer.apply(chunk("user_message_chunk", "msg_1", "look at this"));
+        assertEquals("echo adopted, not duplicated",
+                1, reducer.getItems().size());
+        TimelineReducer.Item adopted = reducer.getItems().get(0);
+        assertEquals("msg_1", adopted.id);
+        assertEquals("staged set survives adoption",
+                1, adopted.attachments.size());
+        assertTrue(adopted.attachments.get(0).hasLocalPath());
+    }
+
+    @Test
+    public void attachmentOnlyEchoAdoptedByEmptyTextChunk() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.appendLocalUser("",
+                java.util.Collections.singletonList(
+                        stagedAttachment("tok2", "only.txt")));
+        reducer.apply(chunk("user_message_chunk", "msg_2", ""));
+        assertEquals(1, reducer.getItems().size());
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("msg_2", item.id);
+        assertEquals("", item.body);
+        assertEquals(1, item.attachments.size());
+    }
+
+    @Test
+    public void replayResourceLinkBecomesDisplayChips() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.setLoadMode(true);
+        reducer.apply(params(
+            "{\\\"sessionUpdate\\\":\\\"user_message_chunk\\\",\\\"messageId\\\":\\\"msg_3\\\""
+                + ",\\\"content\\\":{\\\"type\\\":\\\"resource_link\\\""
+                + ",\\\"uri\\\":\\\"file:///data/notes.md\\\",\\\"name\\\":\\\"notes.md\\\""
+                + ",\\\"mimeType\\\":\\\"text/markdown\\\",\\\"size\\\":42}}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("", item.body);
+        assertEquals(1, item.attachments.size());
+        Attachment display = item.attachments.get(0);
+        assertEquals("notes.md", display.displayName);
+        assertEquals(AttachmentKind.TEXT, display.kind);
+        assertEquals("text/markdown", display.mimeType);
+        assertEquals(42, display.sizeBytes);
+        assertEquals("display copies carry no local path",
+                null, display.path);
+        assertEquals("", display.token);
+    }
+
+    @Test
+    public void replayLinksDoNotDuplicateOntoLiveEcho() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.appendLocalUser("", java.util.Collections.singletonList(
+                stagedAttachment("tok4", "live.txt")));
+        reducer.apply(params(
+            "{\\\"sessionUpdate\\\":\\\"user_message_chunk\\\",\\\"messageId\\\":\\\"msg_4\\\""
+                + ",\\\"content\\\":{\\\"type\\\":\\\"resource_link\\\""
+                + ",\\\"uri\\\":\\\"file:///files/opencode/attachments/tok4/live.txt\\\""
+                + ",\\\"name\\\":\\\"live.txt\\\",\\\"mimeType\\\":\\\"text/plain\\\""
+                + ",\\\"size\\\":42}}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("msg_4", item.id);
+        assertEquals("echo's staged set stays authoritative",
+                1, item.attachments.size());
+        assertTrue(item.attachments.get(0).hasLocalPath());
+    }
+
+    @Test
+    public void textAndLinkChunksShareOneReplayItem() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(chunk("user_message_chunk", "msg_5", "see attached"));
+        reducer.apply(params(
+            "{\\\"sessionUpdate\\\":\\\"user_message_chunk\\\",\\\"messageId\\\":\\\"msg_5\\\""
+                + ",\\\"content\\\":{\\\"type\\\":\\\"resource_link\\\""
+                + ",\\\"uri\\\":\\\"file:///data/a.txt\\\",\\\"name\\\":\\\"a.txt\\\""
+                + ",\\\"mimeType\\\":\\\"text/plain\\\",\\\"size\\\":3}}"));
+        assertEquals(1, reducer.getItems().size());
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("see attached", item.body);
+        assertEquals(1, item.attachments.size());
     }
 
     /** Deterministic clock for streaming/duration assertions. */

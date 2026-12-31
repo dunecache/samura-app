@@ -2612,6 +2612,144 @@ public class SamuraBackendTest {
         }
     }
 
+    // --- composer attachments (#22) ---
+
+    private static Attachment stagedTextAttachment(String token, String name) {
+        return new Attachment(token, name, AttachmentKind.TEXT, "text/plain",
+                42, "/files/opencode/attachments/" + token + "/" + name);
+    }
+
+    private static boolean promptHasLink(JSONObject promptParams, String name) {
+        JSONArray prompt = promptParams.optJSONArray("prompt");
+        if (prompt == null) return false;
+        for (int i = 0; i < prompt.length(); i++) {
+            JSONObject block = prompt.optJSONObject(i);
+            if (block != null && "resource_link".equals(block.optString("type", ""))
+                    && name.equals(block.optString("name", ""))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Test
+    public void sendPromptWithAttachmentsReachesAgentAsLinks() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "see attached",
+                    Collections.singletonList(
+                            stagedTextAttachment("tok1", "notes.md")));
+            await("prompt recorded", () -> factory.server(0).promptParams
+                    .stream().anyMatch(p -> promptHasLink(p, "notes.md")));
+            JSONObject params = factory.server(0).promptParams.stream()
+                    .filter(p -> promptHasLink(p, "notes.md"))
+                    .findFirst().get();
+            JSONArray prompt = params.getJSONArray("prompt");
+            assertEquals(2, prompt.length());
+            assertEquals("text", prompt.getJSONObject(0).getString("type"));
+            assertEquals("see attached",
+                    prompt.getJSONObject(0).getString("text"));
+            JSONObject link = prompt.getJSONObject(1);
+            assertEquals("file:///files/opencode/attachments/tok1/notes.md",
+                    link.getString("uri"));
+            assertEquals(42, link.getLong("size"));
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void attachmentOnlyPromptSendsWithoutTextBlock() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "",
+                    Collections.singletonList(
+                            stagedTextAttachment("tok2", "only.txt")));
+            await("attachment-only prompt recorded",
+                    () -> factory.server(0).promptParams.stream()
+                            .anyMatch(p -> promptHasLink(p, "only.txt")));
+            JSONObject params = factory.server(0).promptParams.stream()
+                    .filter(p -> promptHasLink(p, "only.txt"))
+                    .findFirst().get();
+            JSONArray prompt = params.getJSONArray("prompt");
+            assertEquals("no empty text block", 1, prompt.length());
+            assertEquals("resource_link",
+                    prompt.getJSONObject(0).getString("type"));
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void queuedAttachmentPromptDeliversWithLinksAndSkipsSteer()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up",
+                    Collections.singletonList(
+                            stagedTextAttachment("tok3", "queued.txt")),
+                    d -> {
+                        dispatched[0] = d;
+                        latch.countDown();
+                    });
+
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            assertTrue("attachments never ride the steering extension",
+                    factory.server(0).steeringParams.isEmpty());
+            assertTrue(backend.hasQueuedPrompt(sessionId));
+
+            factory.promptGate.countDown();
+            await("queued prompt delivered with link",
+                    () -> factory.server(0).promptParams.size() >= 2
+                            && promptHasLink(
+                                    factory.server(0).promptParams.get(1),
+                                    "queued.txt"));
+            await("delivered prompt finished",
+                    () -> listener.promptFinishedSessions.contains(sessionId));
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
     @Test
     public void closeActiveSessionSuppressesAutoCreateButKeepsEntry() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();

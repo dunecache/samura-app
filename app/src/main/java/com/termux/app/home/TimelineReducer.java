@@ -1,5 +1,8 @@
 package com.termux.app.home;
 
+import com.termux.app.backend.Attachment;
+import com.termux.app.backend.AttachmentKind;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -133,6 +136,11 @@ public final class TimelineReducer {
          *  after {@code body} in the expanded subagent card; never a
          *  parent transcript item. */
         public String childBody;
+        /** Staged attachments on a USER item (#22), display metadata
+         *  only: live echoes carry the staged copies (with path);
+         *  replayed items carry path-less display copies rebuilt from
+         *  {@code resource_link} blocks. Empty for every other kind. */
+        public List<Attachment> attachments = new ArrayList<>();
         /** Prompt provider error classification (#error-display):
          *  set only on {@code ERROR} items; null elsewhere. */
         public PromptError.Kind errorKind;
@@ -354,10 +362,24 @@ public final class TimelineReducer {
      *  {@code user_message_chunk} carrying the same text adopts this item
      *  (records its messageId) instead of duplicating it. */
     public synchronized void appendLocalUser(String text) {
+        appendLocalUser(text, null);
+    }
+
+    /**
+     * Attachment-aware local echo (#22): {@code text} may be empty for
+     * an attachment-only prompt. The echo carries display copies of the
+     * staged attachments so the bubble renders chips immediately;
+     * replay reconciliation keeps them (see {@link #handleUserChunk}).
+     */
+    public synchronized void appendLocalUser(String text,
+                                             List<Attachment> attachments) {
         if (text == null) return;
         finishStreamingChunks(null);
         Item item = new Item(Kind.USER, null);
         item.body = text;
+        if (attachments != null && !attachments.isEmpty()) {
+            item.attachments = new ArrayList<>(attachments);
+        }
         item.status = Status.NONE;
         item.localEcho = true;
         items.add(item);
@@ -606,22 +628,34 @@ public final class TimelineReducer {
         finishStreamingChunks(null);
         String messageId = update.optString("messageId", "");
         String text = chunkText(update);
+        // Replay link blocks (#22): display attachments for cards that
+        // have none yet. A live local echo already carries its staged
+        // set, which stays authoritative — replay links never duplicate
+        // chips onto it.
+        List<Attachment> linkAttachments = chunkAttachments(update);
         if (!messageId.isEmpty()) {
             String key = chunkKey(Kind.USER, messageId);
             Item known = chunksByKey.get(key);
             if (known != null) {
                 known.body = nullToEmpty(known.body) + text;
+                if (known.attachments.isEmpty()) {
+                    known.attachments.addAll(linkAttachments);
+                }
                 return;
             }
             Item local = findLocalEcho(text);
             if (local != null) {
                 local.id = messageId;
                 local.localEcho = false;
+                if (local.attachments.isEmpty()) {
+                    local.attachments.addAll(linkAttachments);
+                }
                 chunksByKey.put(key, local);
                 return;
             }
             Item item = new Item(Kind.USER, messageId);
             item.body = text;
+            item.attachments.addAll(linkAttachments);
             item.status = Status.NONE;
             activeList().add(item);
             chunksByKey.put(key, item);
@@ -631,12 +665,68 @@ public final class TimelineReducer {
         Item last = lastItem();
         if (last != null && last.kind == Kind.USER) {
             last.body = nullToEmpty(last.body) + text;
+            if (last.attachments.isEmpty()) {
+                last.attachments.addAll(linkAttachments);
+            }
         } else {
             Item item = new Item(Kind.USER, "");
             item.body = text;
+            item.attachments.addAll(linkAttachments);
             item.status = Status.NONE;
             activeList().add(item);
         }
+    }
+
+    /**
+     * Display attachments from a user chunk's link blocks (#22):
+     * {@code resource_link}/{@code resource} content (single block per
+     * the schema; an array form is tolerated) becomes path-less display
+     * copies — name/mime/size only, since replayed local copies may be
+     * gone. Text chunks yield an empty list.
+     */
+    private static List<Attachment> chunkAttachments(JSONObject update) {
+        List<Attachment> out = new ArrayList<>();
+        JSONArray arr = update.optJSONArray("content");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                addLinkAttachment(out, arr.optJSONObject(i));
+            }
+            return out;
+        }
+        addLinkAttachment(out, update.optJSONObject("content"));
+        return out;
+    }
+
+    private static void addLinkAttachment(List<Attachment> out,
+                                          JSONObject block) {
+        if (block == null) return;
+        String type = block.optString("type", "");
+        if (!"resource_link".equals(type) && !"resource".equals(type)) {
+            return;
+        }
+        String mimeType = block.optString("mimeType", "");
+        String name = block.optString("name", "");
+        if (name.isEmpty()) {
+            String uri = block.optString("uri", "");
+            int slash = uri.lastIndexOf('/');
+            name = slash >= 0 ? uri.substring(slash + 1) : uri;
+            int query = name.indexOf('?');
+            if (query >= 0) name = name.substring(0, query);
+        }
+        if (name.isEmpty()) name = "file";
+        out.add(new Attachment("", name, kindForMime(mimeType), mimeType,
+                block.optLong("size", 0), null));
+    }
+
+    private static AttachmentKind kindForMime(String mimeType) {
+        if (mimeType == null) return AttachmentKind.TEXT;
+        String mime = mimeType.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("application/pdf".equals(mime)) return AttachmentKind.PDF;
+        // SVG ships as image/svg+xml but is a text file (#22 spec).
+        if (mime.startsWith("image/") && !"image/svg+xml".equals(mime)) {
+            return AttachmentKind.IMAGE;
+        }
+        return AttachmentKind.TEXT;
     }
 
     private Item findOrCreateChunk(Kind kind, String messageId) {

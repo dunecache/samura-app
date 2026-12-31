@@ -8,7 +8,9 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Resources;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
+import android.provider.OpenableColumns;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Handler;
@@ -50,6 +52,8 @@ import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
 import com.termux.app.backend.AgentAttention;
+import com.termux.app.backend.Attachment;
+import com.termux.app.backend.AttachmentStore;
 import com.termux.app.backend.AgentSessionInfo;
 import com.termux.app.backend.AgentStatus;
 import com.termux.app.backend.BackendListener;
@@ -67,6 +71,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -75,6 +80,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 /**
  * A service holding a list of {@link TermuxSession} in {@link TermuxShellManager#mTermuxSessions} and background {@link AppShell}
@@ -435,6 +443,10 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     public void samuraDeleteSession(String sessionId) {
         if (mSamuraBackend != null) {
             mSamuraBackend.deleteSession(sessionId);
+            // Staged attachment copies die with the session lifecycle
+            // (#22): sent-prompt files persist until this sweep (or the
+            // next backend start), never across a deletion.
+            sweepAttachmentsAsync();
             return;
         }
         // No backend: surface the same readable failure shape the
@@ -480,7 +492,20 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
      * outcome is reported to {@code onDispatch} exactly once.
      */
     public void samuraSendPromptOrSteer(String sessionId, String text,
-                                        java.util.function.Consumer<SamuraBackend.PromptDispatch>
+                                        Consumer<SamuraBackend.PromptDispatch>
+                                        onDispatch) {
+        samuraSendPromptOrSteer(sessionId, text,
+                Collections.<Attachment>emptyList(), onDispatch);
+    }
+
+    /**
+     * Attachment-aware steering send (#22): with attachments the
+     * backend queues behind an in-flight turn instead of steering
+     * (files must ride a real prompt); dispatch semantics unchanged.
+     */
+    public void samuraSendPromptOrSteer(String sessionId, String text,
+                                        List<Attachment> attachments,
+                                        Consumer<SamuraBackend.PromptDispatch>
                                         onDispatch) {
         final SamuraBackend backend = mSamuraBackend;
         if (backend == null) {
@@ -489,22 +514,30 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             }
             return;
         }
-        synchronized (mAgentNotifyLock) {
-            mUserCancelledSessions.remove(sessionId);
-            mHandleLostFailedSessions.remove(sessionId);
-            mAgentStatus.promptStarted(sessionId);
-            mTurnWakeLockPolicy.onPromptStarted(sessionId);
-            AgentNotifier notifier = mAgentNotifier;
-            if (notifier != null) notifier.cancelSession(sessionId);
-            applyTurnWakeLockLocked();
-            updateNotification();
-        }
-        backend.sendPromptOrSteer(sessionId, text, onDispatch);
+        markSamuraPromptStarted(sessionId);
+        backend.sendPromptOrSteer(sessionId, text, attachments, onDispatch);
     }
 
     public void samuraSendPrompt(String sessionId, String text) {
+        samuraSendPrompt(sessionId, text, Collections.<Attachment>emptyList());
+    }
+
+    /**
+     * Attachment-aware send (#22): {@code text} may be empty when
+     * attachments are present; staged files go out as
+     * {@code resource_link} blocks, never inlined into the text.
+     */
+    public void samuraSendPrompt(String sessionId, String text,
+                                 List<Attachment> attachments) {
         final SamuraBackend backend = mSamuraBackend;
         if (backend == null) return;
+        markSamuraPromptStarted(sessionId);
+        backend.sendPrompt(sessionId, text, attachments);
+    }
+
+    /** Shared prompt-started bookkeeping for every send path (idempotent
+     *  while a prompt is already in flight for the session). */
+    private void markSamuraPromptStarted(String sessionId) {
         synchronized (mAgentNotifyLock) {
             mUserCancelledSessions.remove(sessionId);
             mHandleLostFailedSessions.remove(sessionId);
@@ -515,7 +548,101 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             applyTurnWakeLockLocked();
             updateNotification();
         }
-        backend.sendPrompt(sessionId, text);
+    }
+
+    // --- composer attachment staging (#22) ---
+
+    /** Single-threaded staging executor: picks are copied/classified
+     *  off the main thread, strictly in call order. */
+    private final ExecutorService mAttachmentExecutor =
+            Executors.newSingleThreadExecutor();
+
+    private AttachmentStore mAttachmentStore;
+
+    private AttachmentStore attachmentStore() {
+        AttachmentStore store = mAttachmentStore;
+        if (store == null) {
+            store = new AttachmentStore(
+                    new File(getFilesDir(), "opencode/attachments"));
+            mAttachmentStore = store;
+        }
+        return store;
+    }
+
+    /**
+     * Stages one picked file (#22): resolves its display name, streams
+     * it into app-private staging under the per-file and remaining-total
+     * caps, and classifies the copied bytes. Exactly one callback fires,
+     * on the staging executor thread (callers post to their handler).
+     * Failures carry a readable message and leave nothing staged.
+     */
+    public void samuraStageAttachment(final Uri uri,
+                                      final long remainingBudgetBytes,
+                                      final Consumer<Attachment> onStaged,
+                                      final Consumer<String> onError) {
+        mAttachmentExecutor.execute(new Runnable() {
+            @Override public void run() {
+                String displayName = queryDisplayName(uri);
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) {
+                        throw new AttachmentStore.Failure(
+                                "Could not open " + displayName);
+                    }
+                    Attachment staged = attachmentStore().stage(
+                            in, displayName, remainingBudgetBytes);
+                    if (onStaged != null) onStaged.accept(staged);
+                } catch (AttachmentStore.Failure f) {
+                    if (onError != null) onError.accept(f.getMessage());
+                } catch (Exception e) {
+                    if (onError != null) {
+                        onError.accept("Could not attach " + displayName
+                                + ": " + e.getMessage());
+                    }
+                }
+            }
+        });
+    }
+
+    /** Deletes one pending attachment's staged copy (chip removal). */
+    public void samuraDiscardAttachment(final String token) {
+        if (token == null || token.isEmpty()) return;
+        mAttachmentExecutor.execute(new Runnable() {
+            @Override public void run() {
+                attachmentStore().discard(token);
+            }
+        });
+    }
+
+    /** Deletes every staged token directory, off the calling thread
+     *  (backend start and session deletion lifecycle, #22). */
+    private void sweepAttachmentsAsync() {
+        mAttachmentExecutor.execute(new Runnable() {
+            @Override public void run() {
+                attachmentStore().sweepAll();
+            }
+        });
+    }
+
+    private String queryDisplayName(Uri uri) {
+        if (uri == null) return "file";
+        try {
+            android.database.Cursor cursor = getContentResolver().query(
+                    uri, new String[]{OpenableColumns.DISPLAY_NAME},
+                    null, null, null);
+            if (cursor != null) {
+                try {
+                    if (cursor.moveToFirst()) {
+                        String name = cursor.getString(0);
+                        if (name != null && !name.isEmpty()) return name;
+                    }
+                } finally {
+                    cursor.close();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String segment = uri.getLastPathSegment();
+        return segment != null && !segment.isEmpty() ? segment : "file";
     }
 
     public void samuraCancelPrompt(String sessionId) {
@@ -905,6 +1032,9 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             }
         });
         registry.load();
+        // Backend (re)start sweeps staged attachment copies from any
+        // previous lifecycle (#22); the timeline keeps display metadata.
+        sweepAttachmentsAsync();
         final File runtimeRoot = new File(getFilesDir(), "opencode");
         BinaryProvisioner provisioner = new BinaryProvisioner(
             runtimeRoot,

@@ -161,10 +161,16 @@ public final class SamuraBackend {
     private static final class QueuedPrompt {
         final AcpHandle handle;
         final String text;
+        /** Staged attachments riding this prompt (#22); empty for text-only. */
+        final List<Attachment> attachments;
 
-        QueuedPrompt(AcpHandle handle, String text) {
+        QueuedPrompt(AcpHandle handle, String text,
+                     List<Attachment> attachments) {
             this.handle = handle;
             this.text = text;
+            this.attachments = attachments == null
+                    ? Collections.<Attachment>emptyList()
+                    : new ArrayList<>(attachments);
         }
     }
 
@@ -1466,6 +1472,17 @@ public final class SamuraBackend {
     }
 
     public void sendPrompt(final String sessionId, String text) {
+        sendPrompt(sessionId, text, Collections.<Attachment>emptyList());
+    }
+
+    /**
+     * Attachment-aware prompt (#22): {@code text} may be empty when
+     * attachments are present (attachment-only prompt); the client
+     * omits the empty text block and sends one {@code resource_link}
+     * per staged file. Text-only callers keep the legacy wire shape.
+     */
+    public void sendPrompt(final String sessionId, String text,
+                           List<Attachment> attachments) {
         AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
             listener.onStatus("acp not running");
@@ -1473,7 +1490,7 @@ public final class SamuraBackend {
                     BackendListener.PromptOutcome.FAILED);
             return;
         }
-        startPrompt(h, sessionId, text);
+        startPrompt(h, sessionId, text, attachments);
     }
 
     /**
@@ -1502,6 +1519,20 @@ public final class SamuraBackend {
      */
     public void sendPromptOrSteer(final String sessionId, final String text,
                                   final Consumer<PromptDispatch> onDispatch) {
+        sendPromptOrSteer(sessionId, text,
+                Collections.<Attachment>emptyList(), onDispatch);
+    }
+
+    /**
+     * Attachment-aware steering (#22): identical dispatch rules, except
+     * a message carrying attachments is never offered to the steering
+     * extension (its prompt is text blocks; files must ride a real
+     * prompt) — while a turn is in flight it queues directly and is
+     * delivered as the next prompt with its links intact.
+     */
+    public void sendPromptOrSteer(final String sessionId, final String text,
+                                  final List<Attachment> attachments,
+                                  final Consumer<PromptDispatch> onDispatch) {
         final AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
             listener.onStatus("acp not running");
@@ -1525,8 +1556,15 @@ public final class SamuraBackend {
             inFlight = inFlightHandle != null;
         }
         if (!inFlight) {
-            startPrompt(h, sessionId, text);
+            startPrompt(h, sessionId, text, attachments);
             if (onDispatch != null) onDispatch.accept(PromptDispatch.SENT);
+            return;
+        }
+        if (attachments != null && !attachments.isEmpty()) {
+            // Files can't ride the steering extension's text prompt;
+            // queue the whole message for the next real prompt (#22).
+            queuePrompt(h, sessionId, text, attachments);
+            if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
             return;
         }
         h.client().steer(sessionId, text, new Consumer<AcpClient.SteerResult>() {
@@ -1534,7 +1572,7 @@ public final class SamuraBackend {
                 if (result != null && result.isInjected()) {
                     if (onDispatch != null) onDispatch.accept(PromptDispatch.STEERED);
                 } else {
-                    queuePrompt(h, sessionId, text);
+                    queuePrompt(h, sessionId, text, attachments);
                     if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
                 }
             }
@@ -1543,7 +1581,7 @@ public final class SamuraBackend {
                 // Unknown steer state (timeout/transport): queueing
                 // guarantees exactly-once delivery as the next prompt
                 // instead of dropping the message on an ambiguous error.
-                queuePrompt(h, sessionId, text);
+                queuePrompt(h, sessionId, text, attachments);
                 if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
             }
         });
@@ -1557,19 +1595,28 @@ public final class SamuraBackend {
         }
     }
 
-    private void queuePrompt(AcpHandle h, String sessionId, String text) {
+    private void queuePrompt(AcpHandle h, String sessionId, String text,
+                             List<Attachment> attachments) {
         synchronized (lock) {
             // Pin to the handle the in-flight prompt is registered on;
             // a steer that raced a respawn queues nothing deliverable.
             if (promptHandleBySession.get(sessionId) == h) {
-                queuedPromptBySession.put(sessionId, new QueuedPrompt(h, text));
+                queuedPromptBySession.put(sessionId,
+                        new QueuedPrompt(h, text, attachments));
             }
         }
     }
 
-    /** Registers and sends one prompt on {@code promptHandle}. */
+    /** Registers and sends one text-only prompt on {@code promptHandle}. */
     private void startPrompt(final AcpHandle promptHandle, final String sessionId,
                              String text) {
+        startPrompt(promptHandle, sessionId, text,
+                Collections.<Attachment>emptyList());
+    }
+
+    /** Registers and sends one prompt (with attachments, #22). */
+    private void startPrompt(final AcpHandle promptHandle, final String sessionId,
+                             String text, final List<Attachment> attachments) {
         synchronized (lock) {
             promptHandleBySession.put(sessionId, promptHandle);
         }
@@ -1579,7 +1626,8 @@ public final class SamuraBackend {
         // while this prompt is still in flight. One scheduling per
         // prompt call -- never per streamed chunk.
         scheduleTitleRefreshDuringPrompt(promptHandle, sessionId);
-        promptHandle.client().prompt(sessionId, text, new Consumer<JSONObject>() {
+        promptHandle.client().prompt(sessionId, text, attachments,
+                new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 String stopReason = r == null ? "end_turn"
                         : r.optString("stopReason", "end_turn");
@@ -1649,7 +1697,7 @@ public final class SamuraBackend {
         // status/wakelock bookkeeping in the service layer likewise
         // stays in-flight), and the queued prompt's own finish fires
         // the single completion callback.
-        String queuedText = null;
+        QueuedPrompt queuedToDeliver = null;
         synchronized (lock) {
             if (promptHandleBySession.get(sessionId) == h) {
                 promptHandleBySession.remove(sessionId);
@@ -1660,12 +1708,16 @@ public final class SamuraBackend {
                 if (outcome != BackendListener.PromptOutcome.CANCELLED
                         && queued.handle == h && h != null
                         && handle == h && h.isAlive()) {
-                    queuedText = queued.text;
+                    queuedToDeliver = queued;
                 }
             }
         }
-        if (queuedText != null) {
-            startPrompt(h, sessionId, queuedText);
+        if (queuedToDeliver != null) {
+            // Delivery keys on the queued message object, not its text:
+            // an attachment-only queued prompt legitimately has "" text
+            // (#22) and must still deliver with its links.
+            startPrompt(h, sessionId, queuedToDeliver.text,
+                    queuedToDeliver.attachments);
             return;
         }
         listener.onPromptFinished(sessionId, reason, outcome);

@@ -388,13 +388,45 @@ public final class AcpClient {
 
     public void prompt(String sessionId, String text,
                        Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        prompt(sessionId, text, Collections.<Attachment>emptyList(), onOk, onErr);
+    }
+
+    /**
+     * Attachment-aware prompt (#22): the {@code prompt} array is one
+     * {@code text} block (only when the text is non-empty, or always
+     * when there are no attachments — preserving the exact legacy
+     * text-only wire shape) followed by one {@code resource_link} block
+     * per staged attachment, in order. File bytes never enter the
+     * JSON-RPC pipe; the agent reads the {@code file://} paths itself.
+     * Attachments without a local path (replay display copies) are
+     * skipped — they are display metadata, never sendable state.
+     */
+    public void prompt(String sessionId, String text,
+                       List<Attachment> attachments,
+                       Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
         JSONObject params = new JSONObject();
         JSONArray prompt = new JSONArray();
-        JSONObject block = new JSONObject();
         try {
-            block.put("type", "text");
-            block.put("text", text);
-            prompt.put(block);
+            List<Attachment> links = attachments == null
+                    ? Collections.<Attachment>emptyList() : attachments;
+            if ((text != null && !text.isEmpty()) || links.isEmpty()) {
+                JSONObject block = new JSONObject();
+                block.put("type", "text");
+                block.put("text", text == null ? "" : text);
+                prompt.put(block);
+            }
+            for (Attachment attachment : links) {
+                if (attachment == null || !attachment.hasLocalPath()) {
+                    continue;
+                }
+                JSONObject block = new JSONObject();
+                block.put("type", "resource_link");
+                block.put("uri", "file://" + attachment.path);
+                block.put("name", attachment.displayName);
+                block.put("mimeType", attachment.mimeType);
+                block.put("size", attachment.sizeBytes);
+                prompt.put(block);
+            }
             params.put("sessionId", sessionId);
             params.put("prompt", prompt);
         } catch (Exception ignored) {

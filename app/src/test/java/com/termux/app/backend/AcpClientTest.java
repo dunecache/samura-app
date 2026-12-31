@@ -575,6 +575,91 @@ public class AcpClientTest {
     }
 
     @Test
+    public void promptWithAttachmentsBuildsOrderedBlocks() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            java.util.List<Attachment> attachments = Arrays.asList(
+                    new Attachment("tok1", "notes.md", AttachmentKind.TEXT,
+                            "text/markdown", 42,
+                            "/files/opencode/attachments/tok1/notes.md"),
+                    // Replay display copy (no local path): never sent.
+                    new Attachment("", "ghost.txt", AttachmentKind.TEXT,
+                            "text/plain", 7, null),
+                    new Attachment("tok2", "data.json", AttachmentKind.TEXT,
+                            "application/json", 100,
+                            "/files/opencode/attachments/tok2/data.json"));
+            pipes.client.prompt("ses_src", "see attached", attachments,
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("session/prompt", req.getString("method"));
+            JSONArray prompt = req.getJSONObject("params")
+                    .getJSONArray("prompt");
+            assertEquals(3, prompt.length());
+            assertEquals("text", prompt.getJSONObject(0).getString("type"));
+            assertEquals("see attached",
+                    prompt.getJSONObject(0).getString("text"));
+            JSONObject link1 = prompt.getJSONObject(1);
+            assertEquals("resource_link", link1.getString("type"));
+            assertEquals("file:///files/opencode/attachments/tok1/notes.md",
+                    link1.getString("uri"));
+            assertEquals("notes.md", link1.getString("name"));
+            assertEquals("text/markdown", link1.getString("mimeType"));
+            assertEquals(42, link1.getLong("size"));
+            assertEquals("data.json",
+                    prompt.getJSONObject(2).getString("name"));
+            pipes.reply(req, "{\"stopReason\":\"end_turn\"}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void attachmentOnlyPromptOmitsTextBlock() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.prompt("ses_src", "",
+                    Collections.singletonList(new Attachment("tok9", "a.txt",
+                            AttachmentKind.TEXT, "text/plain", 3,
+                            "/files/opencode/attachments/tok9/a.txt")),
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            JSONArray prompt = req.getJSONObject("params")
+                    .getJSONArray("prompt");
+            assertEquals(1, prompt.length());
+            assertEquals("resource_link",
+                    prompt.getJSONObject(0).getString("type"));
+            pipes.reply(req, "{}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void textOnlyPromptShapeUnchanged() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.prompt("ses_src", "hello",
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            JSONArray prompt = req.getJSONObject("params")
+                    .getJSONArray("prompt");
+            assertEquals(1, prompt.length());
+            assertEquals("text", prompt.getJSONObject(0).getString("type"));
+            assertEquals("hello", prompt.getJSONObject(0).getString("text"));
+            assertFalse(prompt.getJSONObject(0).has("uri"));
+            pipes.reply(req, "{}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
     public void closeSessionSendsOnlySessionId() throws Exception {
         Pipes pipes = new Pipes();
         try {
