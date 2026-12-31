@@ -369,6 +369,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private int mChipRefreshAttempts;
     private boolean mChipRefreshPending;
     private String mLastStatus = "";
+    // Transient per-session status (#20: retry scheduled / compaction);
+    // "" when none. Set only for the active session (onSessionStatus is
+    // session-isolated) and cleared on prompt finish, Stop, and every
+    // session transition (resetTimelineState).
+    private String mSessionStatus = "";
     private String mLastSentText = "";
     private boolean mEarlierExpanded;
     private boolean mStopped;
@@ -771,6 +776,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
         }
 
+        @Override public void onSessionStatus(final String statusSessionId,
+                                              final String status) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Session isolation (#20): a background session's
+                    // retry/compaction status never lands on the active
+                    // session's line (the backend map keeps it per
+                    // session; switching back starts clean by design).
+                    if (statusSessionId == null
+                            || !statusSessionId.equals(mActiveSessionId)) return;
+                    mSessionStatus = status == null ? "" : status;
+                    updateStatusSubline();
+                }
+            });
+        }
+
         @Override public void onAgentSessionsRefreshed(final List<AgentSessionInfo> sessions) {
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
@@ -835,6 +856,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 @Override public void run() {
                     if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
                         mInFlight = false;
+                        // Transient retry/compaction status (#20) never
+                        // outlives its prompt (the backend clears its
+                        // per-session map at the same point).
+                        mSessionStatus = "";
                         boolean cancelled = outcome == BackendListener.PromptOutcome.CANCELLED;
                         mStopped = cancelled;
                         mReducer.onPromptFinished(cancelled);
@@ -1302,6 +1327,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             mService.samuraCancelPrompt(mActiveSessionId);
         }
         mStopped = true;
+        mSessionStatus = "";
         mReducer.markCancelled();
         updateStatusSubline();
         renderTimeline();
@@ -2127,7 +2153,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // Precedence lives in ActiveSessionGuard.statusText (#26) so the
         // transition-clearing behavior is unit-testable without a view.
         return ActiveSessionGuard.statusText(mStopped, mInFlight,
-                mIntentionallyNoSession, mLastStatus, mPolling,
+                mIntentionallyNoSession, mLastStatus, mSessionStatus, mPolling,
                 mActiveSessionId != null);
     }
 
@@ -2148,7 +2174,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // "New session" label here (#24) so the heading never wraps the
         // timestamp across two lines; semantic titles render verbatim.
         if (show) mSessionHeading.setText(SessionTitle.displayTitle(title));
-        String sub = mStopped ? "Stopped" : mLastStatus;
+        // Heading sub mirrors the header status line (#20): transient
+        // retry/compaction status outranks the last backend status.
+        String sub = mStopped ? "Stopped"
+                : (!mSessionStatus.isEmpty() ? mSessionStatus : mLastStatus);
         boolean showSub = show && !sub.isEmpty();
         mSessionSub.setVisibility(showSub ? View.VISIBLE : View.GONE);
         if (showSub) mSessionSub.setText(sub);
@@ -5859,6 +5888,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // active id), and any failure queued before the transition
         // belonged to the abandoned pending switch cleared just below.
         mLastStatus = "";
+        // Transient retry/compaction status (#20) belongs to the old
+        // session: a switch/adoption never inherits it (a session that
+        // compacted in the background shows no stale status on return).
+        mSessionStatus = "";
         mPendingConfig = null;
         mActiveConfigOptions = null;
         mChipRefreshAttempts = 0;

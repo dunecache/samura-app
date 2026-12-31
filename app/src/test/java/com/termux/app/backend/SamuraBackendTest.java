@@ -157,6 +157,13 @@ public class SamuraBackendTest {
                 List<AgentSessionInfo> sessions) {
             agentSessionsRefreshed.add(sessions);
         }
+        // #20 transient status events as "sessionId|status" ("|" + "" when
+        // cleared, so a clear is distinguishable from never-set).
+        final List<String> sessionStatusEvents = new CopyOnWriteArrayList<>();
+        @Override public void onSessionStatus(String sessionId, String status) {
+            sessionStatusEvents.add(sessionId + "|"
+                    + (status == null ? "" : status));
+        }
     }
 
     static final class FakeServer implements Runnable {
@@ -3329,5 +3336,237 @@ public class SamuraBackendTest {
         File log = new File(new File(home, "tmp"), "acp.log");
         assertTrue(log.length() > 0);
         assertTrue("log grew unbounded: " + log.length(), log.length() < 1_200_000);
+    }
+
+    // --- session_info_update / config_option_update notices (#19/#20/#21) ---
+
+    private static String noticeLine(String sessionId, String updateJson) {
+        return "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{"
+                + "\"sessionId\":\"" + sessionId + "\",\"update\":"
+                + updateJson + "}}";
+    }
+
+    @Test
+    public void noticeTitleUpdatesRegistryAndFiresRefresh() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":\"Semantic title\"}"));
+
+            await("registry title from notice", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "Semantic title".equals(info.title);
+            });
+            // The refresh notification carries the snapshot with the new
+            // title, so header/sheet re-reads land without a list poll.
+            await("refresh snapshot with noticed title", () ->
+                    listener.agentSessionsRefreshed.stream().anyMatch(list ->
+                            list.stream().anyMatch(i ->
+                                    "Semantic title".equals(i.title))));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticePlaceholderRules() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            final String placeholder1 = "New session - 2026-12-31T10:00:00.000Z";
+            final String placeholder2 = "New session - 2026-12-31T11:00:00.000Z";
+
+            // A placeholder lands (fresh session), a real title replaces
+            // it, and a later placeholder never overwrites the real one.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"title\":\""
+                    + placeholder1 + "\"}"));
+            await("placeholder title applied", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && placeholder1.equals(info.title);
+            });
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":\"Real title\"}"));
+            await("real title replaces placeholder", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "Real title".equals(info.title);
+            });
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"title\":\""
+                    + placeholder2 + "\"}"));
+            Thread.sleep(400);
+            SessionRegistry.SessionInfo info = registry.get(sessionId);
+            assertNotNull(info);
+            assertEquals("placeholder must not overwrite a real title",
+                    "Real title", info.title);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticeConfigUpdateStoresAndFires() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            // External change (#21): another client switched the model.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"config_option_update\","
+                    + "\"configOptions\":["
+                    + "{\"id\":\"model\",\"name\":\"Model\",\"type\":\"select\","
+                    + "\"currentValue\":\"google/gemini-2.5-flash-lite\","
+                    + "\"options\":[{\"value\":\"google/gemini-2.5-flash-lite\","
+                    + "\"name\":\"google/Gemini 2.5 Flash-Lite\"}]},"
+                    + "{\"id\":\"mode\",\"name\":\"Mode\",\"type\":\"select\","
+                    + "\"currentValue\":\"plan\",\"options\":["
+                    + "{\"value\":\"plan\",\"name\":\"Plan\"}]}]}"));
+
+            await("config notice stored", () -> {
+                ConfigOptionInfo model = ConfigOptionInfo.findById(
+                        backend.getConfigOptions(sessionId), "model");
+                return model != null
+                        && "google/gemini-2.5-flash-lite".equals(model.currentValue);
+            });
+            await("configChanged fired for notice", () ->
+                    listener.configChangedSessions.contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticeRetrySetsAndClearsStatus() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{"
+                    + "\"opencode/retry\":{\"attempt\":2,"
+                    + "\"nextRetryAt\":\"2026-12-31T10:00:30.000Z\","
+                    + "\"error\":{\"type\":\"api_error\","
+                    + "\"message\":\"provider busy\"}}}}"));
+            await("retry status fires", () -> listener.sessionStatusEvents
+                    .contains(sessionId
+                            + "|Retrying (attempt 2) \u2014 provider busy"));
+            await("backend transient status", () ->
+                    !backend.getSessionStatus(sessionId).isEmpty());
+
+            // The retry firing clears the marker (explicit null).
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{"
+                    + "\"opencode/retry\":null}}"));
+            await("retry status cleared", () -> listener.sessionStatusEvents
+                    .contains(sessionId + "|"));
+            await("backend transient cleared", () ->
+                    backend.getSessionStatus(sessionId).isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticeCompactionStatusClearsAtPromptFinish() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{"
+                    + "\"opencode/compaction\":{\"status\":\"started\","
+                    + "\"messageId\":\"msg_1\",\"reason\":\"auto\"}}}"));
+            await("compaction status fires", () -> listener.sessionStatusEvents
+                    .contains(sessionId + "|Compacting context\u2026"));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            // #20: status never sticks after prompt finish.
+            await("compaction status cleared at finish", () ->
+                    listener.sessionStatusEvents.contains(sessionId + "|")
+                    && backend.getSessionStatus(sessionId).isEmpty());
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void malformedNoticesIgnoredAndReaderSurvives() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            // Title-less marker garbage and an unknown kind: no title
+            // change, no status, no crash on the reader thread.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":null,\"_meta\":{\"opencode/retry\":\"nope\","
+                    + "\"opencode/compaction\":42}}"));
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"something_new\",\"whatever\":1}"));
+
+            // A valid title right after proves the reader survived and
+            // only the malformed notices were dropped.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":\"After garbage\"}"));
+            await("valid title after garbage", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "After garbage".equals(info.title);
+            });
+            assertTrue("malformed markers set no transient status",
+                    listener.sessionStatusEvents.stream()
+                            .noneMatch(e -> e.startsWith(sessionId + "|")));
+        } finally {
+            backend.stop();
+        }
     }
 }

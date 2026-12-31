@@ -263,6 +263,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             if (driver != null) driver.onConfigFailed(sessionId, configId, message);
         }
 
+        @Override public void onSessionStatus(String sessionId, String status) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onSessionStatus(sessionId, status);
+        }
+
         @Override public void onAgentSessionsRefreshed(List<AgentSessionInfo> sessions) {
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onAgentSessionsRefreshed(sessions);

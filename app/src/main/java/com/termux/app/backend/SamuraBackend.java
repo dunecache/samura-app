@@ -61,13 +61,17 @@ public final class SamuraBackend {
 
     /**
      * Bounded delays for the post-prompt title refresh (#24): titles
-     * only ever arrive via {@code session/list}, and the agent
-     * generates the semantic title asynchronously after a prompt
-     * completes — observed taking seconds, not milliseconds. Two
-     * attempts per prompt (a fast one for quick generation, a slower
-     * one for laggy generation) bound the extra list traffic to a
-     * fixed small set no matter how many prompts complete. Tests
-     * override {@link #titleRefreshDelaysMs} with short delays.
+     * arrive via {@code session/list} — {@code session_info_update}
+     * title notices are applied live when an agent sends them (#19),
+     * but the pinned agent reports titles only here, so these polls
+     * remain the backstop. The agent generates the semantic title
+     * asynchronously after a prompt completes — observed taking
+     * seconds, not milliseconds. Two attempts per prompt (a fast one
+     * for quick generation, a slower one for laggy generation) bound
+     * the extra list traffic to a fixed small set no matter how many
+     * prompts complete, and every attempt stops once a semantic title
+     * is known (by notice or by poll). Tests override
+     * {@link #titleRefreshDelaysMs} with short delays.
      */
     static final long[] DEFAULT_TITLE_REFRESH_DELAYS_MS = {2000L, 10000L};
 
@@ -165,6 +169,16 @@ public final class SamuraBackend {
     }
 
     private final Map<String, QueuedPrompt> queuedPromptBySession = new HashMap<>();
+    /**
+     * Transient per-session status text from agent notices (#20: a
+     * scheduled retry, a running/failed compaction), keyed by session;
+     * guarded by {@code lock}. Entries live only while the condition
+     * holds: the agent's own clear marker, prompt finish/cancel, and
+     * delete/close all remove them, so a status can never stick or leak
+     * across sessions. Drivers see changes through
+     * {@link BackendListener#onSessionStatus}.
+     */
+    private final Map<String, String> transientStatusBySession = new HashMap<>();
 
     /** How {@link #sendPromptOrSteer} disposed of a message (#54). */
     public enum PromptDispatch {
@@ -321,6 +335,7 @@ public final class SamuraBackend {
             running = false;
             promptHandleBySession.clear();
             queuedPromptBySession.clear();
+            transientStatusBySession.clear();
             if (titleRefreshScheduler != null) {
                 titleRefreshScheduler.shutdownNow();
                 titleRefreshScheduler = null;
@@ -712,6 +727,192 @@ public final class SamuraBackend {
         return stored;
     }
 
+    /**
+     * Wraps the driver listener so {@code session/update} notices the
+     * backend itself acts on (titles #19, retry/compaction status #20,
+     * external config changes #21 — see {@link SessionNotice}) are applied
+     * to backend-owned state (registry, config store, transient status)
+     * before the raw params are forwarded. Every other callback delegates
+     * unchanged. The wrapped listener is what the ACP client sees, for
+     * both the production and fake factories.
+     */
+    private BackendListener interceptingListener(final BackendListener downstream) {
+        final BackendListener target = downstream == null ? NOOP_LISTENER : downstream;
+        return new BackendListener() {
+            @Override public void onStatus(String status) {
+                target.onStatus(status);
+            }
+
+            @Override public void onUpdate(JSONObject params) {
+                handleSessionNotice(params);
+                target.onUpdate(params);
+            }
+
+            @Override public void onPermissionRequest(String requestId, String sessionId,
+                                                        JSONArray options, JSONObject raw) {
+                target.onPermissionRequest(requestId, sessionId, options, raw);
+            }
+
+            @Override public void onElicitationRequest(String requestId, String sessionId,
+                                                         JSONObject schema, JSONObject raw) {
+                target.onElicitationRequest(requestId, sessionId, schema, raw);
+            }
+
+            @Override public void onPromptFinished(String sessionId,
+                                                   String stopReasonOrError) {
+                target.onPromptFinished(sessionId, stopReasonOrError);
+            }
+
+            @Override public void onPromptFinished(String sessionId,
+                                                   String stopReasonOrError,
+                                                   PromptOutcome outcome) {
+                target.onPromptFinished(sessionId, stopReasonOrError, outcome);
+            }
+
+            @Override public void onBackendHandleLost() {
+                target.onBackendHandleLost();
+            }
+
+            @Override public void onConfigChanged(String sessionId,
+                                                  List<ConfigOptionInfo> options) {
+                target.onConfigChanged(sessionId, options);
+            }
+
+            @Override public void onConfigFailed(String sessionId, String configId,
+                                                 String message) {
+                target.onConfigFailed(sessionId, configId, message);
+            }
+
+            @Override public void onSessionStatus(String sessionId, String status) {
+                target.onSessionStatus(sessionId, status);
+            }
+
+            @Override public void onAgentSessionsRefreshed(
+                    List<AgentSessionInfo> sessions) {
+                target.onAgentSessionsRefreshed(sessions);
+            }
+        };
+    }
+
+    /**
+     * Applies one {@code session/update} notice to backend-owned state
+     * (#19/#20/#21). Runs on the transport reader thread: never throws.
+     * Title notices update the registry (and the cached snapshot) so the
+     * header/sheet follow live; the bounded {@code session/list} title
+     * polls remain as the backstop for agents that only report titles
+     * there (the pinned 2.3.2 agent does), and stop firing once a
+     * semantic title is known. Config notices replace the stored
+     * confirmed options and re-fire {@code onConfigChanged} exactly like
+     * a Samura-initiated confirmation — drivers keep their own
+     * pending-switch latch rules on top. Retry/compaction markers move
+     * the per-session transient status.
+     */
+    private void handleSessionNotice(JSONObject params) {
+        try {
+            SessionNotice notice = SessionNotice.parse(params);
+            String sid = notice.sessionId;
+            if (sid == null || sid.isEmpty()) return;
+            if (notice.title != null) {
+                applyNoticeTitle(sid, notice.title);
+            }
+            if (notice.configOptions != null && !notice.configOptions.isEmpty()) {
+                List<ConfigOptionInfo> stored;
+                synchronized (lock) {
+                    stored = storeConfigOptionsLocked(sid, notice.configOptions);
+                }
+                if (stored != null) listener.onConfigChanged(sid, stored);
+            }
+            if (notice.retryState == SessionNotice.RetryState.SET) {
+                setTransientStatus(sid, notice.retryStatusText());
+            } else if (notice.retryState == SessionNotice.RetryState.CLEARED) {
+                setTransientStatus(sid, null);
+            }
+            if (notice.compactionState == SessionNotice.CompactionState.SET) {
+                setTransientStatus(sid, notice.compactionStatusText());
+            } else if (notice.compactionState
+                    == SessionNotice.CompactionState.CLEARED) {
+                setTransientStatus(sid, null);
+            }
+        } catch (Exception ignored) {
+            // Notices run on the transport reader thread: a malformed
+            // update must never kill the connection.
+        }
+    }
+
+    /**
+     * Applies a noticed title (#19): placeholders never overwrite a real
+     * title, a later real title replaces an earlier placeholder (and a
+     * newer placeholder refreshes an older one), and an unchanged title
+     * is a no-op. The registry is the driver's title source, so it is
+     * updated (and persisted) first; the cached snapshot entry follows,
+     * and a refresh notification re-reads both in the UI. Unknown
+     * sessions join the registry (agent-only sessions do the same on
+     * list merge).
+     */
+    private void applyNoticeTitle(String sid, String title) {
+        List<AgentSessionInfo> snapshotToFire = null;
+        synchronized (lock) {
+            if (registry == null) return;
+            SessionRegistry.SessionInfo info = registry.get(sid);
+            String current = info == null ? null : info.title;
+            if (title.equals(current)) return;
+            if (isPlaceholderTitle(title) && current != null
+                    && !current.isEmpty() && !isPlaceholderTitle(current)) {
+                return;
+            }
+            registry.upsert(sid, null, title);
+            registry.save();
+            List<AgentSessionInfo> updated = new ArrayList<>(agentSessions);
+            for (int i = 0; i < updated.size(); i++) {
+                AgentSessionInfo entry = updated.get(i);
+                if (sid.equals(entry.sessionId)) {
+                    updated.set(i, new AgentSessionInfo(entry.sessionId,
+                            entry.cwd, title, entry.updatedAt,
+                            entry.additionalDirectories));
+                    break;
+                }
+            }
+            agentSessions = Collections.unmodifiableList(updated);
+            snapshotToFire = new ArrayList<>(agentSessions);
+        }
+        if (snapshotToFire != null) {
+            listener.onAgentSessionsRefreshed(snapshotToFire);
+        }
+    }
+
+    /**
+     * Sets (or, with {@code null}, clears) one session's transient status
+     * (#20), firing {@code onSessionStatus} only when the text actually
+     * changed.
+     */
+    private void setTransientStatus(String sessionId, String text) {
+        boolean changed;
+        synchronized (lock) {
+            String previous = transientStatusBySession.get(sessionId);
+            if (text == null) {
+                changed = transientStatusBySession.remove(sessionId) != null;
+            } else {
+                changed = !text.equals(previous);
+                if (changed) transientStatusBySession.put(sessionId, text);
+            }
+        }
+        if (changed) listener.onSessionStatus(sessionId, text);
+    }
+
+    /** Clears a session's transient status if present (#20). */
+    private void clearTransientStatus(String sessionId) {
+        if (sessionId != null) setTransientStatus(sessionId, null);
+    }
+
+    /** Current transient status text for a session ("" when none). */
+    public String getSessionStatus(String sessionId) {
+        if (sessionId == null) return "";
+        synchronized (lock) {
+            String text = transientStatusBySession.get(sessionId);
+            return text == null ? "" : text;
+        }
+    }
+
     public void loadSession(final String sessionId) {
         final AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
@@ -873,6 +1074,7 @@ public final class SamuraBackend {
                                 && !info.sessionId.equals(activeId)) {
                             registry.remove(info.sessionId);
                             configOptionsBySession.remove(info.sessionId);
+                            transientStatusBySession.remove(info.sessionId);
                         }
                     }
                 }
@@ -927,6 +1129,7 @@ public final class SamuraBackend {
                         // A queued follow-up (#54) must never deliver
                         // into a deleted session.
                         queuedPromptBySession.remove(sid);
+                        transientStatusBySession.remove(sid);
                         List<AgentSessionInfo> remaining = new ArrayList<>();
                         for (AgentSessionInfo info : agentSessions) {
                             if (!sid.equals(info.sessionId)) remaining.add(info);
@@ -1110,6 +1313,7 @@ public final class SamuraBackend {
                     wasActive = false;
                     if (!stale) {
                         queuedPromptBySession.remove(sid);
+                        transientStatusBySession.remove(sid);
                         wasActive = registry != null
                                 && sid.equals(registry.getActiveId());
                         if (wasActive && registry != null) {
@@ -1314,6 +1518,11 @@ public final class SamuraBackend {
             h.client().discardPendingPermissions(sessionId);
             h.client().discardPendingElicitations(sessionId);
         }
+        // Transient retry/compaction status never outlives its prompt
+        // (#20): a retry pending at finish and a failed compaction from
+        // this turn both clear here (the agent's own clear markers cover
+        // the retry-fires case mid-turn).
+        clearTransientStatus(sessionId);
         // Queued follow-up delivery (#54): a message queued behind
         // this prompt (see sendPromptOrSteer) is consumed exactly
         // once here. Delivery requires the same live handle the queue
@@ -1476,6 +1685,9 @@ public final class SamuraBackend {
         synchronized (lock) {
             queuedPromptBySession.remove(sessionId);
         }
+        // Stop also clears transient retry/compaction status (#20) no
+        // matter how the cancel settles agent-side.
+        clearTransientStatus(sessionId);
         AcpHandle h = handle;
         if (h != null && h.client() != null) {
             h.client().discardPendingPermissions(sessionId);
@@ -1537,7 +1749,8 @@ public final class SamuraBackend {
         provisioningState.preparing("Preparing OpenCode…");
         final AcpHandle h;
         try {
-            h = acpFactory.spawn(listener, provisioned.binary);
+            h = acpFactory.spawn(interceptingListener(listener),
+                    provisioned.binary);
         } catch (Exception e) {
             listener.onStatus("acp spawn failed: " + e.getMessage());
             handleInitFailure();
@@ -1561,6 +1774,9 @@ public final class SamuraBackend {
                         consecutiveChecksumFailures = 0;
                         consecutiveProvisionRuntimeFailures = 0;
                         consecutiveInitFailures = 0;
+                        // A fresh connection generation carries no
+                        // transient status from the dead one (#20).
+                        transientStatusBySession.clear();
                     }
                 }
                 if (stale) {
