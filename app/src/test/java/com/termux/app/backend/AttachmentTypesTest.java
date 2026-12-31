@@ -5,7 +5,6 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.File;
@@ -17,7 +16,6 @@ import java.nio.file.Files;
  * win over names, text means strict UTF-8 without NUL, everything else
  * is unsupported.
  */
-@Ignore("probe-#22")
 public class AttachmentTypesTest {
 
     private static File tempWith(byte[] bytes) throws Exception {
