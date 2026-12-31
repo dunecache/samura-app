@@ -501,8 +501,52 @@ public class TimelineReducerTest {
         assertEquals("new1\nnew2", item.writeContent);
         assertEquals("diff text is not folded into body (expanded render unchanged)",
             "", item.body);
+        // #34: both diff sides captured for the rendered diff view.
+        assertEquals("old", item.diffOldText);
+        assertEquals("new1\nnew2", item.diffNewText);
+        assertTrue(item.hasDiff());
         assertTrue(WriteCollapse.collapsesByDefault(item));
         assertEquals("+2 lines \u00b7 /work/", WriteCollapse.summary(item).detail);
+    }
+
+    @Test
+    public void diffFallsBackToRawInputOldNewString() throws Exception {
+        // #34: edit tools whose updates carry rawInput old/newString
+        // (before diff enrichment) still render a diff; the raw blobs
+        // are suppressed from the mono detail in favor of it.
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_e\""
+                + ",\"name\":\"edit\",\"title\":\"edit\",\"kind\":\"edit\""
+                + ",\"status\":\"in_progress\""
+                + ",\"rawInput\":{\"filePath\":\"/work/b.txt\""
+                + ",\"oldString\":\"before\\nlines\",\"newString\":\"after\"}}"));
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_e\""
+                + ",\"status\":\"completed\"}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("before\nlines", item.diffOldText);
+        assertEquals("after", item.diffNewText);
+        assertTrue(item.hasDiff());
+        assertFalse("raw old/new blobs suppressed from detail",
+                item.detail.contains("oldString"));
+        assertFalse("raw old/new blobs suppressed from detail",
+                item.detail.contains("newString"));
+    }
+
+    @Test
+    public void pureDeletionDiffCapturesOldSideOnly() throws Exception {
+        TimelineReducer reducer = new TimelineReducer();
+        reducer.apply(params(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_del\""
+                + ",\"name\":\"edit\",\"title\":\"edit\",\"kind\":\"edit\""
+                + ",\"status\":\"completed\""
+                + ",\"content\":[{\"type\":\"diff\",\"path\":\"/work/c.txt\""
+                + ",\"oldText\":\"gone\",\"newText\":\"\"}]}"));
+        TimelineReducer.Item item = reducer.getItems().get(0);
+        assertEquals("gone", item.diffOldText);
+        assertEquals("", item.diffNewText);
+        assertTrue("deletion-only diff still renders", item.hasDiff());
     }
 
     /** Deterministic clock for streaming/duration assertions. */

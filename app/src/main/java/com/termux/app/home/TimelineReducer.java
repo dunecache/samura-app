@@ -102,6 +102,14 @@ public final class TimelineReducer {
          *  is unchanged; the collapsed summary only counts its lines.
          *  Empty when no written text was reported. */
         public String writeContent;
+        /** Diff sides for edit/write tools (#34): the first diff
+         *  content entry's oldText/newText, else rawInput
+         *  oldString/newString. Rendered as a coloured line diff in
+         *  the expanded card; empty when no diff was reported (the
+         *  card then renders body/detail exactly as before). */
+        public String diffOldText;
+        public String diffNewText;
+        public String diffPath;
         /** Live task-card latch (#35): set once {@link TaskCard#classify}
          *  matched this toolCallId (subagent invocation or flagged
          *  background shell) and never cleared, so later updates that
@@ -158,6 +166,9 @@ public final class TimelineReducer {
             this.toolKind = "";
             this.path = "";
             this.writeContent = "";
+            this.diffOldText = "";
+            this.diffNewText = "";
+            this.diffPath = "";
             this.taskDescription = "";
             this.childSessionId = "";
             this.childBody = "";
@@ -176,6 +187,12 @@ public final class TimelineReducer {
 
         public boolean hasDuration() {
             return startedMs > 0;
+        }
+
+        /** True when a diff was captured for this item (#34). */
+        public boolean hasDiff() {
+            return !nullToEmpty(diffOldText).isEmpty()
+                    || !nullToEmpty(diffNewText).isEmpty();
         }
     }
 
@@ -740,7 +757,14 @@ public final class TimelineReducer {
         }
         String contentText = toolContentText(update);
         if (!contentText.isEmpty()) item.body = contentText;
-        String detail = buildDetail(update);
+        // Diff capture (#34) before detail: when a rendered diff
+        // replaces the raw old/new blobs, they are suppressed from the
+        // mono detail block below (the diff view shows them properly).
+        DiffCapture diff = toolDiff(update);
+        if (!diff.path.isEmpty()) item.diffPath = diff.path;
+        if (!diff.oldText.isEmpty()) item.diffOldText = diff.oldText;
+        if (!diff.newText.isEmpty()) item.diffNewText = diff.newText;
+        String detail = buildDetail(update, diff.present || item.hasDiff());
         if (update.optJSONObject("rawInput") != null && !detail.isEmpty()) {
             item.detail = detail;
         } else if ((item.detail == null || item.detail.isEmpty()) && !detail.isEmpty()) {
@@ -1039,7 +1063,45 @@ public final class TimelineReducer {
         return sb.toString();
     }
 
-    private static String buildDetail(JSONObject update) {
+    /** Diff sides named by one update (#34): the first {@code diff}
+     *  content entry (or any entry carrying oldText/newText), else
+     *  rawInput {@code oldString}/{@code newString} (edit tools before
+     *  diff enrichment). Latest non-empty values win at the call site,
+     *  so a completion update can fill in what the start omitted. */
+    private static final class DiffCapture {
+        String path = "";
+        String oldText = "";
+        String newText = "";
+        boolean present;
+    }
+
+    private static DiffCapture toolDiff(JSONObject update) {
+        DiffCapture capture = new DiffCapture();
+        JSONArray content = update.optJSONArray("content");
+        if (content != null) {
+            for (int i = 0; i < content.length(); i++) {
+                JSONObject entry = content.optJSONObject(i);
+                if (entry == null) continue;
+                boolean isDiff = "diff".equals(entry.optString("type", ""))
+                        || entry.has("oldText") || entry.has("newText");
+                if (!isDiff) continue;
+                capture.present = true;
+                capture.path = entry.optString("path", "");
+                capture.oldText = entry.optString("oldText", "");
+                capture.newText = entry.optString("newText", "");
+                return capture;
+            }
+        }
+        JSONObject raw = update.optJSONObject("rawInput");
+        if (raw != null && (raw.has("oldString") || raw.has("newString"))) {
+            capture.present = true;
+            capture.oldText = raw.optString("oldString", "");
+            capture.newText = raw.optString("newString", "");
+        }
+        return capture;
+    }
+
+    private static String buildDetail(JSONObject update, boolean suppressDiffKeys) {
         Set<String> lines = new LinkedHashSet<>();
         JSONObject raw = update.optJSONObject("rawInput");
         if (raw != null) {
@@ -1051,6 +1113,13 @@ public final class TimelineReducer {
             while (keys.hasNext()) {
                 String key = keys.next();
                 if ("command".equals(key) || "cwd".equals(key)) continue;
+                // #34: with a rendered diff taking their place, the raw
+                // old/new/write blobs stay out of the mono detail.
+                if (suppressDiffKeys && ("oldString".equals(key)
+                        || "newString".equals(key)
+                        || "content".equals(key))) {
+                    continue;
+                }
                 Object value = raw.opt(key);
                 if (value instanceof String || value instanceof Number
                         || value instanceof Boolean) {

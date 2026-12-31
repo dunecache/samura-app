@@ -184,6 +184,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // segment index inside the agent column, reused across renders
     // of the same item when the segment kind at that index is
     // unchanged, replaced (never left stale) when it differs.
+    // Rendered-diff row cap (#34): expanded edit cards show at most
+    // this many classified lines (plus a "+N more" footer), so a huge
+    // write never janks the timeline; classification itself is capped
+    // in DiffLines.
+    private static final int DIFF_MAX_RENDERED_LINES = 120;
+
     private static final int MD_TEXT = 0;
     private static final int MD_CODE = 1;
     private static final int MD_TABLE = 2;
@@ -223,6 +229,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView titleView;
         TextView elapsedView;
         TextView detailView;
+        // Rendered diff (#34): coloured line rows for expanded
+        // edit/write cards. diffItem/diffKey cache the last render so
+        // ordinary rebinds skip the rebuild (same idea as
+        // writeSummaryText).
+        LinearLayout diffView;
+        TimelineReducer.Item diffItem;
+        int diffKey;
         LinearLayout contentView;
         View actionRowView;
         // Collapsed-write summary row (#29): its label/chevron reuse
@@ -3544,10 +3557,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 // expanded content was already bound; BottomStick
                 // owns following). Body taps (#30) share this
                 // latch via BodyTap.toggle.
-                holder.bodyView.setVisibility(nowExpanded
-                    && !nullToEmpty(current.body).isEmpty() ? View.VISIBLE : View.GONE);
-                holder.detailView.setVisibility(nowExpanded
-                    && !nullToEmpty(current.detail).isEmpty() ? View.VISIBLE : View.GONE);
+                applyToolDiffVisibility(holder, current, nowExpanded);
                 UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
@@ -3669,6 +3679,19 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.detailView.setVisibility(View.GONE);
         content.addView(holder.detailView);
 
+        // Rendered diff (#34): classified old/new lines for expanded
+        // edit/write cards, between body and detail. Starts GONE;
+        // bind shows it only when the item carries a diff.
+        holder.diffView = new LinearLayout(this);
+        holder.diffView.setOrientation(LinearLayout.VERTICAL);
+        holder.diffView.setClipChildren(false);
+        LinearLayout.LayoutParams diffParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        diffParams.setMargins(0, dp(4), 0, 0);
+        holder.diffView.setLayoutParams(diffParams);
+        holder.diffView.setVisibility(View.GONE);
+        content.addView(holder.diffView);
+
         // Expanded-body tap (#30): tapping the body or the mono
         // detail block (whole view incl. padding) collapses
         // through the same latch as the summary rows above.
@@ -3681,6 +3704,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         attachBodyTap(holder, holder.bodyView);
         attachBodyTap(holder, holder.detailView);
         attachBodyTap(holder, holder.markdownView);
+        attachBodyTap(holder, holder.diffView);
 
         row.addView(content);
         return holder;
@@ -3754,13 +3778,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (taskItem) {
             applyTaskExpandedVisibility(holder, item, expanded);
         } else {
-            holder.bodyView.setVisibility(expanded && !body.isEmpty()
-                ? View.VISIBLE : View.GONE);
             if (holder.markdownView != null) {
                 holder.markdownView.setVisibility(View.GONE);
             }
-            holder.detailView.setVisibility(expanded && !detail.isEmpty()
-                ? View.VISIBLE : View.GONE);
+            applyToolDiffVisibility(holder, item, expanded);
         }
         if (collapsible) {
             bindWriteSummary(holder, item, expanded);
@@ -3836,6 +3857,94 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
+    /**
+     * Expanded visibility for non-task tool cards (#34): a captured
+     * diff replaces the raw body blob (the coloured diff view shows
+     * instead), detail follows the same expanded state. Shared by
+     * bind, the write-summary tap, and body-tap collapse so all three
+     * flips agree. Collapsed summaries, running state, and failure
+     * behaviour are untouched — this only governs what "expanded"
+     * shows.
+     */
+    private void applyToolDiffVisibility(ItemViewHolder holder,
+                                         TimelineReducer.Item item,
+                                         boolean expanded) {
+        String body = nullToEmpty(item.body);
+        String detail = nullToEmpty(item.detail);
+        boolean hasDiff = item.hasDiff();
+        holder.bodyView.setVisibility(expanded && !body.isEmpty() && !hasDiff
+            ? View.VISIBLE : View.GONE);
+        if (holder.diffView != null) {
+            if (expanded && hasDiff) bindDiffView(holder, item);
+            holder.diffView.setVisibility(expanded && hasDiff
+                ? View.VISIBLE : View.GONE);
+        }
+        holder.detailView.setVisibility(expanded && !detail.isEmpty()
+            ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * Renders the classified diff (#34) into the holder's diff column:
+     * old/new gutter numbers, a +/-/space sign, and the line text on a
+     * translucent leaf (added) or bad (removed) background. Rebuilt
+     * only when the item or its diff text changed; capped at
+     * {@link #DIFF_MAX_RENDERED_LINES} rows with a footer.
+     */
+    private void bindDiffView(ItemViewHolder holder, TimelineReducer.Item item) {
+        int key = 31 * item.diffOldText.hashCode() + item.diffNewText.hashCode();
+        if (holder.diffItem == item && holder.diffKey == key
+                && holder.diffView.getChildCount() > 0) {
+            return;
+        }
+        List<DiffLines.Line> lines = DiffLines.diff(item.diffOldText,
+                item.diffNewText);
+        holder.diffView.removeAllViews();
+        int shown = Math.min(lines.size(), DIFF_MAX_RENDERED_LINES);
+        for (int i = 0; i < shown; i++) {
+            DiffLines.Line line = lines.get(i);
+            String sign = line.kind == DiffLines.LineKind.ADDED ? "+"
+                    : (line.kind == DiffLines.LineKind.REMOVED ? "-" : " ");
+            TextView row = makeText("", 12f,
+                    line.kind == DiffLines.LineKind.CONTEXT
+                            ? mMuteColor : mInkColor);
+            row.setTypeface(Typeface.MONOSPACE);
+            row.setText(padLineNo(line.oldLine) + " " + padLineNo(line.newLine)
+                    + " " + sign + " " + line.text);
+            if (line.kind == DiffLines.LineKind.ADDED) {
+                row.setBackground(new ColorDrawable(Color.argb(42,
+                        Color.red(mLeafColor), Color.green(mLeafColor),
+                        Color.blue(mLeafColor))));
+            } else if (line.kind == DiffLines.LineKind.REMOVED) {
+                row.setBackground(new ColorDrawable(Color.argb(42,
+                        Color.red(mBadColor), Color.green(mBadColor),
+                        Color.blue(mBadColor))));
+            }
+            row.setPadding(dp(6), dp(1), dp(6), dp(1));
+            row.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            holder.diffView.addView(row);
+        }
+        if (lines.size() > shown) {
+            TextView footer = makeText(
+                    "\u2026 " + (lines.size() - shown) + " more lines",
+                    12f, mMuteColor);
+            footer.setTypeface(Typeface.MONOSPACE);
+            footer.setPadding(dp(6), dp(2), dp(6), dp(1));
+            holder.diffView.addView(footer);
+        }
+        holder.diffItem = item;
+        holder.diffKey = key;
+    }
+
+    private static String padLineNo(int lineNo) {
+        if (lineNo <= 0) return "    ";
+        String digits = Integer.toString(lineNo);
+        StringBuilder sb = new StringBuilder();
+        for (int i = digits.length(); i < 4; i++) sb.append(' ');
+        return sb.append(digits).toString();
+    }
+
     /** Expanded-body visibility for a task card (#35): shell tasks
      *  show mono output in bodyView, subagent tasks show markdown
      *  (#28 machinery) in the pooled column; detail (command/cwd)
@@ -3846,6 +3955,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                                              boolean expanded) {
         String body = nullToEmpty(item.body);
         String detail = nullToEmpty(item.detail);
+        // Task cards never render the diff column (#34); a recycled
+        // holder must not leak a previous write's diff into a task.
+        if (holder.diffView != null) holder.diffView.setVisibility(View.GONE);
         if (TaskCard.isBackgroundShell(item)) {
             if (holder.markdownView != null) {
                 holder.markdownView.setVisibility(View.GONE);
@@ -4053,8 +4165,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             applyToolExpandedVisibility(holder, current, false);
             UiIcons.setExpanded(holder.toolChevronView, false);
         } else {
-            holder.bodyView.setVisibility(View.GONE);
-            holder.detailView.setVisibility(View.GONE);
+            applyToolDiffVisibility(holder, current, false);
             UiIcons.setExpanded(holder.chevronView, false);
         }
     }
@@ -4181,13 +4292,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void applyToolExpandedVisibility(ItemViewHolder holder,
                                              TimelineReducer.Item item,
                                              boolean expanded) {
-        holder.bodyView.setVisibility(expanded
-            && !nullToEmpty(item.body).isEmpty() ? View.VISIBLE : View.GONE);
         if (holder.markdownView != null) {
             holder.markdownView.setVisibility(View.GONE);
         }
-        holder.detailView.setVisibility(expanded
-            && !nullToEmpty(item.detail).isEmpty() ? View.VISIBLE : View.GONE);
+        // Body/detail/diff visibility is shared with the write path
+        // (#34) so a diff on a generic tool card renders the same way.
+        applyToolDiffVisibility(holder, item, expanded);
     }
 
     /** Elapsed label for a tool row: ticking while pending/running,
