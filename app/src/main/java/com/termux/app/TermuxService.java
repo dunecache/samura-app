@@ -418,6 +418,64 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
                 "session/delete failed [" + sid + "]: backend unavailable");
     }
 
+    public void samuraForkSession(String sessionId) {
+        if (mSamuraBackend != null) {
+            mSamuraBackend.forkSession(sessionId);
+            return;
+        }
+        String sid = sessionId == null ? "" : sessionId;
+        mBackendListener.onStatus(
+                "session/fork failed [" + sid + "]: backend unavailable");
+    }
+
+    public void samuraResumeSession(String sessionId) {
+        if (mSamuraBackend != null) {
+            mSamuraBackend.resumeSession(sessionId);
+            return;
+        }
+        mBackendListener.onStatus("session/resume failed: backend unavailable");
+    }
+
+    public void samuraCloseSession(String sessionId) {
+        if (mSamuraBackend != null) {
+            mSamuraBackend.closeSession(sessionId);
+            return;
+        }
+        String sid = sessionId == null ? "" : sessionId;
+        mBackendListener.onStatus(
+                "session/close failed [" + sid + "]: backend unavailable");
+    }
+
+    /**
+     * Steering-aware send (#54): same started-bookkeeping as
+     * {@link #samuraSendPrompt} (idempotent while a prompt is already
+     * in flight), then the backend either prompts, steers the running
+     * turn, or queues the message for the next prompt. The dispatch
+     * outcome is reported to {@code onDispatch} exactly once.
+     */
+    public void samuraSendPromptOrSteer(String sessionId, String text,
+                                        java.util.function.Consumer<SamuraBackend.PromptDispatch>
+                                        onDispatch) {
+        final SamuraBackend backend = mSamuraBackend;
+        if (backend == null) {
+            if (onDispatch != null) {
+                onDispatch.accept(SamuraBackend.PromptDispatch.FAILED);
+            }
+            return;
+        }
+        synchronized (mAgentNotifyLock) {
+            mUserCancelledSessions.remove(sessionId);
+            mHandleLostFailedSessions.remove(sessionId);
+            mAgentStatus.promptStarted(sessionId);
+            mTurnWakeLockPolicy.onPromptStarted(sessionId);
+            AgentNotifier notifier = mAgentNotifier;
+            if (notifier != null) notifier.cancelSession(sessionId);
+            applyTurnWakeLockLocked();
+            updateNotification();
+        }
+        backend.sendPromptOrSteer(sessionId, text, onDispatch);
+    }
+
     public void samuraSendPrompt(String sessionId, String text) {
         final SamuraBackend backend = mSamuraBackend;
         if (backend == null) return;

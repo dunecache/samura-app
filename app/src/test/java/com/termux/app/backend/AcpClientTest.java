@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -413,6 +414,211 @@ public class AcpClientTest {
         assertTrue(!result.has("content"));
         transport.close();
         serverOut.close();
+    }
+
+    // ---- #55 fork/resume/close + #54 steering + #53 mcpServers params ----
+
+    /** Client end of a pipe pair with the test playing the agent. */
+    private static final class Pipes {
+        final AcpTransport transport;
+        final AcpClient client;
+        final PipedInputStream serverIn;
+        final PipedOutputStream serverOut;
+        final BufferedReader requests;
+
+        Pipes() throws Exception {
+            PipedInputStream clientIn = new PipedInputStream();
+            PipedOutputStream agentOut = new PipedOutputStream(clientIn);
+            PipedOutputStream clientOut = new PipedOutputStream();
+            PipedInputStream agentIn = new PipedInputStream(clientOut);
+            serverIn = agentIn;
+            serverOut = agentOut;
+            transport = new AcpTransport(clientIn, clientOut);
+            client = new AcpClient(transport, new RecordingListener());
+            transport.start();
+            requests = new BufferedReader(
+                    new InputStreamReader(serverIn, StandardCharsets.UTF_8));
+        }
+
+        JSONObject readRequest() throws Exception {
+            return new JSONObject(requests.readLine());
+        }
+
+        void reply(JSONObject request, String resultJson) throws Exception {
+            serverOut.write(("{\"jsonrpc\":\"2.0\",\"id\":" + request.get("id")
+                    + ",\"result\":" + resultJson + "}\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            serverOut.flush();
+        }
+
+        void close() {
+            transport.close();
+            try { serverOut.close(); } catch (Exception ignored) { }
+            try { serverIn.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    @Test
+    public void forkSessionSendsForkParamsAndParsesResult() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<AcpClient.NewSessionResult> ref = new AtomicReference<>();
+            pipes.client.forkSession("ses_src", "/work/proj",
+                    r -> { ref.set(r); latch.countDown(); },
+                    e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("session/fork", req.getString("method"));
+            JSONObject params = req.getJSONObject("params");
+            assertEquals("ses_src", params.getString("sessionId"));
+            assertEquals("/work/proj", params.getString("cwd"));
+            assertEquals(0, params.getJSONArray("mcpServers").length());
+            pipes.reply(req, "{\"sessionId\":\"ses_fork\",\"configOptions\":[]}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            assertEquals("ses_fork", ref.get().sessionId);
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void forkSessionWithoutSessionIdResultIsError() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<JSONObject> errRef = new AtomicReference<>();
+            pipes.client.forkSession("ses_src", "/work/proj",
+                    r -> fail("unexpected fork success"),
+                    e -> { errRef.set(e); latch.countDown(); });
+            JSONObject req = pipes.readRequest();
+            pipes.reply(req, "{}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            assertEquals(-32000, errRef.get().getInt("code"));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void resumeSessionSendsResumeParams() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.resumeSession("ses_src", "/work/proj",
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("session/resume", req.getString("method"));
+            JSONObject params = req.getJSONObject("params");
+            assertEquals("ses_src", params.getString("sessionId"));
+            assertEquals("/work/proj", params.getString("cwd"));
+            assertEquals(0, params.getJSONArray("mcpServers").length());
+            pipes.reply(req, "{\"configOptions\":[]}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void closeSessionSendsOnlySessionId() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.closeSession("ses_src",
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("session/close", req.getString("method"));
+            JSONObject params = req.getJSONObject("params");
+            assertEquals("ses_src", params.getString("sessionId"));
+            assertFalse(params.has("cwd"));
+            pipes.reply(req, "{}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void steerInjectedParsesOutcome() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<AcpClient.SteerResult> ref = new AtomicReference<>();
+            pipes.client.steer("ses_1", "also check tests",
+                    r -> { ref.set(r); latch.countDown(); },
+                    e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("_session/steering", req.getString("method"));
+            JSONObject params = req.getJSONObject("params");
+            assertEquals("ses_1", params.getString("sessionId"));
+            assertEquals("also check tests",
+                    params.getJSONArray("prompt").getJSONObject(0).getString("text"));
+            assertEquals("text",
+                    params.getJSONArray("prompt").getJSONObject(0).getString("type"));
+            pipes.reply(req, "{\"outcome\":\"injected\"}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            assertTrue(ref.get().isInjected());
+            assertEquals("injected", ref.get().outcome);
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void steerPromptRequiredParsesReason() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<AcpClient.SteerResult> ref = new AtomicReference<>();
+            pipes.client.steer("ses_1", "hello",
+                    r -> { ref.set(r); latch.countDown(); },
+                    e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("_session/steering", req.getString("method"));
+            pipes.reply(req, "{\"outcome\":\"promptRequired\",\"reason\":\"noRunningTurn\"}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            assertFalse(ref.get().isInjected());
+            assertEquals("promptRequired", ref.get().outcome);
+            assertEquals("noRunningTurn", ref.get().reason);
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void newSessionFullPassesHttpMcpServerParams() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            JSONArray headers = new JSONArray();
+            JSONObject header = new JSONObject();
+            header.put("name", "Authorization");
+            header.put("value", "Bearer test-token");
+            headers.put(header);
+            JSONObject server = new JSONObject();
+            server.put("name", "probe");
+            server.put("type", "http");
+            server.put("url", "http://127.0.0.1:8123/mcp");
+            server.put("headers", headers);
+            JSONArray mcpServers = new JSONArray();
+            mcpServers.put(server);
+
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.newSessionFull("/work/proj", mcpServers,
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("session/new", req.getString("method"));
+            JSONObject sent = req.getJSONObject("params")
+                    .getJSONArray("mcpServers").getJSONObject(0);
+            assertEquals("probe", sent.getString("name"));
+            assertEquals("http", sent.getString("type"));
+            assertEquals("http://127.0.0.1:8123/mcp", sent.getString("url"));
+            assertEquals("Authorization",
+                    sent.getJSONArray("headers").getJSONObject(0).getString("name"));
+            pipes.reply(req, "{\"sessionId\":\"ses_mcp\",\"configOptions\":[]}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
     }
 
     @Test

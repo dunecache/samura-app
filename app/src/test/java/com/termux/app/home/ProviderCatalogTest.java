@@ -32,6 +32,31 @@ public class ProviderCatalogTest {
         assertNull(ProviderCatalog.findById(null));
     }
 
+    // #68: only the providers the bundled agent can sign in with a
+    // subscription (device-code / Codex device+browser) are marked
+    // OAuth; Anthropic's sign-in lives in the external Claude Code
+    // CLI Samura does not ship, so it stays API-key-only in practice.
+    @Test
+    public void authKindMarksOnlySubscriptionProvidersAsOAuth() {
+        assertEquals(ProviderCatalog.AuthKind.OAUTH_DEVICE,
+                ProviderCatalog.findById("github-copilot").authKind);
+        assertEquals(ProviderCatalog.AuthKind.OAUTH_DEVICE,
+                ProviderCatalog.findById("opencode").authKind);
+        assertEquals(ProviderCatalog.AuthKind.OAUTH_DEVICE_OR_BROWSER,
+                ProviderCatalog.findById("openai").authKind);
+        assertEquals(ProviderCatalog.AuthKind.EXTERNAL_CLI,
+                ProviderCatalog.findById("anthropic").authKind);
+        assertEquals(ProviderCatalog.AuthKind.API_KEY,
+                ProviderCatalog.findById("google").authKind);
+        assertEquals(ProviderCatalog.AuthKind.API_KEY,
+                ProviderCatalog.findById("openrouter").authKind);
+
+        assertTrue(ProviderCatalog.findById("github-copilot").supportsOAuth());
+        assertTrue(ProviderCatalog.findById("openai").supportsOAuth());
+        assertFalse(ProviderCatalog.findById("anthropic").supportsOAuth());
+        assertFalse(ProviderCatalog.findById("google").supportsOAuth());
+    }
+
     @Test
     public void searchMatchesNameAndIdCaseInsensitively() {
         List<ProviderCatalog.Entry> all = ProviderCatalog.search("");

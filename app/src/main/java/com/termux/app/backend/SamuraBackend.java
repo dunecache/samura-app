@@ -139,6 +139,45 @@ public final class SamuraBackend {
     /** Per-session agent-confirmed config options; guarded by {@code lock}. */
     private final Map<String, List<ConfigOptionInfo>> configOptionsBySession =
             new HashMap<>();
+    /**
+     * Sessions with a prompt currently in flight, mapped to the handle
+     * the prompt runs on (steering probe #54); guarded by {@code lock}.
+     * Registration is what lets {@link #sendPromptOrSteer} choose
+     * between a direct prompt, a mid-turn steer, and the queue.
+     */
+    private final Map<String, AcpHandle> promptHandleBySession = new HashMap<>();
+    /**
+     * Depth-1 queued follow-up per session (#54/#67): a message the
+     * agent would not inject mid-turn ({@code promptRequired}) waits
+     * here and is delivered as the next prompt when the in-flight one
+     * finishes. Guarded by {@code lock}; the handle pins the queue to
+     * the connection generation that accepted it, so a respawn can
+     * never deliver a stale generation's message.
+     */
+    private static final class QueuedPrompt {
+        final AcpHandle handle;
+        final String text;
+
+        QueuedPrompt(AcpHandle handle, String text) {
+            this.handle = handle;
+            this.text = text;
+        }
+    }
+
+    private final Map<String, QueuedPrompt> queuedPromptBySession = new HashMap<>();
+
+    /** How {@link #sendPromptOrSteer} disposed of a message (#54). */
+    public enum PromptDispatch {
+        /** No prompt was in flight; sent as a normal prompt. */
+        SENT,
+        /** Injected into the running turn via {@code _session/steering}. */
+        STEERED,
+        /** The agent would not inject (or steering failed); held and
+         *  delivered as the next prompt when the current one finishes. */
+        QUEUED,
+        /** Could not be dispatched at all (no live ACP handle). */
+        FAILED
+    }
     /** Last successful {@code session/list} snapshot (agent order,
      *  immutable); replaced wholesale on every refresh, defensively
      *  copied out by {@link #getAgentSessions()}. */
@@ -280,6 +319,8 @@ public final class SamuraBackend {
     public void stop() {
         synchronized (lock) {
             running = false;
+            promptHandleBySession.clear();
+            queuedPromptBySession.clear();
             if (titleRefreshScheduler != null) {
                 titleRefreshScheduler.shutdownNow();
                 titleRefreshScheduler = null;
@@ -883,6 +924,9 @@ public final class SamuraBackend {
                             registry.save();
                         }
                         configOptionsBySession.remove(sid);
+                        // A queued follow-up (#54) must never deliver
+                        // into a deleted session.
+                        queuedPromptBySession.remove(sid);
                         List<AgentSessionInfo> remaining = new ArrayList<>();
                         for (AgentSessionInfo info : agentSessions) {
                             if (!sid.equals(info.sessionId)) remaining.add(info);
@@ -926,6 +970,183 @@ public final class SamuraBackend {
         });
     }
 
+    /**
+     * Forks a session on the agent ({@code session/fork}, probe #55):
+     * the fork copies the source's history up to the fork point and
+     * continues independently. Only an agent-confirmed success mutates
+     * local state — the fork joins the registry under the source's cwd
+     * (the agent requires the source session's own cwd and rejects any
+     * other with a directory-mismatch error) with the source's title
+     * until the follow-up {@code session/list} refresh lands the
+     * fork's own entry, and its confirmed config options are stored.
+     * The active session does not change (which session the driver
+     * opens is a UI decision, ticket #62). Any failure leaves the
+     * registry untouched and surfaces as
+     * {@code session/fork failed [<sessionId>]: ...}.
+     */
+    public void forkSession(final String sessionId) {
+        final AcpHandle h = handle;
+        final String sid = sessionId == null ? "" : sessionId;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("session/fork failed [" + sid + "]: acp not running");
+            return;
+        }
+        if (sid.isEmpty()) {
+            listener.onStatus("session/fork failed []: invalid session id");
+            return;
+        }
+        SessionRegistry.SessionInfo info = registry.get(sid);
+        final String cwd = info != null && info.cwd != null && !info.cwd.isEmpty()
+                ? info.cwd : homeDir.getPath();
+        final String sourceTitle = info == null ? null : info.title;
+        h.client().forkSession(sid, cwd, new Consumer<AcpClient.NewSessionResult>() {
+            @Override public void accept(AcpClient.NewSessionResult result) {
+                List<ConfigOptionInfo> stored;
+                boolean stale;
+                synchronized (lock) {
+                    stale = handle != h;
+                    stored = null;
+                    if (!stale) {
+                        registry.put(new SessionRegistry.SessionInfo(
+                                result.sessionId, cwd, sourceTitle));
+                        registry.save();
+                        // Supersede refreshes started before this fork
+                        // (their snapshots predate it), mirroring
+                        // createNewSession; the refresh below starts a
+                        // fresh generation.
+                        agentSessionsGeneration++;
+                        stored = storeConfigOptionsLocked(result.sessionId,
+                                result.configOptions);
+                    }
+                }
+                if (stale) {
+                    listener.onStatus("session/fork failed [" + sid
+                            + "]: connection changed before agent confirmed");
+                    return;
+                }
+                if (stored != null) {
+                    listener.onConfigChanged(result.sessionId, stored);
+                }
+                refreshAgentSessions(h);
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                boolean stale;
+                synchronized (lock) {
+                    stale = handle != h;
+                }
+                String message = stale
+                        ? "connection changed before agent confirmed"
+                        : (error == null ? "unknown error"
+                                : error.optString("message", error.toString()));
+                listener.onStatus("session/fork failed [" + sid + "]: " + message);
+            }
+        });
+    }
+
+    /**
+     * Resumes a session on the agent ({@code session/resume}, probe
+     * #55): re-attaches it and returns its config options WITHOUT
+     * replaying history — the driver already holds the timeline, so
+     * unlike {@link #loadSession} nothing is re-streamed. On confirmed
+     * success the session becomes active (and auto-create suppression
+     * clears), exactly like load.
+     */
+    public void resumeSession(final String sessionId) {
+        final AcpHandle h = handle;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("session/resume failed: acp not running");
+            return;
+        }
+        SessionRegistry.SessionInfo info = registry.get(sessionId);
+        String cwd = info != null && info.cwd != null ? info.cwd : homeDir.getPath();
+        h.client().resumeSession(sessionId, cwd, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject r) {
+                List<ConfigOptionInfo> stored;
+                synchronized (lock) {
+                    if (handle != h) return;
+                    registry.setActive(sessionId);
+                    registry.setSuppressAutoCreate(false);
+                    registry.save();
+                    stored = storeConfigOptionsLocked(sessionId,
+                            ConfigOptionInfo.parseResult(r));
+                }
+                if (stored != null) listener.onConfigChanged(sessionId, stored);
+            }
+        }, errorConsumer("session/resume failed: "));
+    }
+
+    /**
+     * Closes a session on the agent ({@code session/close}, probe #55):
+     * detaches it and cancels any in-flight work / queued follow-up,
+     * but — unlike delete — the session survives in the agent's list
+     * (a never-prompted session is the exception: the agent discards
+     * it instead of keeping an empty shell, and the next list refresh
+     * prunes it locally). The registry entry and cached list snapshot
+     * are kept either way; reopening goes through load/resume. When
+     * the closed session was active, auto-create suppression is set
+     * (persisted) so a respawn does not immediately re-attach it, and
+     * {@code No session} surfaces like the delete-active path.
+     * Failures surface as {@code session/close failed [<id>]: ...} and
+     * change nothing.
+     */
+    public void closeSession(final String sessionId) {
+        final AcpHandle h = handle;
+        final String sid = sessionId == null ? "" : sessionId;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("session/close failed [" + sid + "]: acp not running");
+            return;
+        }
+        if (sid.isEmpty()) {
+            listener.onStatus("session/close failed []: invalid session id");
+            return;
+        }
+        h.client().closeSession(sid, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject r) {
+                boolean wasActive;
+                boolean stale;
+                synchronized (lock) {
+                    stale = handle != h;
+                    wasActive = false;
+                    if (!stale) {
+                        queuedPromptBySession.remove(sid);
+                        wasActive = registry != null
+                                && sid.equals(registry.getActiveId());
+                        if (wasActive && registry != null) {
+                            registry.setSuppressAutoCreate(true);
+                            registry.save();
+                        }
+                        configOptionsBySession.remove(sid);
+                    }
+                }
+                if (h.client() != null) {
+                    h.client().discardPendingPermissions(sid);
+                    h.client().discardPendingElicitations(sid);
+                }
+                if (stale) {
+                    listener.onStatus("session/close failed [" + sid
+                            + "]: connection changed before agent confirmed");
+                    return;
+                }
+                if (wasActive) {
+                    listener.onStatus("No session");
+                }
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                boolean stale;
+                synchronized (lock) {
+                    stale = handle != h;
+                }
+                String message = stale
+                        ? "connection changed before agent confirmed"
+                        : (error == null ? "unknown error"
+                                : error.optString("message", error.toString()));
+                listener.onStatus("session/close failed [" + sid + "]: " + message);
+            }
+        });
+    }
+
     public void sendPrompt(final String sessionId, String text) {
         AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
@@ -934,14 +1155,113 @@ public final class SamuraBackend {
                     BackendListener.PromptOutcome.FAILED);
             return;
         }
-        final AcpHandle promptHandle = h;
+        startPrompt(h, sessionId, text);
+    }
+
+    /**
+     * Sends a follow-up message with steering semantics (probe #54):
+     * <ul>
+     *   <li>idle session — a normal prompt ({@link PromptDispatch#SENT});</li>
+     *   <li>prompt in flight — first offered to the running turn via
+     *       the agent's {@code _session/steering} extension
+     *       ({@link PromptDispatch#STEERED} on an agent-confirmed
+     *       injection);</li>
+     *   <li>the agent answers {@code promptRequired} (its turn ended
+     *       between our check and the steer), the steer request fails,
+     *       or the outcome is anything unrecognized — the message is
+     *       queued depth-1 per session
+     *       ({@link PromptDispatch#QUEUED}, latest wins) and delivered
+     *       exactly once as the next prompt when the in-flight prompt
+     *       finishes (see {@link #onPromptDone}). A plain second
+     *       {@code session/prompt} is never attempted: the agent
+     *       rejects it while a prompt is active.</li>
+     * </ul>
+     * Permission/question cards are unaffected: they ride the running
+     * turn and are never blocked behind the queue. Stop
+     * ({@link #cancelPrompt}) discards the queued message. The
+     * callback fires exactly once per call, synchronously for the
+     * SENT/FAILED paths and when the steer settles otherwise.
+     */
+    public void sendPromptOrSteer(final String sessionId, final String text,
+                                  final Consumer<PromptDispatch> onDispatch) {
+        final AcpHandle h = handle;
+        if (h == null || !h.isAlive()) {
+            listener.onStatus("acp not running");
+            listener.onPromptFinished(sessionId, "acp not running",
+                    BackendListener.PromptOutcome.FAILED);
+            if (onDispatch != null) onDispatch.accept(PromptDispatch.FAILED);
+            return;
+        }
+        boolean inFlight;
+        synchronized (lock) {
+            AcpHandle inFlightHandle = promptHandleBySession.get(sessionId);
+            if (inFlightHandle != null && inFlightHandle != h) {
+                // Registration from a dead connection generation: no
+                // prompt is running on this handle, and its queued
+                // follow-up (if any) can never be delivered by a prompt
+                // on the new generation. Drop both, treat as idle.
+                promptHandleBySession.remove(sessionId);
+                queuedPromptBySession.remove(sessionId);
+                inFlightHandle = null;
+            }
+            inFlight = inFlightHandle != null;
+        }
+        if (!inFlight) {
+            startPrompt(h, sessionId, text);
+            if (onDispatch != null) onDispatch.accept(PromptDispatch.SENT);
+            return;
+        }
+        h.client().steer(sessionId, text, new Consumer<AcpClient.SteerResult>() {
+            @Override public void accept(AcpClient.SteerResult result) {
+                if (result != null && result.isInjected()) {
+                    if (onDispatch != null) onDispatch.accept(PromptDispatch.STEERED);
+                } else {
+                    queuePrompt(h, sessionId, text);
+                    if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
+                }
+            }
+        }, new Consumer<JSONObject>() {
+            @Override public void accept(JSONObject error) {
+                // Unknown steer state (timeout/transport): queueing
+                // guarantees exactly-once delivery as the next prompt
+                // instead of dropping the message on an ambiguous error.
+                queuePrompt(h, sessionId, text);
+                if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
+            }
+        });
+    }
+
+    /** True when a follow-up for {@code sessionId} is queued behind its
+     *  in-flight prompt (depth-1; see {@link #sendPromptOrSteer}). */
+    public boolean hasQueuedPrompt(String sessionId) {
+        synchronized (lock) {
+            return queuedPromptBySession.containsKey(sessionId);
+        }
+    }
+
+    private void queuePrompt(AcpHandle h, String sessionId, String text) {
+        synchronized (lock) {
+            // Pin to the handle the in-flight prompt is registered on;
+            // a steer that raced a respawn queues nothing deliverable.
+            if (promptHandleBySession.get(sessionId) == h) {
+                queuedPromptBySession.put(sessionId, new QueuedPrompt(h, text));
+            }
+        }
+    }
+
+    /** Registers and sends one prompt on {@code promptHandle}. */
+    private void startPrompt(final AcpHandle promptHandle, final String sessionId,
+                             String text) {
+        synchronized (lock) {
+            promptHandleBySession.put(sessionId, promptHandle);
+        }
         // #40: schedule the bounded during-prompt title refreshes
         // before sending, so the delays are measured from prompt
         // start and a semantic title assigned mid-generation lands
         // while this prompt is still in flight. One scheduling per
         // prompt call -- never per streamed chunk.
         scheduleTitleRefreshDuringPrompt(promptHandle, sessionId);
-        h.client().prompt(sessionId, text, new Consumer<JSONObject>() {
+        promptHandle.client().prompt(sessionId, text, new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 String stopReason = r == null ? "end_turn"
                         : r.optString("stopReason", "end_turn");
@@ -984,13 +1304,46 @@ public final class SamuraBackend {
      * backstop for titles that only land at/after completion (#40).
      * The dead-handle path in {@link #sendPrompt} deliberately does
      * not come through here: there is no live handle to refresh
-     * against.
+     * against. One exception (#54): when a follow-up is queued behind
+     * this prompt it is delivered first and the notification is
+     * deferred to that prompt's own completion (inline below).
      */
     private void onPromptDone(AcpHandle h, String sessionId, String reason,
                               BackendListener.PromptOutcome outcome) {
         if (h != null && h.client() != null) {
             h.client().discardPendingPermissions(sessionId);
             h.client().discardPendingElicitations(sessionId);
+        }
+        // Queued follow-up delivery (#54): a message queued behind
+        // this prompt (see sendPromptOrSteer) is consumed exactly
+        // once here. Delivery requires the same live handle the queue
+        // was pinned to and a non-cancelled outcome (Stop discards
+        // the queue in cancelPrompt, and a cancelled finish consumes
+        // nothing); a stale-generation entry is dropped, never
+        // delivered on a newer connection. When delivering, the
+        // turn continues from the driver's perspective: no
+        // onPromptFinished fires for the superseded prompt (its
+        // status/wakelock bookkeeping in the service layer likewise
+        // stays in-flight), and the queued prompt's own finish fires
+        // the single completion callback.
+        String queuedText = null;
+        synchronized (lock) {
+            if (promptHandleBySession.get(sessionId) == h) {
+                promptHandleBySession.remove(sessionId);
+            }
+            QueuedPrompt queued = queuedPromptBySession.get(sessionId);
+            if (queued != null) {
+                queuedPromptBySession.remove(sessionId);
+                if (outcome != BackendListener.PromptOutcome.CANCELLED
+                        && queued.handle == h && h != null
+                        && handle == h && h.isAlive()) {
+                    queuedText = queued.text;
+                }
+            }
+        }
+        if (queuedText != null) {
+            startPrompt(h, sessionId, queuedText);
+            return;
         }
         listener.onPromptFinished(sessionId, reason, outcome);
         scheduleTitleRefreshAfterPrompt(h, sessionId);
@@ -1118,6 +1471,11 @@ public final class SamuraBackend {
     }
 
     public void cancelPrompt(String sessionId) {
+        // Stop discards the queued follow-up (#54/#67): a cancelled
+        // turn must never deliver the message queued behind it.
+        synchronized (lock) {
+            queuedPromptBySession.remove(sessionId);
+        }
         AcpHandle h = handle;
         if (h != null && h.client() != null) {
             h.client().discardPendingPermissions(sessionId);

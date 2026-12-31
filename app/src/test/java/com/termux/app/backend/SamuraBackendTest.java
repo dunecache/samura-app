@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -166,6 +167,17 @@ public class SamuraBackendTest {
         final List<JSONObject> newSessionParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> listParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> deleteParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> forkParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> resumeParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> closeParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> steeringParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> promptParams = new CopyOnWriteArrayList<>();
+        // #55/#54 fake toggles (set directly on factory.server(0)).
+        volatile boolean forkError;
+        volatile boolean resumeError;
+        volatile boolean closeError;
+        volatile boolean steerError;
+        volatile String steerOutcome = "injected";
         /** Agent-side session store behind session/list + session/delete. */
         final List<JSONObject> agentSessions = new CopyOnWriteArrayList<>();
         final AtomicInteger newSeq = new AtomicInteger();
@@ -433,7 +445,81 @@ public class SamuraBackendTest {
                     send("{\"jsonrpc\":\"2.0\",\"id\":" + id
                         + ",\"result\":{\"configOptions\":" + configOptionsJson() + "}}");
                 }
+            } else if ("session/fork".equals(method)) {
+                JSONObject recorded = msg.optJSONObject("params");
+                if (recorded != null) {
+                    try {
+                        forkParams.add(new JSONObject(recorded.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (forkError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32602,\"message\":\"fork boom\"}}");
+                } else {
+                    String sourceId = recorded == null ? ""
+                            : recorded.optString("sessionId", "");
+                    String forkId = sourceId + "_fork";
+                    addAgentSessionIfAbsent(forkId,
+                            recorded == null ? "" : recorded.optString("cwd", ""));
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"sessionId\":\""
+                        + forkId + "\",\"configOptions\":" + configOptionsJson() + "}}");
+                }
+            } else if ("session/resume".equals(method)) {
+                JSONObject recorded = msg.optJSONObject("params");
+                if (recorded != null) {
+                    try {
+                        resumeParams.add(new JSONObject(recorded.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (resumeError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32602,\"message\":\"resume boom\"}}");
+                } else {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"result\":{\"configOptions\":" + configOptionsJson() + "}}");
+                }
+            } else if ("session/close".equals(method)) {
+                JSONObject recorded = msg.optJSONObject("params");
+                if (recorded != null) {
+                    try {
+                        closeParams.add(new JSONObject(recorded.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (closeError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32602,\"message\":\"close boom\"}}");
+                } else {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{}}");
+                }
+            } else if ("_session/steering".equals(method)) {
+                JSONObject recorded = msg.optJSONObject("params");
+                if (recorded != null) {
+                    try {
+                        steeringParams.add(new JSONObject(recorded.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (steerError) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"error\":{\"code\":-32603,\"message\":\"steer boom\"}}");
+                } else if ("promptRequired".equals(steerOutcome)) {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"result\":{\"outcome\":\"promptRequired\",\"reason\":\"noRunningTurn\"}}");
+                } else {
+                    send("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                        + ",\"result\":{\"outcome\":\"injected\"}}");
+                }
             } else if ("session/prompt".equals(method)) {
+                JSONObject recordedPrompt = msg.optJSONObject("params");
+                if (recordedPrompt != null) {
+                    try {
+                        promptParams.add(new JSONObject(recordedPrompt.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
                 if (promptTitle != null) {
                     JSONObject promptParams = msg.optJSONObject("params");
                     String promptedId = promptParams == null ? ""
@@ -2244,6 +2330,363 @@ public class SamuraBackendTest {
         } finally {
             backend.stop();
         }
+    }
+
+    // ---- #55 fork/resume/close ----
+
+    @Test
+    public void forkSessionRegistersForkWithoutSwitchingActive() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sourceId = backend.getActiveSessionId();
+            final String sourceCwd = registry.get(sourceId).cwd;
+
+            backend.forkSession(sourceId);
+
+            await("fork registered", () -> registry.get(sourceId + "_fork") != null);
+            assertEquals(sourceId, backend.getActiveSessionId());
+            assertEquals(sourceCwd, registry.get(sourceId + "_fork").cwd);
+            assertTrue(factory.server(0).forkParams.stream().anyMatch(p ->
+                    sourceId.equals(p.optString("sessionId", ""))
+                            && sourceCwd.equals(p.optString("cwd", ""))));
+            assertTrue(listener.configChangedSessions.contains(sourceId + "_fork"));
+            await("fork in refreshed agent list", () -> backend.getAgentSessions()
+                    .stream().anyMatch(i -> (sourceId + "_fork").equals(i.sessionId)));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void forkErrorLeavesRegistryUnchanged() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sourceId = backend.getActiveSessionId();
+            final int registrySize = registry.list().size();
+
+            factory.server(0).forkError = true;
+            backend.forkSession(sourceId);
+
+            await("fork error surfaces as status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/fork failed [" + sourceId + "]")
+                            && s.contains("fork boom")));
+            Thread.sleep(300);
+            assertNull(registry.get(sourceId + "_fork"));
+            assertEquals(registrySize, registry.list().size());
+            assertEquals(sourceId, backend.getActiveSessionId());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void forkWithoutHandleReportsStatus() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        backend.forkSession("ses_x");
+        assertTrue(listener.statuses.stream().anyMatch(s ->
+                s.contains("session/fork failed [ses_x]: acp not running")));
+    }
+
+    @Test
+    public void resumeSessionSetsActiveAndStoresConfig() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        registry.put(new SessionRegistry.SessionInfo("ses_other", "/work/other", "Other"));
+        registry.setActive("ses_other");
+        registry.save();
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            // Wait for the startup load to fully land before creating a
+            // new session, so load/new completion order cannot race.
+            await("initial load config", () ->
+                    listener.configChangedSessions.contains("ses_other"));
+            backend.newSession("/tmp/sam-bt-home");
+            await("new session active", () ->
+                    !"ses_other".equals(backend.getActiveSessionId()));
+
+            backend.resumeSession("ses_other");
+
+            await("resumed session active", () ->
+                    "ses_other".equals(backend.getActiveSessionId()));
+            assertTrue(factory.server(0).resumeParams.stream().anyMatch(p ->
+                    "ses_other".equals(p.optString("sessionId", ""))
+                            && "/work/other".equals(p.optString("cwd", ""))));
+            assertTrue(listener.configChangedSessions.contains("ses_other"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void closeActiveSessionSuppressesAutoCreateButKeepsEntry() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.closeSession(sessionId);
+
+            await("close confirmed (suppression set)",
+                    () -> registry.isSuppressAutoCreate());
+            assertNotNull(registry.get(sessionId));
+            assertTrue(factory.server(0).closeParams.stream().anyMatch(p ->
+                    sessionId.equals(p.optString("sessionId", ""))));
+            await("No session status", () -> listener.statuses.contains("No session"));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void closeErrorLeavesStateUnchanged() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            factory.server(0).closeError = true;
+            backend.closeSession(sessionId);
+
+            await("close error surfaces as status", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.contains("session/close failed [" + sessionId + "]")
+                            && s.contains("close boom")));
+            Thread.sleep(300);
+            assertFalse(registry.isSuppressAutoCreate());
+            assertEquals(sessionId, backend.getActiveSessionId());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    // ---- #54 steering semantics ----
+
+    private static String promptTextOf(JSONObject params) {
+        JSONArray prompt = params == null ? null : params.optJSONArray("prompt");
+        if (prompt == null || prompt.length() == 0) return "";
+        return prompt.optJSONObject(0).optString("text", "");
+    }
+
+    @Test
+    public void sendPromptOrSteerWhenIdleSendsDirectly() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+
+            backend.sendPromptOrSteer(sessionId, "hello", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.SENT, dispatched[0]);
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            assertEquals(1, factory.server(0).promptParams.size());
+            assertTrue(factory.server(0).steeringParams.isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void steerInjectedDoesNotQueueOrReprompt() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "second", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.STEERED, dispatched[0]);
+            assertFalse(backend.hasQueuedPrompt(sessionId));
+            assertEquals(1, factory.server(0).steeringParams.size());
+            assertEquals("second",
+                    promptTextOf(factory.server(0).steeringParams.get(0)));
+            assertEquals(sessionId,
+                    factory.server(0).steeringParams.get(0).optString("sessionId", ""));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("injected steer must not produce a second prompt",
+                    1, factory.server(0).promptParams.size());
+            assertEquals(1, listener.promptFinishedSessions.size());
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void steeringPromptRequiredQueuesAndDeliversExactlyOnce() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            assertTrue(backend.hasQueuedPrompt(sessionId));
+
+            // Releasing the first prompt delivers the queued message as
+            // the next prompt, with no completion callback in between.
+            factory.promptGate.countDown();
+            await("queued prompt delivered", () ->
+                    factory.server(0).promptParams.size() == 2);
+            assertEquals(sessionId, factory.server(0).promptParams.get(1)
+                    .optString("sessionId", ""));
+            assertEquals("follow up",
+                    promptTextOf(factory.server(0).promptParams.get(1)));
+            assertFalse(backend.hasQueuedPrompt(sessionId));
+
+            await("final prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("exactly one completion callback for the whole turn",
+                    1, listener.promptFinishedSessions.size());
+            assertEquals(2, factory.server(0).promptParams.size());
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void queuedPromptDiscardedOnCancel() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+
+            backend.cancelPrompt(sessionId);
+            assertFalse("Stop discards the queued message",
+                    backend.hasQueuedPrompt(sessionId));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("cancelled queue must never deliver",
+                    1, factory.server(0).promptParams.size());
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void sendPromptOrSteerWithoutHandleFails() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        final SamuraBackend.PromptDispatch[] dispatched =
+                new SamuraBackend.PromptDispatch[1];
+        backend.sendPromptOrSteer("ses_x", "hi", d -> dispatched[0] = d);
+        assertEquals(SamuraBackend.PromptDispatch.FAILED, dispatched[0]);
+        assertTrue(listener.promptFinishedSessions.contains("ses_x"));
+        assertTrue(listener.promptOutcomes.contains(
+                BackendListener.PromptOutcome.FAILED));
     }
 
     @Test

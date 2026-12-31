@@ -15,6 +15,10 @@ import java.util.function.Consumer;
  * prompt, plus the permission-request registry. Protocol params and the
  * permission result shape are pinned by spike fixtures (protocolVersion 1,
  * result {outcome:{outcome:"selected",optionId}} — validated live).
+ * Fork/resume/close and the {@code _session/steering} extension shapes
+ * are pinned by probes #54/#55 against the agent's v2.3.2 ACP service
+ * (see {@code spike/FINDINGS-fork-resume-close.md} and
+ * {@code spike/FINDINGS-steering.md}).
  */
 public final class AcpClient {
 
@@ -144,7 +148,18 @@ public final class AcpClient {
      */
     public void newSessionFull(String cwd, final Consumer<NewSessionResult> onOk,
                                final Consumer<JSONObject> onErr) {
-        JSONObject params = sessionParams(null, cwd);
+        newSessionFull(cwd, null, onOk, onErr);
+    }
+
+    /**
+     * {@code session/new} with caller-supplied ACP MCP servers; see
+     * {@link #loadSession(String, String, JSONArray, Consumer, Consumer)}
+     * for why an empty list leaves config-file servers untouched.
+     */
+    public void newSessionFull(String cwd, JSONArray mcpServers,
+                               final Consumer<NewSessionResult> onOk,
+                               final Consumer<JSONObject> onErr) {
+        JSONObject params = sessionParams(null, cwd, mcpServers);
         transport.sendRequest("session/new", params, new Consumer<JSONObject>() {
             @Override
             public void accept(JSONObject result) {
@@ -161,8 +176,90 @@ public final class AcpClient {
 
     public void loadSession(String sessionId, String cwd,
                             Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
-        transport.sendRequest("session/load", sessionParams(sessionId, cwd), onOk, onErr,
-                requestTimeoutMs);
+        loadSession(sessionId, cwd, null, onOk, onErr);
+    }
+
+    /**
+     * {@code session/load} with caller-supplied ACP MCP servers (the
+     * {@code mcpServers} list: stdio and HTTP shapes per the ACP schema).
+     * A null/empty list sends the same empty array as before, so
+     * config-file MCP servers (loaded by the agent from project/global
+     * config, independently of this transport-level list) are unaffected
+     * (#53/#64).
+     */
+    public void loadSession(String sessionId, String cwd, JSONArray mcpServers,
+                            Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        transport.sendRequest("session/load", sessionParams(sessionId, cwd, mcpServers),
+                onOk, onErr, requestTimeoutMs);
+    }
+
+    /**
+     * {@code session/fork {sessionId, cwd, mcpServers}} (probe #55: the
+     * agent advertises {@code sessionCapabilities.fork}; the request
+     * requires the source session's own cwd — any other directory is
+     * rejected with an invalid-params directory-mismatch error). The
+     * success result is the same shape as {@code session/new}
+     * ({@code {sessionId, configOptions}} for the fork), so it reuses
+     * {@link NewSessionResult}; timed like new/load (30s default).
+     */
+    public void forkSession(String sessionId, String cwd,
+                            final Consumer<NewSessionResult> onOk,
+                            final Consumer<JSONObject> onErr) {
+        forkSession(sessionId, cwd, null, onOk, onErr);
+    }
+
+    public void forkSession(String sessionId, String cwd, JSONArray mcpServers,
+                            final Consumer<NewSessionResult> onOk,
+                            final Consumer<JSONObject> onErr) {
+        transport.sendRequest("session/fork", sessionParams(sessionId, cwd, mcpServers),
+                new Consumer<JSONObject>() {
+                    @Override
+                    public void accept(JSONObject result) {
+                        String id = result == null ? "" : result.optString("sessionId", "");
+                        if (id.isEmpty()) {
+                            if (onErr != null) onErr.accept(AcpTransport.errorObject(-32000, "session/fork returned no sessionId"));
+                        } else if (onOk != null) {
+                            onOk.accept(new NewSessionResult(id,
+                                    ConfigOptionInfo.parseResult(result), result));
+                        }
+                    }
+                }, onErr, requestTimeoutMs);
+    }
+
+    /**
+     * {@code session/resume {sessionId, cwd, mcpServers}} (probe #55):
+     * re-attaches an existing session WITHOUT replaying its history
+     * (that is what {@code session/load} adds). The success result is
+     * {@code {configOptions}} like load's; {@code cwd} must be the
+     * session's own directory, same as fork/load. Timed like new/load.
+     */
+    public void resumeSession(String sessionId, String cwd,
+                              Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        resumeSession(sessionId, cwd, null, onOk, onErr);
+    }
+
+    public void resumeSession(String sessionId, String cwd, JSONArray mcpServers,
+                              Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        transport.sendRequest("session/resume", sessionParams(sessionId, cwd, mcpServers),
+                onOk, onErr, requestTimeoutMs);
+    }
+
+    /**
+     * {@code session/close {sessionId}} (probe #55): detaches the
+     * session agent-side and frees its resources (cancelling any
+     * in-flight work first). Unlike {@code session/delete} the session
+     * itself survives — except that the agent discards a never-prompted
+     * session on close instead of keeping an empty shell. Success
+     * result is {@code {}}; timed like new/load (30s default).
+     */
+    public void closeSession(String sessionId,
+                             Consumer<JSONObject> onOk, Consumer<JSONObject> onErr) {
+        JSONObject params = new JSONObject();
+        try {
+            params.put("sessionId", sessionId == null ? "" : sessionId);
+        } catch (Exception ignored) {
+        }
+        transport.sendRequest("session/close", params, onOk, onErr, requestTimeoutMs);
     }
 
     /**
@@ -257,6 +354,69 @@ public final class AcpClient {
         } catch (Exception ignored) {
         }
         transport.sendRequest("session/prompt", params, onOk, onErr);
+    }
+
+    /** Parsed {@code _session/steering} outcome (probe #54). */
+    public static final class SteerResult {
+        /** Raw {@code outcome} string from the agent ("injected" /
+         *  "promptRequired"); "" when the result carried none. */
+        public final String outcome;
+        /** Raw {@code reason} string ("noRunningTurn"); "" when absent. */
+        public final String reason;
+
+        SteerResult(String outcome, String reason) {
+            this.outcome = outcome == null ? "" : outcome;
+            this.reason = reason == null ? "" : reason;
+        }
+
+        /** True only for an agent-confirmed mid-turn injection. Anything
+         *  else (promptRequired, unknown, malformed) must be treated as
+         *  not delivered: the caller queues it for the next prompt. */
+        public boolean isInjected() {
+            return "injected".equals(outcome);
+        }
+
+        static SteerResult parse(JSONObject result) {
+            if (result == null) return new SteerResult("", "");
+            return new SteerResult(result.optString("outcome", ""),
+                    result.optString("reason", ""));
+        }
+    }
+
+    /**
+     * {@code _session/steering {sessionId, prompt}} (probe #54): the
+     * agent's interim extension (advertised as
+     * {@code _meta.steering.supported} on initialize, until ACP grows
+     * native mid-turn steering) that injects a message into the
+     * currently running turn with steer delivery. It never starts a
+     * turn: with nothing running the agent answers
+     * {@code {outcome:"promptRequired", reason:"noRunningTurn"}} and
+     * the message must go out as a normal next {@code session/prompt}
+     * instead. A plain second {@code session/prompt} while one is in
+     * flight is rejected by the agent, so this is the only in-flight
+     * delivery shape. Timed like new/load (30s default): steering only
+     * submits, it does not wait for the turn to finish.
+     */
+    public void steer(String sessionId, String text,
+                      final Consumer<SteerResult> onOk,
+                      final Consumer<JSONObject> onErr) {
+        JSONObject params = new JSONObject();
+        JSONArray prompt = new JSONArray();
+        JSONObject block = new JSONObject();
+        try {
+            block.put("type", "text");
+            block.put("text", text);
+            prompt.put(block);
+            params.put("sessionId", sessionId);
+            params.put("prompt", prompt);
+        } catch (Exception ignored) {
+        }
+        transport.sendRequest("_session/steering", params, new Consumer<JSONObject>() {
+            @Override
+            public void accept(JSONObject result) {
+                if (onOk != null) onOk.accept(SteerResult.parse(result));
+            }
+        }, onErr, requestTimeoutMs);
     }
 
     public void cancelSession(String sessionId) {
@@ -441,11 +601,16 @@ public final class AcpClient {
     }
 
     private static JSONObject sessionParams(String sessionId, String cwd) {
+        return sessionParams(sessionId, cwd, null);
+    }
+
+    private static JSONObject sessionParams(String sessionId, String cwd,
+                                            JSONArray mcpServers) {
         JSONObject params = new JSONObject();
         try {
             if (sessionId != null) params.put("sessionId", sessionId);
             params.put("cwd", cwd);
-            params.put("mcpServers", new JSONArray());
+            params.put("mcpServers", mcpServers == null ? new JSONArray() : mcpServers);
         } catch (Exception ignored) {
         }
         return params;
