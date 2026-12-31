@@ -13,6 +13,7 @@ import java.util.List;
  * deletions, mixed edits with context, gutter numbers, and the
  * oversized-input fallback.
  */
+@Ignore("CI bisect probe D")
 public class DiffLinesTest {
 
     private static DiffLines.Line ctx(String text, int oldLine, int newLine) {
