@@ -940,14 +940,27 @@ public final class SamuraBackend {
             registry.upsert(sid, null, title);
             registry.save();
             List<AgentSessionInfo> updated = new ArrayList<>(agentSessions);
+            boolean found = false;
             for (int i = 0; i < updated.size(); i++) {
                 AgentSessionInfo entry = updated.get(i);
                 if (sid.equals(entry.sessionId)) {
                     updated.set(i, new AgentSessionInfo(entry.sessionId,
                             entry.cwd, title, entry.updatedAt,
                             entry.additionalDirectories));
+                    found = true;
                     break;
                 }
+            }
+            if (!found) {
+                // The session is not in the cached snapshot yet (its
+                // first session/list is still in flight): append the
+                // noticed entry so the fired refresh carries the title
+                // instead of silently dropping the update.
+                SessionRegistry.SessionInfo stored = registry.get(sid);
+                updated.add(new AgentSessionInfo(sid,
+                        stored == null || stored.cwd == null ? "" : stored.cwd,
+                        title, "", stored == null ? null
+                                : stored.additionalDirectories));
             }
             agentSessions = Collections.unmodifiableList(updated);
             snapshotToFire = new ArrayList<>(agentSessions);

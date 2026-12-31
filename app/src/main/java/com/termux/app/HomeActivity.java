@@ -5956,62 +5956,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         grantRows.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        final Runnable rebuildRows = new Runnable() {
-            @Override public void run() {
-                grantRows.removeAllViews();
-                if (grants.isEmpty()) {
-                    TextView none = makeText("No additional directories", 13f, mMuteColor);
-                    none.setLayoutParams(new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
-                    grantRows.addView(none);
-                    return;
-                }
-                for (final String dir : grants) {
-                    LinearLayout grantRow = new LinearLayout(HomeActivity.this);
-                    grantRow.setOrientation(LinearLayout.HORIZONTAL);
-                    grantRow.setGravity(Gravity.CENTER_VERTICAL);
-                    grantRow.setMinimumHeight(dp(44));
-                    LinearLayout.LayoutParams grantRowParams =
-                        new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-                    grantRowParams.setMargins(0, 0, 0, dp(2));
-                    grantRow.setLayoutParams(grantRowParams);
-                    TextView pathView = makeText(dir, 13f, mInkColor);
-                    pathView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-                    pathView.setMaxLines(1);
-                    pathView.setLayoutParams(new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                    grantRow.addView(pathView);
-                    TextView removeButton = makeText("Remove", 13f, mBadColor);
-                    removeButton.setTypeface(MEDIUM);
-                    removeButton.setGravity(Gravity.CENTER);
-                    removeButton.setMinimumWidth(dp(56));
-                    removeButton.setMinimumHeight(dp(44));
-                    removeButton.setPadding(dp(12), dp(10), dp(12), dp(10));
-                    removeButton.setClickable(true);
-                    removeButton.setFocusable(true);
-                    removeButton.setContentDescription("Remove " + dir);
-                    removeButton.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) {
-                            grants.remove(dir);
-                            String error = saveAdditionalDirectories(sessionId, grants);
-                            if (error != null) {
-                                showToast(error);
-                                grants.add(0, dir);
-                            } else {
-                                showToast("Removed: " + dir);
-                            }
-                            rebuildRows.run();
-                        }
-                    });
-                    grantRow.addView(removeButton);
-                    grantRows.addView(grantRow);
-                }
-            }
-        };
-        rebuildRows.run();
+        rebuildAdditionalDirectoryRows(grantRows, grants, sessionId);
         content.addView(grantRows);
 
         final EditText pathInput = new EditText(this);
@@ -6064,7 +6009,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 grants.addAll(next);
                 pathInput.setText("");
                 showToast("Added: " + entered);
-                rebuildRows.run();
+                            rebuildAdditionalDirectoryRows(grantRows, grants, sessionId);
             }
         });
         content.addView(addButton);
@@ -6112,6 +6057,67 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         });
         dialog.show();
         configureSessionsSheetBehavior(dialog);
+    }
+
+    /** Rebuilds the grant rows of the additional-directories sheet
+     *  (#26) from the working set: one row per grant with a Remove
+     *  affordance, or an empty-state line. Removal saves immediately
+     *  (and restores the row on error); the caller owns the working
+     *  list so add/remove compose without re-reading the service. */
+    private void rebuildAdditionalDirectoryRows(final LinearLayout container,
+                                                final List<String> grants,
+                                                final String sessionId) {
+        container.removeAllViews();
+        if (grants.isEmpty()) {
+            TextView none = makeText("No additional directories", 13f, mMuteColor);
+            none.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+            container.addView(none);
+            return;
+        }
+        for (final String dir : new ArrayList<>(grants)) {
+            LinearLayout grantRow = new LinearLayout(this);
+            grantRow.setOrientation(LinearLayout.HORIZONTAL);
+            grantRow.setGravity(Gravity.CENTER_VERTICAL);
+            grantRow.setMinimumHeight(dp(44));
+            LinearLayout.LayoutParams grantRowParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            grantRowParams.setMargins(0, 0, 0, dp(2));
+            grantRow.setLayoutParams(grantRowParams);
+            TextView pathView = makeText(dir, 13f, mInkColor);
+            pathView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            pathView.setMaxLines(1);
+            pathView.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            grantRow.addView(pathView);
+            TextView removeButton = makeText("Remove", 13f, mBadColor);
+            removeButton.setTypeface(MEDIUM);
+            removeButton.setGravity(Gravity.CENTER);
+            removeButton.setMinimumWidth(dp(56));
+            removeButton.setMinimumHeight(dp(44));
+            removeButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+            removeButton.setClickable(true);
+            removeButton.setFocusable(true);
+            removeButton.setContentDescription("Remove " + dir);
+            removeButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    grants.remove(dir);
+                    String error = saveAdditionalDirectories(sessionId, grants);
+                    if (error != null) {
+                        showToast(error);
+                        grants.add(0, dir);
+                    } else {
+                        showToast("Removed: " + dir);
+                    }
+                    rebuildAdditionalDirectoryRows(container, grants, sessionId);
+                }
+            });
+            grantRow.addView(removeButton);
+            container.addView(grantRow);
+        }
     }
 
     /** Persists + activates one session's grant set (#26); returns a
