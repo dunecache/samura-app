@@ -59,6 +59,8 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.termux.R;
 import com.termux.app.backend.AgentSessionInfo;
+import com.termux.app.backend.Attachment;
+import com.termux.app.backend.AttachmentStore;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.Projects;
