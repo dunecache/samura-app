@@ -2,7 +2,6 @@ package com.termux.app.backend;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -523,7 +522,6 @@ public class AcpClientTest {
     }
 
     @Test
-    @Ignore("CI bisect probe B")
     public void loadSessionWithDirectoriesSendsThem() throws Exception {
         Pipes pipes = new Pipes();
         try {
@@ -546,7 +544,6 @@ public class AcpClientTest {
     }
 
     @Test
-    @Ignore("CI bisect probe B")
     public void explicitEmptyDirectoriesSentButNullOmitted() throws Exception {
         // #26: a present-but-empty list is how full removal clears the
         // agent-side roots; the no-grants overloads keep the exact

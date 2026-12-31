@@ -2,7 +2,6 @@ package com.termux.app.home;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -323,7 +322,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("CI bisect probe D")
     public void availableCommandInfosCarryDescriptions() throws Exception {
         // #29: the picker needs descriptions (and the optional input
         // hint when an agent sends one), not just names.
@@ -512,7 +510,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("CI bisect probe D")
     public void diffFallsBackToRawInputOldNewString() throws Exception {
         // #34: edit tools whose updates carry rawInput old/newString
         // (before diff enrichment) still render a diff; the raw blobs
@@ -538,7 +535,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("CI bisect probe D")
     public void pureDeletionDiffCapturesOldSideOnly() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(params(

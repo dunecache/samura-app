@@ -1,6 +1,5 @@
 package com.termux.app.backend;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -48,7 +47,6 @@ public class SessionRegistryTest {
     }
 
     @Test
-    @Ignore("CI bisect probe B")
     public void additionalDirectoriesRoundTripAndReplace() {
         MemStore store = new MemStore();
         SessionRegistry reg = new SessionRegistry(store);
