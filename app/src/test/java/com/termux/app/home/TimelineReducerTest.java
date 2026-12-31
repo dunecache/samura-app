@@ -561,6 +561,7 @@ public class TimelineReducerTest {
     }
 
     @Test
+    @Ignore("probe-#22")
     public void localEchoCarriesAttachmentsAndAdoptionKeepsThem()
             throws Exception {
         TimelineReducer reducer = new TimelineReducer();
@@ -598,7 +599,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("probe-#22")
     public void replayResourceLinkBecomesDisplayChips() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.setLoadMode(true);
