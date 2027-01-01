@@ -17,6 +17,7 @@ import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -157,6 +158,18 @@ public class SamuraBackendTest {
                 List<AgentSessionInfo> sessions) {
             agentSessionsRefreshed.add(sessions);
         }
+        // #20 transient status events as "sessionId|status" ("|" + "" when
+        // cleared, so a clear is distinguishable from never-set).
+        final List<String> sessionStatusEvents = new CopyOnWriteArrayList<>();
+        @Override public void onSessionStatus(String sessionId, String status) {
+            sessionStatusEvents.add(sessionId + "|"
+                    + (status == null ? "" : status));
+        }
+        // #67 queued-follow-up transitions as "sessionId|true|false".
+        final List<String> queuedChangedEvents = new CopyOnWriteArrayList<>();
+        @Override public void onQueuedPromptChanged(String sessionId, boolean queued) {
+            queuedChangedEvents.add(sessionId + "|" + queued);
+        }
     }
 
     static final class FakeServer implements Runnable {
@@ -169,6 +182,7 @@ public class SamuraBackendTest {
         final List<JSONObject> deleteParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> forkParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> resumeParams = new CopyOnWriteArrayList<>();
+        final List<JSONObject> loadParamsJson = new CopyOnWriteArrayList<>();
         final List<JSONObject> closeParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> steeringParams = new CopyOnWriteArrayList<>();
         final List<JSONObject> promptParams = new CopyOnWriteArrayList<>();
@@ -365,6 +379,12 @@ public class SamuraBackendTest {
                     + newId + "\",\"configOptions\":" + configOptionsJson() + "}}");
             } else if ("session/load".equals(method)) {
                 JSONObject loadParams = msg.optJSONObject("params");
+                if (loadParams != null) {
+                    try {
+                        loadParamsJson.add(new JSONObject(loadParams.toString()));
+                    } catch (Exception ignored) {
+                    }
+                }
                 addAgentSessionIfAbsent(
                         loadParams == null ? "" : loadParams.optString("sessionId", ""),
                         loadParams == null ? "" : loadParams.optString("cwd", ""));
@@ -2436,6 +2456,305 @@ public class SamuraBackendTest {
         }
     }
 
+    // --- additional directories (#26) ---
+
+    private static boolean paramsHaveDirs(JSONObject params, List<String> expected) {
+        if (params == null || !params.has("additionalDirectories")) return false;
+        JSONArray dirs = params.optJSONArray("additionalDirectories");
+        if (dirs == null || dirs.length() != expected.size()) return false;
+        for (int i = 0; i < dirs.length(); i++) {
+            if (!expected.get(i).equals(dirs.optString(i, ""))) return false;
+        }
+        return true;
+    }
+
+    @Test
+    public void additionalDirectoriesValidatedPersistedAndSentOnLoad() throws Exception {
+        String grant = Files.createTempDirectory("samura-grant").toFile()
+                .getCanonicalPath();
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        MemStore store = new MemStore();
+        SessionRegistry registry = new SessionRegistry(store);
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            // Messy spelling ("<dir>/.") is canonicalized.
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList(grant + "/.")));
+            await("grant active via resume", () -> factory.server(0).resumeParams
+                    .stream().anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(grant))));
+            await("grant read back", () -> backend
+                    .getAdditionalDirectories(sessionId)
+                    .equals(Collections.singletonList(grant)));
+
+            // Persisted per session across registry reload.
+            SessionRegistry reloaded = new SessionRegistry(store);
+            reloaded.load();
+            assertEquals(Collections.singletonList(grant),
+                    reloaded.getAdditionalDirectories(sessionId));
+
+            // Stored grants ride every load (replace semantics).
+            int loadsBefore = factory.server(0).loadParamsJson.size();
+            backend.loadSession(sessionId);
+            await("load carries grants", () -> factory.server(0).loadParamsJson
+                    .stream().skip(loadsBefore).anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(grant))));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void additionalDirectoriesInvalidRejectedReadably() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            String relative = backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList("relative/dir"));
+            assertNotNull(relative);
+            assertTrue(relative.contains("absolute"));
+            String missing = backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList("/no/such/path/here"));
+            assertNotNull(missing);
+            assertTrue(missing.contains("does not exist"));
+            assertTrue(backend.getAdditionalDirectories(sessionId).isEmpty());
+
+            // Nothing was persisted or sent as a grant: the next load
+            // carries an explicit empty list, never the rejected paths.
+            int loadsBefore = factory.server(0).loadParamsJson.size();
+            backend.loadSession(sessionId);
+            await("load after rejection", () -> factory.server(0).loadParamsJson
+                    .stream().skip(loadsBefore).anyMatch(p ->
+                            p.has("additionalDirectories")
+                            && p.optJSONArray("additionalDirectories").length() == 0));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void additionalDirectoriesActivationFailureRestoresPrevious() throws Exception {
+        String first = Files.createTempDirectory("samura-grant1").toFile()
+                .getCanonicalPath();
+        String second = Files.createTempDirectory("samura-grant2").toFile()
+                .getCanonicalPath();
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList(first)));
+            await("first grant activated", () -> factory.server(0).resumeParams
+                    .stream().anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(first))));
+
+            factory.server(0).resumeError = true;
+            assertNull("optimistic save; failure surfaces async",
+                    backend.setAdditionalDirectories(sessionId,
+                            Collections.singletonList(second)));
+            final String prefix = "additional directories failed [" + sessionId + "]";
+            await("failure reported", () -> listener.statuses.stream()
+                    .anyMatch(s -> s.startsWith(prefix)
+                            && s.contains("previous grants restored")));
+            await("previous grants restored", () -> backend
+                    .getAdditionalDirectories(sessionId)
+                    .equals(Collections.singletonList(first)));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void additionalDirectoriesFullRemovalSendsExplicitEmpty() throws Exception {
+        String grant = Files.createTempDirectory("samura-grant3").toFile()
+                .getCanonicalPath();
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.singletonList(grant)));
+            await("grant activated", () -> factory.server(0).resumeParams
+                    .stream().anyMatch(p -> paramsHaveDirs(p,
+                            Collections.singletonList(grant))));
+
+            // Removing the last grant must reach the agent (explicit
+            // empty list), or the old root would keep working.
+            final int resumesBefore = factory.server(0).resumeParams.size();
+            assertNull(backend.setAdditionalDirectories(sessionId,
+                    Collections.<String>emptyList()));
+            await("empty grant list sent", () -> factory.server(0).resumeParams
+                    .stream().skip(resumesBefore).anyMatch(p -> paramsHaveDirs(p,
+                            Collections.<String>emptyList())));
+            assertTrue(backend.getAdditionalDirectories(sessionId).isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    // --- composer attachments (#22) ---
+
+    private static Attachment stagedTextAttachment(String token, String name) {
+        return new Attachment(token, name, AttachmentKind.TEXT, "text/plain",
+                42, "/files/opencode/attachments/" + token + "/" + name);
+    }
+
+    private static boolean promptHasLink(JSONObject promptParams, String name) {
+        JSONArray prompt = promptParams.optJSONArray("prompt");
+        if (prompt == null) return false;
+        for (int i = 0; i < prompt.length(); i++) {
+            JSONObject block = prompt.optJSONObject(i);
+            if (block != null && "resource_link".equals(block.optString("type", ""))
+                    && name.equals(block.optString("name", ""))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Test
+    public void sendPromptWithAttachmentsReachesAgentAsLinks() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "see attached",
+                    Collections.singletonList(
+                            stagedTextAttachment("tok1", "notes.md")));
+            await("prompt recorded", () -> factory.server(0).promptParams
+                    .stream().anyMatch(p -> promptHasLink(p, "notes.md")));
+            JSONObject params = factory.server(0).promptParams.stream()
+                    .filter(p -> promptHasLink(p, "notes.md"))
+                    .findFirst().get();
+            JSONArray prompt = params.getJSONArray("prompt");
+            assertEquals(2, prompt.length());
+            assertEquals("text", prompt.getJSONObject(0).getString("type"));
+            assertEquals("see attached",
+                    prompt.getJSONObject(0).getString("text"));
+            JSONObject link = prompt.getJSONObject(1);
+            assertEquals("file:///files/opencode/attachments/tok1/notes.md",
+                    link.getString("uri"));
+            assertEquals(42, link.getLong("size"));
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void attachmentOnlyPromptSendsWithoutTextBlock() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "",
+                    Collections.singletonList(
+                            stagedTextAttachment("tok2", "only.txt")));
+            await("attachment-only prompt recorded",
+                    () -> factory.server(0).promptParams.stream()
+                            .anyMatch(p -> promptHasLink(p, "only.txt")));
+            JSONObject params = factory.server(0).promptParams.stream()
+                    .filter(p -> promptHasLink(p, "only.txt"))
+                    .findFirst().get();
+            JSONArray prompt = params.getJSONArray("prompt");
+            assertEquals("no empty text block", 1, prompt.length());
+            assertEquals("resource_link",
+                    prompt.getJSONObject(0).getString("type"));
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void queuedAttachmentPromptDeliversWithLinksAndSkipsSteer()
+            throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up",
+                    Collections.singletonList(
+                            stagedTextAttachment("tok3", "queued.txt")),
+                    d -> {
+                        dispatched[0] = d;
+                        latch.countDown();
+                    });
+
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            assertTrue("attachments never ride the steering extension",
+                    factory.server(0).steeringParams.isEmpty());
+            assertTrue(backend.hasQueuedPrompt(sessionId));
+
+            factory.promptGate.countDown();
+            await("queued prompt delivered with link",
+                    () -> factory.server(0).promptParams.size() >= 2
+                            && promptHasLink(
+                                    factory.server(0).promptParams.get(1),
+                                    "queued.txt"));
+            await("delivered prompt finished",
+                    () -> listener.promptFinishedSessions.contains(sessionId));
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
     @Test
     public void closeActiveSessionSuppressesAutoCreateButKeepsEntry() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
@@ -2667,6 +2986,166 @@ public class SamuraBackendTest {
             Thread.sleep(300);
             assertEquals("cancelled queue must never deliver",
                     1, factory.server(0).promptParams.size());
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void queuedChangedFiresOnQueueAndDeliver() throws Exception {
+        // #67: the driver-facing queue signal fires true when the
+        // follow-up queues and false exactly when it is delivered as
+        // the next prompt — never twice for one transition.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            await("queued=true transition", () -> listener.queuedChangedEvents
+                    .contains(sessionId + "|true"));
+
+            factory.promptGate.countDown();
+            await("queued prompt delivered", () ->
+                    factory.server(0).promptParams.size() == 2);
+            await("queued=false transition on delivery", () ->
+                    listener.queuedChangedEvents.contains(sessionId + "|false"));
+            await("final prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("one true and one false, in order",
+                    Arrays.asList(sessionId + "|true", sessionId + "|false"),
+                    new ArrayList<>(listener.queuedChangedEvents));
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void discardQueuedPromptFiresFalseAndNeverDelivers() throws Exception {
+        // #67 chip Remove: discarding the queued follow-up fires
+        // false, leaves the running turn untouched, and the message
+        // never delivers; a second discard is a no-op (false, no event).
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            await("queued=true transition", () -> listener.queuedChangedEvents
+                    .contains(sessionId + "|true"));
+
+            assertTrue("discard reports the removed queue",
+                    backend.discardQueuedPrompt(sessionId));
+            await("queued=false transition on discard", () ->
+                    listener.queuedChangedEvents.contains(sessionId + "|false"));
+            assertFalse(backend.hasQueuedPrompt(sessionId));
+            assertFalse("second discard is a no-op",
+                    backend.discardQueuedPrompt(sessionId));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("discarded queue must never deliver",
+                    1, factory.server(0).promptParams.size());
+            assertEquals("no extra transition from the second discard",
+                    Arrays.asList(sessionId + "|true", sessionId + "|false"),
+                    new ArrayList<>(listener.queuedChangedEvents));
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void queuedChangedFiresFalseWhenStopDiscards() throws Exception {
+        // #67: Stop (cancelPrompt) discards the queue and fires the
+        // false transition so the chip hides without waiting for the
+        // cancelled finish.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            await("queued=true transition", () -> listener.queuedChangedEvents
+                    .contains(sessionId + "|true"));
+
+            backend.cancelPrompt(sessionId);
+            await("queued=false transition on stop discard", () ->
+                    listener.queuedChangedEvents.contains(sessionId + "|false"));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("stopped queue must never deliver",
+                    1, factory.server(0).promptParams.size());
+            assertEquals(Arrays.asList(sessionId + "|true", sessionId + "|false"),
+                    new ArrayList<>(listener.queuedChangedEvents));
         } finally {
             factory.promptGate.countDown();
             backend.stop();
@@ -3329,5 +3808,237 @@ public class SamuraBackendTest {
         File log = new File(new File(home, "tmp"), "acp.log");
         assertTrue(log.length() > 0);
         assertTrue("log grew unbounded: " + log.length(), log.length() < 1_200_000);
+    }
+
+    // --- session_info_update / config_option_update notices (#19/#20/#21) ---
+
+    private static String noticeLine(String sessionId, String updateJson) {
+        return "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{"
+                + "\"sessionId\":\"" + sessionId + "\",\"update\":"
+                + updateJson + "}}";
+    }
+
+    @Test
+    public void noticeTitleUpdatesRegistryAndFiresRefresh() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":\"Semantic title\"}"));
+
+            await("registry title from notice", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "Semantic title".equals(info.title);
+            });
+            // The refresh notification carries the snapshot with the new
+            // title, so header/sheet re-reads land without a list poll.
+            await("refresh snapshot with noticed title", () ->
+                    listener.agentSessionsRefreshed.stream().anyMatch(list ->
+                            list.stream().anyMatch(i ->
+                                    "Semantic title".equals(i.title))));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticePlaceholderRules() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            final String placeholder1 = "New session - 2026-12-31T10:00:00.000Z";
+            final String placeholder2 = "New session - 2026-12-31T11:00:00.000Z";
+
+            // A placeholder lands (fresh session), a real title replaces
+            // it, and a later placeholder never overwrites the real one.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"title\":\""
+                    + placeholder1 + "\"}"));
+            await("placeholder title applied", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && placeholder1.equals(info.title);
+            });
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":\"Real title\"}"));
+            await("real title replaces placeholder", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "Real title".equals(info.title);
+            });
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"title\":\""
+                    + placeholder2 + "\"}"));
+            Thread.sleep(400);
+            SessionRegistry.SessionInfo info = registry.get(sessionId);
+            assertNotNull(info);
+            assertEquals("placeholder must not overwrite a real title",
+                    "Real title", info.title);
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticeConfigUpdateStoresAndFires() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            // External change (#21): another client switched the model.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"config_option_update\","
+                    + "\"configOptions\":["
+                    + "{\"id\":\"model\",\"name\":\"Model\",\"type\":\"select\","
+                    + "\"currentValue\":\"google/gemini-2.5-flash-lite\","
+                    + "\"options\":[{\"value\":\"google/gemini-2.5-flash-lite\","
+                    + "\"name\":\"google/Gemini 2.5 Flash-Lite\"}]},"
+                    + "{\"id\":\"mode\",\"name\":\"Mode\",\"type\":\"select\","
+                    + "\"currentValue\":\"plan\",\"options\":["
+                    + "{\"value\":\"plan\",\"name\":\"Plan\"}]}]}"));
+
+            await("config notice stored", () -> {
+                ConfigOptionInfo model = ConfigOptionInfo.findById(
+                        backend.getConfigOptions(sessionId), "model");
+                return model != null
+                        && "google/gemini-2.5-flash-lite".equals(model.currentValue);
+            });
+            await("configChanged fired for notice", () ->
+                    listener.configChangedSessions.contains(sessionId));
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticeRetrySetsAndClearsStatus() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{"
+                    + "\"opencode/retry\":{\"attempt\":2,"
+                    + "\"nextRetryAt\":\"2026-12-31T10:00:30.000Z\","
+                    + "\"error\":{\"type\":\"api_error\","
+                    + "\"message\":\"provider busy\"}}}}"));
+            await("retry status fires", () -> listener.sessionStatusEvents
+                    .contains(sessionId
+                            + "|Retrying (attempt 2) \u2014 provider busy"));
+            await("backend transient status", () ->
+                    !backend.getSessionStatus(sessionId).isEmpty());
+
+            // The retry firing clears the marker (explicit null).
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{"
+                    + "\"opencode/retry\":null}}"));
+            await("retry status cleared", () -> listener.sessionStatusEvents
+                    .contains(sessionId + "|"));
+            await("backend transient cleared", () ->
+                    backend.getSessionStatus(sessionId).isEmpty());
+        } finally {
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void noticeCompactionStatusClearsAtPromptFinish() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{"
+                    + "\"opencode/compaction\":{\"status\":\"started\","
+                    + "\"messageId\":\"msg_1\",\"reason\":\"auto\"}}}"));
+            await("compaction status fires", () -> listener.sessionStatusEvents
+                    .contains(sessionId + "|Compacting context\u2026"));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            // #20: status never sticks after prompt finish.
+            await("compaction status cleared at finish", () ->
+                    listener.sessionStatusEvents.contains(sessionId + "|")
+                    && backend.getSessionStatus(sessionId).isEmpty());
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void malformedNoticesIgnoredAndReaderSurvives() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        RecordingListener listener = new RecordingListener();
+        SessionRegistry registry = new SessionRegistry(new MemStore());
+        SamuraBackend backend = backend(events, factory, registry, listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+
+            // Title-less marker garbage and an unknown kind: no title
+            // change, no status, no crash on the reader thread.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":null,\"_meta\":{\"opencode/retry\":\"nope\","
+                    + "\"opencode/compaction\":42}}"));
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"something_new\",\"whatever\":1}"));
+
+            // A valid title right after proves the reader survived and
+            // only the malformed notices were dropped.
+            factory.server(0).sendLine(noticeLine(sessionId,
+                    "{\"sessionUpdate\":\"session_info_update\","
+                    + "\"title\":\"After garbage\"}"));
+            await("valid title after garbage", () -> {
+                SessionRegistry.SessionInfo info = registry.get(sessionId);
+                return info != null && "After garbage".equals(info.title);
+            });
+            assertTrue("malformed markers set no transient status",
+                    listener.sessionStatusEvents.stream()
+                            .noneMatch(e -> e.startsWith(sessionId + "|")));
+        } finally {
+            backend.stop();
+        }
     }
 }

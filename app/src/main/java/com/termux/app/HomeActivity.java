@@ -1,6 +1,8 @@
 package com.termux.app;
 
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -59,10 +61,13 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.termux.R;
 import com.termux.app.backend.AgentSessionInfo;
+import com.termux.app.backend.Attachment;
+import com.termux.app.backend.AttachmentStore;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.Projects;
 import com.termux.app.backend.ProvisioningState;
+import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BodyTap;
@@ -84,6 +89,8 @@ import com.termux.app.home.SessionTitle;
 import com.termux.app.home.SessionsSheetSizing;
 import com.termux.app.home.StepDotView;
 import com.termux.app.home.TaskCard;
+import com.termux.app.home.DiffLines;
+import com.termux.app.home.SlashCommands;
 import com.termux.app.home.TimelineReducer;
 import com.termux.app.home.UiIcons;
 import com.termux.app.home.TokenCounts;
@@ -98,6 +105,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.function.Consumer;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -184,6 +192,26 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // segment index inside the agent column, reused across renders
     // of the same item when the segment kind at that index is
     // unchanged, replaced (never left stale) when it differs.
+    // Rendered-diff row cap (#34): expanded edit cards show at most
+    // this many classified lines (plus a "+N more" footer), so a huge
+    // write never janks the timeline; classification itself is capped
+    // in DiffLines.
+    private static final int DIFF_MAX_RENDERED_LINES = 120;
+
+    // Composer attachment picker (#22): request code + the text MIME
+    // types offered in slice 1 (capability stub is text-only until the
+    // model catalog lands; byte classification remains the authority).
+    private static final int REQ_ATTACH_FILES = 4101;
+    private static final String[] ATTACH_TEXT_MIME_TYPES = {
+            "text/plain", "text/markdown", "text/x-markdown",
+            "text/x-java-source", "text/javascript", "text/x-python",
+            "text/x-csrc", "text/x-c++src", "text/x-kotlin",
+            "text/x-shellscript", "text/yaml", "application/yaml",
+            "text/x-yaml", "application/json", "application/xml",
+            "text/xml", "text/csv", "text/html", "text/css",
+            "image/svg+xml"
+    };
+
     private static final int MD_TEXT = 0;
     private static final int MD_CODE = 1;
     private static final int MD_TABLE = 2;
@@ -204,6 +232,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // USER: root text itself or its bubble. AGENT rows render
         // markdown into markdownView instead (textView stays null).
         TextView textView;
+        // USER bubble attachments (#22): chip column inside the sent
+        // bubble above the text; rebuilt only when the item or its
+        // attachment count changes (userAttachmentsItem/Count cache).
+        LinearLayout userAttachmentsView;
+        TimelineReducer.Item userAttachmentsItem;
+        int userAttachmentsCount = -1;
         // AGENT markdown (#28): column of pooled segment children,
         // plus the last source/segments rendered into it, so an
         // unchanged rebind (including a per-chunk rebind whose text
@@ -223,6 +257,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         TextView titleView;
         TextView elapsedView;
         TextView detailView;
+        // Rendered diff (#34): coloured line rows for expanded
+        // edit/write cards. diffItem/diffKey cache the last render so
+        // ordinary rebinds skip the rebuild (same idea as
+        // writeSummaryText).
+        LinearLayout diffView;
+        TimelineReducer.Item diffItem;
+        int diffKey;
         LinearLayout contentView;
         View actionRowView;
         // Collapsed-write summary row (#29): its label/chevron reuse
@@ -369,6 +410,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private int mChipRefreshAttempts;
     private boolean mChipRefreshPending;
     private String mLastStatus = "";
+    // Transient per-session status (#20: retry scheduled / compaction);
+    // "" when none. Set only for the active session (onSessionStatus is
+    // session-isolated) and cleared on prompt finish, Stop, and every
+    // session transition (resetTimelineState).
+    private String mSessionStatus = "";
     private String mLastSentText = "";
     private boolean mEarlierExpanded;
     private boolean mStopped;
@@ -430,6 +476,26 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private LinearLayout mSlashRow;
     private EditText mInput;
     private ImageView mSendButton;
+    // Composer attachments (#22): attach button + pending-chip tray.
+    private ImageView mAttachButton;
+    private View mAttachTray;
+    private LinearLayout mAttachRow;
+    /** Staged copies awaiting send, in pick order. */
+    private final List<Attachment> mPendingAttachments = new ArrayList<>();
+    /** Picker URIs waiting for sequential staging (budget-exact). */
+    private final List<Uri> mStagingQueue = new ArrayList<>();
+    private boolean mStagingInFlight;
+    // Queued follow-up (#67): dedicated Stop button plus the chip
+    // naming the message waiting behind the in-flight prompt. The
+    // backend owns delivery; the driver mirrors its transitions via
+    // onQueuedPromptChanged (plus the dispatch outcome for the text).
+    private ImageView mStopButton;
+    private View mQueuedRow;
+    private TextView mQueuedText;
+    private boolean mQueuedMessagePresent;
+    private boolean mQueueSendPending;
+    private String mQueuedMessageText;
+    private final List<Attachment> mQueuedMessageAttachments = new ArrayList<>();
     private TextView mModeChip;
     private TextView mModelChip;
     private TextView mEffortChip;
@@ -446,6 +512,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private BottomSheetDialog mSessionsDialog;
     private LinearLayout mSessionsRows;
     private LinearLayout mProjectRows;
+    // Session the user tapped Fork on (#62), recorded at tap time so a
+    // fork failure status can re-enable the row (the refreshed rows
+    // rebuild on success instead). Cleared on failure and on refresh.
+    private String mPendingForkSessionId;
     // Project row with a swipe-revealed action layer open (#34); only
     // one at a time, cleared with the sheet.
     private View mOpenProjectSwipe;
@@ -675,6 +745,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             rebuildSessionsRows();
                         }
                     }
+                    // A failed fork (#62) leaves no row behind: rebuild
+                    // the open sheet so the tapped Fork button is
+                    // re-enabled for a retry; the readable
+                    // "session/fork failed [id]: ..." status above is
+                    // the feedback. Success arrives via
+                    // onAgentSessionsRefreshed instead.
+                    if (status != null && status.startsWith("session/fork failed")) {
+                        if (mPendingForkSessionId != null && status.startsWith(
+                                "session/fork failed ["
+                                        + mPendingForkSessionId + "]")) {
+                            mPendingForkSessionId = null;
+                        }
+                        if (mSessionsDialog != null && mSessionsDialog.isShowing()) {
+                            rebuildSessionsRows();
+                        }
+                    }
                 }
             });
         }
@@ -771,6 +857,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             });
         }
 
+        @Override public void onSessionStatus(final String statusSessionId,
+                                              final String status) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Session isolation (#20): a background session's
+                    // retry/compaction status never lands on the active
+                    // session's line (the backend map keeps it per
+                    // session; switching back starts clean by design).
+                    if (statusSessionId == null
+                            || !statusSessionId.equals(mActiveSessionId)) return;
+                    mSessionStatus = status == null ? "" : status;
+                    updateStatusSubline();
+                }
+            });
+        }
+
         @Override public void onAgentSessionsRefreshed(final List<AgentSessionInfo> sessions) {
             mMainHandler.post(new Runnable() {
                 @Override public void run() {
@@ -778,6 +880,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     // backend merged them into the registry already,
                     // so the header re-reads the merged title.
                     updateHeaderTitle();
+                    // A completed refresh settles any tapped fork
+                    // (#62): success landed its row via the rebuild
+                    // below; failure already cleared this in onStatus.
+                    mPendingForkSessionId = null;
                     if (mSessionsDialog != null && mSessionsDialog.isShowing()) {
                         rebuildSessionsRows();
                     }
@@ -835,6 +941,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 @Override public void run() {
                     if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
                         mInFlight = false;
+                        // A finished prompt never leaves a queued chip
+                        // behind (#67): delivery already cleared it via
+                        // onQueuedPromptChanged; this covers the paths
+                        // where the finish raced ahead of that notice.
+                        mQueuedMessagePresent = false;
+                        mQueuedMessageText = null;
+                        mQueuedMessageAttachments.clear();
+                        refreshQueuedChip();
+                        // Transient retry/compaction status (#20) never
+                        // outlives its prompt (the backend clears its
+                        // per-session map at the same point).
+                        mSessionStatus = "";
                         boolean cancelled = outcome == BackendListener.PromptOutcome.CANCELLED;
                         mStopped = cancelled;
                         mReducer.onPromptFinished(cancelled);
@@ -853,6 +971,26 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         updateStatusSubline();
                         renderTimeline();
                     }
+                }
+            });
+        }
+
+        @Override public void onQueuedPromptChanged(final String sessionId,
+                                                    final boolean queued) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Session isolation (#67): only the active
+                    // session's chip mirrors backend queue state;
+                    // switching to a session re-seeds from the service.
+                    if (sessionId == null || !sessionId.equals(mActiveSessionId)) return;
+                    if (queued) {
+                        mQueuedMessagePresent = true;
+                    } else {
+                        mQueuedMessagePresent = false;
+                        mQueuedMessageText = null;
+                        mQueuedMessageAttachments.clear();
+                    }
+                    refreshQueuedChip();
                 }
             });
         }
@@ -890,6 +1028,25 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSlashRow = findViewById(R.id.home_slash_row);
         mInput = findViewById(R.id.home_input);
         mSendButton = findViewById(R.id.home_send_button);
+        mAttachButton = findViewById(R.id.home_attach_button);
+        mAttachTray = findViewById(R.id.home_attach_tray);
+        mAttachRow = findViewById(R.id.home_attach_row);
+        mStopButton = findViewById(R.id.home_stop_button);
+        mQueuedRow = findViewById(R.id.home_queued_row);
+        mQueuedText = findViewById(R.id.home_queued_text);
+        View queuedRemove = findViewById(R.id.home_queued_remove);
+        if (queuedRemove != null) {
+            queuedRemove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { discardQueuedMessage(); }
+            });
+        }
+        if (mAttachButton != null) {
+            mAttachButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    launchAttachPicker();
+                }
+            });
+        }
         mModeChip = findViewById(R.id.home_mode_chip);
         mModelChip = findViewById(R.id.home_model_chip);
         mEffortChip = findViewById(R.id.home_effort_chip);
@@ -957,6 +1114,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSendClicked(); }
         });
+        if (mStopButton != null) {
+            mStopButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { requestStop(); }
+            });
+        }
         // Config chips (#19): mode toggles Build/Plan, model/effort open
         // picker sheets. All three are enabled only with a live session,
         // a captured option for that chip, and no set already in flight
@@ -979,7 +1141,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
-            @Override public void afterTextChanged(Editable s) { updateSlashRow(); }
+            @Override public void afterTextChanged(Editable s) {
+                updateSlashRow();
+                // Typing also re-derives composer affordances (#67):
+                // the input stays usable while a prompt is in flight,
+                // and Send enablement follows having a live session.
+                updateComposerState();
+            }
         });
         mInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent event) {
@@ -1281,16 +1449,215 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateStatusSubline();
     }
 
+    /**
+     * Opens the system file picker for composer attachments (#22).
+     * Slice 1 offers text kinds only (the capability stub resolves
+     * text-only until the model catalog lands); the staged bytes are
+     * classified authoritatively before anything is kept.
+     */
+    private void launchAttachPicker() {
+        // Attach is also offered while a prompt runs (#67): the staged
+        // files ride the queued follow-up when the user sends.
+        if (mService == null || mActiveSessionId == null) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, ATTACH_TEXT_MIME_TYPES);
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(intent, REQ_ATTACH_FILES);
+        } catch (ActivityNotFoundException e) {
+            showToast("No file picker available");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_ATTACH_FILES
+                || resultCode != RESULT_OK || data == null) {
+            return;
+        }
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        mStagingQueue.addAll(uris);
+        stageNextAttachment();
+    }
+
+    /**
+     * Stages queued picks one at a time (#22): sequential staging keeps
+     * the remaining per-prompt budget exact. A stage that lands after a
+     * session transition is discarded rather than leaking into the new
+     * session's composer.
+     */
+    private void stageNextAttachment() {
+        if (mStagingInFlight) return;
+        final Uri uri = mStagingQueue.isEmpty()
+                ? null : mStagingQueue.remove(0);
+        if (uri == null || mService == null) {
+            updateComposerState();
+            return;
+        }
+        final String sessionId = mActiveSessionId;
+        mStagingInFlight = true;
+        updateComposerState();
+        long remaining = AttachmentStore.MAX_TOTAL_BYTES
+                - pendingAttachmentBytes();
+        mService.samuraStageAttachment(uri, remaining,
+            new java.util.function.Consumer<Attachment>() {
+                @Override public void accept(final Attachment staged) {
+                    mMainHandler.post(new Runnable() {
+                        @Override public void run() {
+                            mStagingInFlight = false;
+                            if (sessionId != null
+                                    && sessionId.equals(mActiveSessionId)
+                                    && mService != null) {
+                                mPendingAttachments.add(staged);
+                            } else if (mService != null) {
+                                mService.samuraDiscardAttachment(staged.token);
+                            }
+                            rebuildAttachTray();
+                            updateComposerState();
+                            stageNextAttachment();
+                        }
+                    });
+                }
+            },
+            new java.util.function.Consumer<String>() {
+                @Override public void accept(final String error) {
+                    mMainHandler.post(new Runnable() {
+                        @Override public void run() {
+                            mStagingInFlight = false;
+                            showToast(error);
+                            updateComposerState();
+                            stageNextAttachment();
+                        }
+                    });
+                }
+            });
+    }
+
+    private long pendingAttachmentBytes() {
+        long total = 0;
+        for (Attachment attachment : mPendingAttachments) {
+            total += attachment.sizeBytes;
+        }
+        return total;
+    }
+
+    /**
+     * Clears pending attachments and their staged copies (#22): session
+     * transitions funnel through here via {@link #resetTimelineState},
+     * so a switch/new/delete never inherits the old composer's files.
+     * Sent attachments are not pending anymore and are untouched.
+     */
+    private void clearPendingAttachments() {
+        mStagingQueue.clear();
+        if (!mPendingAttachments.isEmpty() && mService != null) {
+            for (Attachment attachment : mPendingAttachments) {
+                mService.samuraDiscardAttachment(attachment.token);
+            }
+        }
+        mPendingAttachments.clear();
+        rebuildAttachTray();
+    }
+
+    /** Rebuilds the pending-chip tray (#22) from the staged set. */
+    private void rebuildAttachTray() {
+        if (mAttachRow == null || mAttachTray == null) return;
+        mAttachRow.removeAllViews();
+        if (mPendingAttachments.isEmpty()) {
+            mAttachTray.setVisibility(View.GONE);
+            return;
+        }
+        mAttachTray.setVisibility(View.VISIBLE);
+        for (final Attachment attachment : mPendingAttachments) {
+            LinearLayout chip = new LinearLayout(this);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setMinimumHeight(dp(44));
+            LinearLayout.LayoutParams chipParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipParams.setMarginEnd(dp(14));
+            chip.setLayoutParams(chipParams);
+            TextView label = makeText(attachment.displayName + " \u00b7 "
+                    + formatAttachmentSize(attachment.sizeBytes),
+                    12.5f, mInkColor);
+            label.setMaxLines(1);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            label.setMaxWidth(dp(200));
+            chip.addView(label);
+            TextView remove = makeText("Remove", 12.5f, mBadColor);
+            remove.setTypeface(MEDIUM);
+            remove.setGravity(Gravity.CENTER);
+            remove.setMinimumWidth(dp(44));
+            remove.setMinimumHeight(dp(44));
+            remove.setPadding(dp(8), dp(10), dp(4), dp(10));
+            remove.setClickable(true);
+            remove.setFocusable(true);
+            remove.setContentDescription("Remove " + attachment.displayName);
+            LinearLayout.LayoutParams removeParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            removeParams.setMarginStart(dp(4));
+            remove.setLayoutParams(removeParams);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    mPendingAttachments.remove(attachment);
+                    if (mService != null) {
+                        mService.samuraDiscardAttachment(attachment.token);
+                    }
+                    rebuildAttachTray();
+                    updateComposerState();
+                }
+            });
+            chip.addView(remove);
+            mAttachRow.addView(chip);
+        }
+    }
+
+    /** Short human size for attachment chips ("42 B", "1.5 KB", "3.0 MB"). */
+    private static String formatAttachmentSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) {
+            return String.format(java.util.Locale.US, "%.1f KB",
+                    bytes / 1024.0);
+        }
+        return String.format(java.util.Locale.US, "%.1f MB",
+                bytes / (1024.0 * 1024.0));
+    }
+
     private void onSendClicked() {
         if (mService == null) return;
         if (mInFlight) {
-            requestStop();
+            // #67: the composer stays usable while a prompt runs.
+            // Send queues the follow-up behind the running turn (the
+            // queued chip shows it; Stop — its own button — discards
+            // it). An empty composer queues nothing.
+            queueSendPromptText();
             return;
         }
         if (mActiveSessionId == null) return;
         String text = mInput.getText().toString().trim();
-        if (text.isEmpty()) return;
-        sendPromptText(text, true);
+        // Attachment-only sends are allowed (#22): text may be empty
+        // when staged files are pending. Neither is never sent.
+        if (text.isEmpty() && mPendingAttachments.isEmpty()) return;
+        List<Attachment> attachments = new ArrayList<>(mPendingAttachments);
+        mPendingAttachments.clear();
+        rebuildAttachTray();
+        sendPromptText(text, attachments, true);
     }
 
     /** Stop parity (#21, mockup {@code li.now.stopped}): cancel the
@@ -1301,7 +1668,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (mService != null && mActiveSessionId != null) {
             mService.samuraCancelPrompt(mActiveSessionId);
         }
+        // Stop discards the queued follow-up (#67): hide the chip now;
+        // the backend's discard notice confirms it asynchronously.
+        mQueuedMessagePresent = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
         mStopped = true;
+        mSessionStatus = "";
         mReducer.markCancelled();
         updateStatusSubline();
         renderTimeline();
@@ -1318,6 +1692,48 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     }
 
     private void sendPromptText(String text, boolean clearInput) {
+        sendPromptText(text, Collections.<Attachment>emptyList(), clearInput);
+    }
+
+    /**
+     * Shared send path (#22): the local echo carries the staged
+     * attachments for display, and the service sends text (when
+     * non-empty) plus one {@code resource_link} per file. Staged copies
+     * persist after send until the backend-start/session-delete sweep.
+     */
+    private void sendPromptText(String text, List<Attachment> attachments,
+                                boolean clearInput) {
+        final String sessionId = mActiveSessionId;
+        beginLocalPrompt(text, attachments);
+        if (clearInput) mInput.setText("");
+        // Steering-aware send (#67): from idle this is an ordinary
+        // prompt; if the backend still has a turn running (driver
+        // state lagged a finish), the message steers or queues there
+        // instead of erroring, and the delivery echo adopts the local
+        // one below. FAILED only means no backend: roll the in-flight
+        // flag back so the user can retry (the echo stays as the
+        // record of the attempt).
+        mService.samuraSendPromptOrSteer(sessionId, text, attachments,
+                new Consumer<SamuraBackend.PromptDispatch>() {
+                    @Override public void accept(SamuraBackend.PromptDispatch dispatch) {
+                        if (dispatch != SamuraBackend.PromptDispatch.FAILED) return;
+                        mMainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                if (sessionId == null
+                                        || !sessionId.equals(mActiveSessionId)) return;
+                                mInFlight = false;
+                                updateComposerState();
+                                showToast("Couldn't send — agent not running");
+                            }
+                        });
+                    }
+                });
+    }
+
+    /** Local echo + in-flight lifecycle for a prompt going out as the
+     *  session's running turn (ordinary send, and the queue-race
+     *  adoption below, share it). */
+    private void beginLocalPrompt(String text, List<Attachment> attachments) {
         mLastSentText = text;
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
@@ -1326,23 +1742,149 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // echo and the streamed reply follow to the bottom.
         mBottomStick.resetToStuck();
         mReducer.onPromptStarted();
-        mReducer.appendLocalUser(text);
+        mReducer.appendLocalUser(text, attachments);
         mInFlight = true;
         renderTimeline();
         updateComposerState();
         updateStatusSubline();
-        if (clearInput) mInput.setText("");
-        mService.samuraSendPrompt(mActiveSessionId, text);
+    }
+
+    /** Queue a follow-up behind the in-flight prompt (#67): the
+     *  composer clears immediately and the backend steers or queues
+     *  depth-1. No local echo yet — when the backend delivers the
+     *  message as the next prompt, the agent's own user chunk renders
+     *  the bubble like any remote echo. The chip names the waiting
+     *  message until delivery, discard, or a session change. */
+    private void queueSendPromptText() {
+        if (mStopped) {
+            showToast("Prompt is stopping");
+            return;
+        }
+        if (mQueueSendPending) return;
+        if (mQueuedMessagePresent) {
+            showToast("A message is already queued — remove it to queue another");
+            return;
+        }
+        String text = mInput.getText().toString().trim();
+        if (text.isEmpty() && mPendingAttachments.isEmpty()) return;
+        final List<Attachment> attachments = new ArrayList<>(mPendingAttachments);
+        mPendingAttachments.clear();
+        rebuildAttachTray();
+        mInput.setText("");
+        final String sessionId = mActiveSessionId;
+        mQueueSendPending = true;
+        mService.samuraSendPromptOrSteer(sessionId, text, attachments,
+                new Consumer<SamuraBackend.PromptDispatch>() {
+                    @Override public void accept(final SamuraBackend.PromptDispatch dispatch) {
+                        mMainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                mQueueSendPending = false;
+                                // Switched away meanwhile: the backend
+                                // queue is session-scoped and the chip
+                                // re-seeds on return; never restore the
+                                // old session's draft into this one.
+                                if (sessionId == null
+                                        || !sessionId.equals(mActiveSessionId)) return;
+                                switch (dispatch) {
+                                    case QUEUED:
+                                        mQueuedMessagePresent = true;
+                                        mQueuedMessageText = text;
+                                        mQueuedMessageAttachments.clear();
+                                        mQueuedMessageAttachments.addAll(attachments);
+                                        refreshQueuedChip();
+                                        break;
+                                    case STEERED:
+                                        showToast("Message sent");
+                                        break;
+                                    case SENT:
+                                        adoptSentFollowUp(text, attachments);
+                                        break;
+                                    case FAILED:
+                                        mInput.setText(text);
+                                        if (!attachments.isEmpty()) {
+                                            mPendingAttachments.addAll(attachments);
+                                            rebuildAttachTray();
+                                        }
+                                        showToast("Couldn't queue message");
+                                        break;
+                                }
+                            }
+                        });
+                    }
+                });
+    }
+
+    /** A follow-up queued while the driver believed a prompt was in
+     *  flight dispatched as an ordinary prompt instead (the turn had
+     *  already finished backend-side): adopt it as a normal send so
+     *  its echo and lifecycle land exactly once. The backend already
+     *  sent it — nothing is re-sent here. */
+    private void adoptSentFollowUp(String text, List<Attachment> attachments) {
+        mQueuedMessagePresent = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
+        beginLocalPrompt(text, attachments);
+    }
+
+    /** Chip Remove (#67): discard the queued follow-up without
+     *  stopping the running turn. */
+    private void discardQueuedMessage() {
+        if (mService == null || mActiveSessionId == null) return;
+        boolean removed = mService.samuraDiscardQueuedPrompt(mActiveSessionId);
+        mQueuedMessagePresent = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
+        if (removed) showToast("Queued message discarded");
+    }
+
+    /** Queued chip (#67) visibility/label for the active session. The
+     *  text is known only once the dispatch outcome names the message
+     *  queued; before that (the backend transition raced ahead, or
+     *  the chip re-seeded on switch-back) the label stays certain but
+     *  generic. */
+    private void refreshQueuedChip() {
+        if (mQueuedRow == null || mQueuedText == null) return;
+        boolean show = mQueuedMessagePresent && mActiveSessionId != null;
+        mQueuedRow.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        String label;
+        if (mQueuedMessageText != null && !mQueuedMessageText.isEmpty()) {
+            label = "Queued: " + mQueuedMessageText;
+        } else if (!mQueuedMessageAttachments.isEmpty()) {
+            int n = mQueuedMessageAttachments.size();
+            label = "Queued: " + n + (n == 1 ? " attachment" : " attachments");
+        } else {
+            label = "Queued";
+        }
+        mQueuedText.setText(label);
     }
 
     private void updateComposerState() {
         boolean hasSession = mActiveSessionId != null && mService != null;
-        mInput.setEnabled(hasSession && !mInFlight);
+        // The input stays usable while a prompt is in flight (#67):
+        // typing and sending then queue a follow-up behind the
+        // running turn instead of locking the composer. Send keeps
+        // its send icon; Stop is its own button, visible only while
+        // in flight (one tap, discards any queued follow-up).
+        mInput.setEnabled(hasSession);
         mSendButton.setEnabled(hasSession);
         mSendButton.setAlpha(hasSession ? 1f : 0.4f);
-        mSendButton.setImageResource(
-                mInFlight ? R.drawable.ic_stop : R.drawable.ic_send);
-        mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
+        mSendButton.setImageResource(R.drawable.ic_send);
+        mSendButton.setContentDescription("Send");
+        if (mStopButton != null) {
+            mStopButton.setVisibility(mInFlight ? View.VISIBLE : View.GONE);
+        }
+        // Attach (#22) is offered with a live session and no staging
+        // in flight (slice 1's capability stub is always resolved:
+        // text-only); staged files ride the queued follow-up while a
+        // prompt runs (#67).
+        if (mAttachButton != null) {
+            boolean canAttach = hasSession && !mStagingInFlight;
+            mAttachButton.setEnabled(canAttach);
+            mAttachButton.setAlpha(canAttach ? 1f : 0.4f);
+        }
         updateContinueRowState();
         updateConfigChips();
     }
@@ -2127,7 +2669,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // Precedence lives in ActiveSessionGuard.statusText (#26) so the
         // transition-clearing behavior is unit-testable without a view.
         return ActiveSessionGuard.statusText(mStopped, mInFlight,
-                mIntentionallyNoSession, mLastStatus, mPolling,
+                mIntentionallyNoSession, mLastStatus, mSessionStatus, mPolling,
                 mActiveSessionId != null);
     }
 
@@ -2148,7 +2690,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // "New session" label here (#24) so the heading never wraps the
         // timestamp across two lines; semantic titles render verbatim.
         if (show) mSessionHeading.setText(SessionTitle.displayTitle(title));
-        String sub = mStopped ? "Stopped" : mLastStatus;
+        // Heading sub mirrors the header status line (#20): transient
+        // retry/compaction status outranks the last backend status.
+        String sub = mStopped ? "Stopped"
+                : (!mSessionStatus.isEmpty() ? mSessionStatus : mLastStatus);
         boolean showSub = show && !sub.isEmpty();
         mSessionSub.setVisibility(showSub ? View.VISIBLE : View.GONE);
         if (showSub) mSessionSub.setText(sub);
@@ -2204,27 +2749,53 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
 
     private void updateSlashRow() {
         String text = mInput.getText() == null ? "" : mInput.getText().toString();
-        List<String> commands = mReducer.getAvailableCommands();
+        // Filtering lives in SlashCommands (#29): descriptions ride
+        // along, typing after the slash narrows the row, and a
+        // space-terminated token (complete command + arguments) hides
+        // it so the line sends normally.
+        List<TimelineReducer.CommandInfo> suggestions = SlashCommands.filter(
+                mReducer.getAvailableCommandInfos(), text);
         mSlashRow.removeAllViews();
-        if (!text.startsWith("/") || commands.isEmpty()) {
+        if (suggestions.isEmpty()) {
             mSlashScroll.setVisibility(View.GONE);
             return;
         }
-        for (String name : commands) {
-            mSlashRow.addView(makeSlashButton(name));
+        for (TimelineReducer.CommandInfo command : suggestions) {
+            mSlashRow.addView(makeSlashButton(command));
         }
         mSlashScroll.setVisibility(View.VISIBLE);
     }
 
-    private TextView makeSlashButton(final String name) {
-        TextView button = makeText("/" + name, 12f, mInkColor);
+    private TextView makeSlashButton(final TimelineReducer.CommandInfo command) {
+        final String name = command.name;
+        // "/name" in ink, then the agent description (and input hint
+        // when sent) muted: built-in commands, user commands, and
+        // skills read distinguishably by their descriptions (#29).
+        SpannableStringBuilder label = new SpannableStringBuilder("/" + name);
+        String detail = command.description;
+        if (command.inputHint != null && !command.inputHint.isEmpty()) {
+            detail = detail.isEmpty() ? command.inputHint
+                    : detail + " " + command.inputHint;
+        }
+        if (detail != null && !detail.isEmpty()) {
+            int start = label.length();
+            label.append(" \u2014 ").append(detail);
+            label.setSpan(new ForegroundColorSpan(mMuteColor), start,
+                    label.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        TextView button = makeText("", 12f, mInkColor);
+        button.setText(label);
         button.setTypeface(Typeface.MONOSPACE);
         button.setBackground(ContextCompat.getDrawable(this, R.drawable.home_detail_background));
         button.setPadding(dp(12), dp(8), dp(12), dp(8));
         button.setMinimumHeight(dp(44));
-        button.setGravity(Gravity.CENTER);
+        button.setGravity(Gravity.CENTER_VERTICAL);
+        button.setMaxLines(1);
+        button.setEllipsize(TextUtils.TruncateAt.END);
+        button.setMaxWidth(dp(300));
         button.setClickable(true);
         button.setFocusable(true);
+        button.setContentDescription(label.toString());
         LinearLayout.LayoutParams params =
             new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2232,9 +2803,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         button.setLayoutParams(params);
         button.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                String value = "/" + name;
-                mInput.setText(value);
-                mInput.setSelection(value.length());
+                // Insert at the cursor, preserving text around the
+                // token (#29) instead of replacing the whole input.
+                String current = mInput.getText() == null ? ""
+                        : mInput.getText().toString();
+                int cursor = mInput.getSelectionStart();
+                if (cursor < 0) cursor = current.length();
+                SlashCommands.InsertResult result =
+                        SlashCommands.insertAtCursor(current, cursor, name);
+                mInput.setText(result.text);
+                mInput.setSelection(result.cursor);
             }
         });
         return button;
@@ -2578,7 +3156,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         switch (item.kind) {
             case USER:
                 holder.item = item;
+                bindUserAttachments(holder, item);
                 setTextIfChanged(holder.textView, nullToEmpty(item.body));
+                // Attachment-only prompts have no text to show (#22).
+                holder.textView.setVisibility(
+                        nullToEmpty(item.body).isEmpty()
+                                ? View.GONE : View.VISIBLE);
                 break;
             case AGENT:
                 bindAgentHolder(holder, item);
@@ -2606,17 +3189,70 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         row.setPadding(0, dp(8), 0, dp(8));
         holder.root = row;
 
-        holder.textView = makeText("", 14f, mInkColor);
-        holder.textView.setBackground(
+        // Sent bubble (#22): a vertical column inside the existing
+        // sent background — attachment chips on top (when the prompt
+        // carried files), prompt text below.
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.VERTICAL);
+        bubble.setBackground(
             ContextCompat.getDrawable(this, R.drawable.home_sent_background));
-        holder.textView.setPadding(dp(14), dp(10), dp(14), dp(10));
+        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.gravity = Gravity.END;
         params.setMargins(dp(40), 0, 0, 0);
-        holder.textView.setLayoutParams(params);
-        row.addView(holder.textView);
+        bubble.setLayoutParams(params);
+
+        holder.userAttachmentsView = new LinearLayout(this);
+        holder.userAttachmentsView.setOrientation(LinearLayout.VERTICAL);
+        holder.userAttachmentsView.setVisibility(View.GONE);
+        bubble.addView(holder.userAttachmentsView);
+
+        holder.textView = makeText("", 14f, mInkColor);
+        bubble.addView(holder.textView);
+        row.addView(bubble);
         return holder;
+    }
+
+    /**
+     * Sent-bubble attachment chips (#22): one muted label row per file
+     * (name + size), display-only. Rebuilt only when the bound item or
+     * its attachment count changed, so ordinary rebinds (streaming
+     * replies below) skip the work.
+     */
+    private void bindUserAttachments(ItemViewHolder holder,
+                                     TimelineReducer.Item item) {
+        if (holder.userAttachmentsView == null) return;
+        List<Attachment> attachments = item.attachments == null
+                ? Collections.<Attachment>emptyList() : item.attachments;
+        if (holder.userAttachmentsItem == item
+                && holder.userAttachmentsCount == attachments.size()) {
+            return;
+        }
+        holder.userAttachmentsItem = item;
+        holder.userAttachmentsCount = attachments.size();
+        holder.userAttachmentsView.removeAllViews();
+        if (attachments.isEmpty()) {
+            holder.userAttachmentsView.setVisibility(View.GONE);
+            return;
+        }
+        holder.userAttachmentsView.setVisibility(View.VISIBLE);
+        for (Attachment attachment : attachments) {
+            TextView chip = makeText(attachment.displayName + " \u00b7 "
+                    + formatAttachmentSize(attachment.sizeBytes),
+                    12.5f, mInkColor);
+            chip.setTypeface(MEDIUM);
+            chip.setMaxLines(1);
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setMaxWidth(dp(260));
+            LinearLayout.LayoutParams chipParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipParams.setMargins(0, 0, 0, dp(4));
+            chip.setLayoutParams(chipParams);
+            holder.userAttachmentsView.addView(chip);
+        }
     }
 
     private ItemViewHolder createAgentHolder() {
@@ -3482,10 +4118,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 // expanded content was already bound; BottomStick
                 // owns following). Body taps (#30) share this
                 // latch via BodyTap.toggle.
-                holder.bodyView.setVisibility(nowExpanded
-                    && !nullToEmpty(current.body).isEmpty() ? View.VISIBLE : View.GONE);
-                holder.detailView.setVisibility(nowExpanded
-                    && !nullToEmpty(current.detail).isEmpty() ? View.VISIBLE : View.GONE);
+                applyToolDiffVisibility(holder, current, nowExpanded);
                 UiIcons.setExpanded(holder.chevronView, nowExpanded);
             }
         });
@@ -3607,6 +4240,19 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         holder.detailView.setVisibility(View.GONE);
         content.addView(holder.detailView);
 
+        // Rendered diff (#34): classified old/new lines for expanded
+        // edit/write cards, between body and detail. Starts GONE;
+        // bind shows it only when the item carries a diff.
+        holder.diffView = new LinearLayout(this);
+        holder.diffView.setOrientation(LinearLayout.VERTICAL);
+        holder.diffView.setClipChildren(false);
+        LinearLayout.LayoutParams diffParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        diffParams.setMargins(0, dp(4), 0, 0);
+        holder.diffView.setLayoutParams(diffParams);
+        holder.diffView.setVisibility(View.GONE);
+        content.addView(holder.diffView);
+
         // Expanded-body tap (#30): tapping the body or the mono
         // detail block (whole view incl. padding) collapses
         // through the same latch as the summary rows above.
@@ -3619,6 +4265,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         attachBodyTap(holder, holder.bodyView);
         attachBodyTap(holder, holder.detailView);
         attachBodyTap(holder, holder.markdownView);
+        attachBodyTap(holder, holder.diffView);
 
         row.addView(content);
         return holder;
@@ -3692,13 +4339,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (taskItem) {
             applyTaskExpandedVisibility(holder, item, expanded);
         } else {
-            holder.bodyView.setVisibility(expanded && !body.isEmpty()
-                ? View.VISIBLE : View.GONE);
             if (holder.markdownView != null) {
                 holder.markdownView.setVisibility(View.GONE);
             }
-            holder.detailView.setVisibility(expanded && !detail.isEmpty()
-                ? View.VISIBLE : View.GONE);
+            applyToolDiffVisibility(holder, item, expanded);
         }
         if (collapsible) {
             bindWriteSummary(holder, item, expanded);
@@ -3774,6 +4418,94 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         UiIcons.setExpanded(holder.chevronView, expanded);
     }
 
+    /**
+     * Expanded visibility for non-task tool cards (#34): a captured
+     * diff replaces the raw body blob (the coloured diff view shows
+     * instead), detail follows the same expanded state. Shared by
+     * bind, the write-summary tap, and body-tap collapse so all three
+     * flips agree. Collapsed summaries, running state, and failure
+     * behaviour are untouched — this only governs what "expanded"
+     * shows.
+     */
+    private void applyToolDiffVisibility(ItemViewHolder holder,
+                                         TimelineReducer.Item item,
+                                         boolean expanded) {
+        String body = nullToEmpty(item.body);
+        String detail = nullToEmpty(item.detail);
+        boolean hasDiff = item.hasDiff();
+        holder.bodyView.setVisibility(expanded && !body.isEmpty() && !hasDiff
+            ? View.VISIBLE : View.GONE);
+        if (holder.diffView != null) {
+            if (expanded && hasDiff) bindDiffView(holder, item);
+            holder.diffView.setVisibility(expanded && hasDiff
+                ? View.VISIBLE : View.GONE);
+        }
+        holder.detailView.setVisibility(expanded && !detail.isEmpty()
+            ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * Renders the classified diff (#34) into the holder's diff column:
+     * old/new gutter numbers, a +/-/space sign, and the line text on a
+     * translucent leaf (added) or bad (removed) background. Rebuilt
+     * only when the item or its diff text changed; capped at
+     * {@link #DIFF_MAX_RENDERED_LINES} rows with a footer.
+     */
+    private void bindDiffView(ItemViewHolder holder, TimelineReducer.Item item) {
+        int key = 31 * item.diffOldText.hashCode() + item.diffNewText.hashCode();
+        if (holder.diffItem == item && holder.diffKey == key
+                && holder.diffView.getChildCount() > 0) {
+            return;
+        }
+        List<DiffLines.Line> lines = DiffLines.diff(item.diffOldText,
+                item.diffNewText);
+        holder.diffView.removeAllViews();
+        int shown = Math.min(lines.size(), DIFF_MAX_RENDERED_LINES);
+        for (int i = 0; i < shown; i++) {
+            DiffLines.Line line = lines.get(i);
+            String sign = line.kind == DiffLines.LineKind.ADDED ? "+"
+                    : (line.kind == DiffLines.LineKind.REMOVED ? "-" : " ");
+            TextView row = makeText("", 12f,
+                    line.kind == DiffLines.LineKind.CONTEXT
+                            ? mMuteColor : mInkColor);
+            row.setTypeface(Typeface.MONOSPACE);
+            row.setText(padLineNo(line.oldLine) + " " + padLineNo(line.newLine)
+                    + " " + sign + " " + line.text);
+            if (line.kind == DiffLines.LineKind.ADDED) {
+                row.setBackground(new ColorDrawable(Color.argb(42,
+                        Color.red(mLeafColor), Color.green(mLeafColor),
+                        Color.blue(mLeafColor))));
+            } else if (line.kind == DiffLines.LineKind.REMOVED) {
+                row.setBackground(new ColorDrawable(Color.argb(42,
+                        Color.red(mBadColor), Color.green(mBadColor),
+                        Color.blue(mBadColor))));
+            }
+            row.setPadding(dp(6), dp(1), dp(6), dp(1));
+            row.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            holder.diffView.addView(row);
+        }
+        if (lines.size() > shown) {
+            TextView footer = makeText(
+                    "\u2026 " + (lines.size() - shown) + " more lines",
+                    12f, mMuteColor);
+            footer.setTypeface(Typeface.MONOSPACE);
+            footer.setPadding(dp(6), dp(2), dp(6), dp(1));
+            holder.diffView.addView(footer);
+        }
+        holder.diffItem = item;
+        holder.diffKey = key;
+    }
+
+    private static String padLineNo(int lineNo) {
+        if (lineNo <= 0) return "    ";
+        String digits = Integer.toString(lineNo);
+        StringBuilder sb = new StringBuilder();
+        for (int i = digits.length(); i < 4; i++) sb.append(' ');
+        return sb.append(digits).toString();
+    }
+
     /** Expanded-body visibility for a task card (#35): shell tasks
      *  show mono output in bodyView, subagent tasks show markdown
      *  (#28 machinery) in the pooled column; detail (command/cwd)
@@ -3784,6 +4516,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                                              boolean expanded) {
         String body = nullToEmpty(item.body);
         String detail = nullToEmpty(item.detail);
+        // Task cards never render the diff column (#34); a recycled
+        // holder must not leak a previous write's diff into a task.
+        if (holder.diffView != null) holder.diffView.setVisibility(View.GONE);
         if (TaskCard.isBackgroundShell(item)) {
             if (holder.markdownView != null) {
                 holder.markdownView.setVisibility(View.GONE);
@@ -3991,8 +4726,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             applyToolExpandedVisibility(holder, current, false);
             UiIcons.setExpanded(holder.toolChevronView, false);
         } else {
-            holder.bodyView.setVisibility(View.GONE);
-            holder.detailView.setVisibility(View.GONE);
+            applyToolDiffVisibility(holder, current, false);
             UiIcons.setExpanded(holder.chevronView, false);
         }
     }
@@ -4119,13 +4853,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void applyToolExpandedVisibility(ItemViewHolder holder,
                                              TimelineReducer.Item item,
                                              boolean expanded) {
-        holder.bodyView.setVisibility(expanded
-            && !nullToEmpty(item.body).isEmpty() ? View.VISIBLE : View.GONE);
         if (holder.markdownView != null) {
             holder.markdownView.setVisibility(View.GONE);
         }
-        holder.detailView.setVisibility(expanded
-            && !nullToEmpty(item.detail).isEmpty() ? View.VISIBLE : View.GONE);
+        // Body/detail/diff visibility is shared with the write path
+        // (#34) so a diff on a generic tool card renders the same way.
+        applyToolDiffVisibility(holder, item, expanded);
     }
 
     /** Elapsed label for a tool row: ticking while pending/running,
@@ -4875,6 +5608,31 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 }
             }
         });
+        showSessionsSheetContent(dialog);
+        dialog.show();
+        configureSessionsSheetBehavior(dialog);
+        // Refresh on open: the rows above are the cached snapshot;
+        // onAgentSessionsRefreshed rebuilds them once the agent's
+        // current list (with titles) lands.
+        mService.samuraRefreshSessions();
+    }
+
+    /** Builds the sessions-sheet content into the dialog (#26 added
+     *  the grant manager, which reuses the whole sheet as its host so
+     *  row rebuilds stay consistent). The caller owns show/behavior/
+     *  dismiss wiring, except the refresh-on-open which only the
+     *  primary open should trigger. */
+    private void showSessionsSheetContent(final BottomSheetDialog dialog) {
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface dismissed) {
+                if (mSessionsDialog == dialog) {
+                    mSessionsDialog = null;
+                    mSessionsRows = null;
+                    mProjectRows = null;
+                    mOpenProjectSwipe = null;
+                }
+            }
+        });
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(22), dp(18), dp(18));
@@ -4962,12 +5720,6 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         scrollView.addView(content);
         dialog.setContentView(scrollView);
         styleSheet(dialog);
-        dialog.show();
-        configureSessionsSheetBehavior(dialog);
-        // Refresh on open: the rows above are the cached snapshot;
-        // onAgentSessionsRefreshed rebuilds them once the agent's
-        // current list (with titles) lands.
-        mService.samuraRefreshSessions();
     }
 
     /**
@@ -5530,14 +6282,20 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         ? info.title : (local == null ? null : local.title);
                 String cwd = info.cwd != null && !info.cwd.isEmpty()
                         ? info.cwd : (local == null ? "" : local.cwd);
+                // Grants (#26): agent-reported set wins, local stored
+                // grants fill in where the agent reported none yet.
+                List<String> dirs = info.additionalDirectories != null
+                        && !info.additionalDirectories.isEmpty()
+                        ? info.additionalDirectories
+                        : (local == null ? null : local.additionalDirectories);
                 rows.add(new AgentSessionInfo(info.sessionId, cwd, title,
-                        info.updatedAt));
+                        info.updatedAt, dirs));
             }
         }
         for (SessionRegistry.SessionInfo info : registryById.values()) {
             if (seen.add(info.sessionId)) {
                 rows.add(new AgentSessionInfo(info.sessionId, info.cwd,
-                        info.title, ""));
+                        info.title, "", info.additionalDirectories));
             }
         }
         return rows;
@@ -5628,6 +6386,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         ? info.cwd : "Session";
                 texts.addView(makeText(sub, 12f, mMuteColor));
             }
+            // Granted directories (#26) are visible on the row itself,
+            // in every bucket, not just inside the manager sheet.
+            int dirCount = info.additionalDirectories == null
+                    ? 0 : info.additionalDirectories.size();
+            if (dirCount > 0) {
+                texts.addView(makeText("+" + dirCount + " dir"
+                        + (dirCount == 1 ? "" : "s"), 12f, mMuteColor));
+            }
             row.addView(texts);
 
             // Delete affordance (#20): trailing text button with a
@@ -5638,6 +6404,67 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // session the screen goes session-less — no replacement
             // is created, see onAgentSessionsRefreshed); failure
             // rebuilds them re-enabled via the onStatus hook.
+            // Fork (#62): trailing "Fork" button; consumes its own
+            // taps so the row's switch listener never fires. The
+            // backend copies the session at its current point under
+            // the same project; the refreshed rows (below) show the
+            // fork as its own openable session while this sheet
+            // stays open. Failure surfaces as a readable status and
+            // rebuilds the rows re-enabled (onStatus hook below).
+            TextView forkButton = makeText("Fork", 13f, mLeafColor);
+            forkButton.setTypeface(MEDIUM);
+            forkButton.setGravity(Gravity.CENTER);
+            forkButton.setMinimumWidth(dp(44));
+            forkButton.setMinimumHeight(dp(44));
+            forkButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+            forkButton.setClickable(true);
+            forkButton.setFocusable(true);
+            forkButton.setContentDescription("Fork session " + name);
+            LinearLayout.LayoutParams forkParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            forkParams.setMargins(dp(8), 0, 0, 0);
+            forkButton.setLayoutParams(forkParams);
+            forkButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    v.setEnabled(false);
+                    v.setAlpha(0.4f);
+                    if (mService != null && info.sessionId != null
+                            && !info.sessionId.isEmpty()) {
+                        // Recorded before the binder call so the
+                        // failure hook can tell this tap's status
+                        // apart from another session's.
+                        mPendingForkSessionId = info.sessionId;
+                        mService.samuraForkSession(info.sessionId);
+                    }
+                }
+            });
+            row.addView(forkButton);
+
+            // Directory grants (#26): trailing "Dirs" button beside
+            // Delete; consumes its own taps so the row's switch
+            // listener never fires, and opens the manager sheet for
+            // this session while the sessions sheet stays underneath.
+            TextView dirsButton = makeText("Dirs", 13f, mLeafColor);
+            dirsButton.setTypeface(MEDIUM);
+            dirsButton.setGravity(Gravity.CENTER);
+            dirsButton.setMinimumWidth(dp(44));
+            dirsButton.setMinimumHeight(dp(44));
+            dirsButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+            dirsButton.setClickable(true);
+            dirsButton.setFocusable(true);
+            dirsButton.setContentDescription("Additional directories for " + name);
+            LinearLayout.LayoutParams dirsParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dirsParams.setMargins(dp(8), 0, 0, 0);
+            dirsButton.setLayoutParams(dirsParams);
+            final String dirsSessionId = info.sessionId;
+            dirsButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showAdditionalDirectoriesSheet(dirsSessionId);
+                }
+            });
+            row.addView(dirsButton);
+
             TextView deleteButton = makeText("Delete", 13f, mBadColor);
             deleteButton.setTypeface(MEDIUM);
             deleteButton.setGravity(Gravity.CENTER);
@@ -5678,6 +6505,224 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
     }
 
+    /**
+     * Additional-directories manager (#26): lists the session's grants
+     * with per-row removal, plus an add path (absolute path input with
+     * readable validation errors). Saves go through the service, which
+     * persists the set per session and activates it agent-side via
+     * resume — removal therefore takes effect from the next prompt,
+     * with no history replay. The sessions sheet is dismissed first:
+     * the dialog stack underneath this one is fragile (see the
+     * sessions sheet's manual drag handling), and on close we reopen
+     * the sessions sheet so its refreshed rows show the new grants.
+     */
+    private void showAdditionalDirectoriesSheet(final String sessionId) {
+        if (mService == null || sessionId == null) return;
+        if (mSessionsDialog != null) {
+            mSessionsDialog.dismiss();
+        }
+        final BottomSheetDialog dialog = new BottomSheetDialog(this);
+        final List<String> grants = new ArrayList<>(
+            mService.getSamuraAdditionalDirectories(sessionId));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(22), dp(18), dp(18));
+
+        TextView heading = makeText("Additional directories", 17f, mInkColor);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headingParams.setMargins(0, 0, 0, dp(4));
+        heading.setLayoutParams(headingParams);
+        content.addView(heading);
+
+        TextView hint = makeText(
+            "Folders the agent may read in this session, beyond its "
+                + "project folder. Changes apply on the next prompt.",
+            13f, mMuteColor);
+        LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintParams.setMargins(0, 0, 0, dp(10));
+        hint.setLayoutParams(hintParams);
+        content.addView(hint);
+
+        final LinearLayout grantRows = new LinearLayout(this);
+        grantRows.setOrientation(LinearLayout.VERTICAL);
+        grantRows.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        rebuildAdditionalDirectoryRows(grantRows, grants, sessionId);
+        content.addView(grantRows);
+
+        final EditText pathInput = new EditText(this);
+        pathInput.setSingleLine();
+        pathInput.setHint("/absolute/path");
+        pathInput.setTextColor(mInkColor);
+        pathInput.setHintTextColor(mMuteColor);
+        pathInput.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_composer_background));
+        pathInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams pathParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pathParams.setMargins(0, dp(12), 0, 0);
+        pathInput.setLayoutParams(pathParams);
+        content.addView(pathInput);
+
+        TextView addButton = makeText("Add directory", 15f, mBgColor);
+        addButton.setTypeface(MEDIUM);
+        addButton.setGravity(Gravity.CENTER);
+        addButton.setMinimumHeight(dp(44));
+        addButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        addButton.setBackground(ContextCompat.getDrawable(this,
+            R.drawable.home_send_background));
+        addButton.setClickable(true);
+        addButton.setFocusable(true);
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        addParams.setMargins(0, dp(12), 0, 0);
+        addButton.setLayoutParams(addParams);
+        addButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String entered = pathInput.getText() == null
+                        ? "" : pathInput.getText().toString().trim();
+                if (entered.isEmpty()) {
+                    showToast("Enter an absolute path");
+                    return;
+                }
+                if (grants.contains(entered)) {
+                    showToast("Already added: " + entered);
+                    return;
+                }
+                List<String> next = new ArrayList<>(grants);
+                next.add(entered);
+                String error = saveAdditionalDirectories(sessionId, next);
+                if (error != null) {
+                    showToast(error);
+                    return;
+                }
+                grants.clear();
+                grants.addAll(next);
+                pathInput.setText("");
+                showToast("Added: " + entered);
+                            rebuildAdditionalDirectoryRows(grantRows, grants, sessionId);
+            }
+        });
+        content.addView(addButton);
+
+        TextView doneButton = makeText("Done", 15f, mLeafColor);
+        doneButton.setTypeface(MEDIUM);
+        doneButton.setGravity(Gravity.CENTER);
+        doneButton.setMinimumHeight(dp(44));
+        doneButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        doneButton.setClickable(true);
+        doneButton.setFocusable(true);
+        LinearLayout.LayoutParams doneParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        doneParams.setMargins(0, dp(6), 0, 0);
+        doneButton.setLayoutParams(doneParams);
+        doneButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+        content.addView(doneButton);
+
+        ScrollView scrollView = new ScrollView(this);
+        content.setLayoutParams(new ScrollView.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT));
+        int screenWidthPx = getResources().getDisplayMetrics().widthPixels;
+        int screenHeightPx = getResources().getDisplayMetrics().heightPixels;
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(screenWidthPx,
+                View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int scrollHeightPx = SessionsSheetSizing.boundedHeightPx(
+            content.getMeasuredHeight(), screenHeightPx);
+        scrollView.setLayoutParams(new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, scrollHeightPx));
+        scrollView.setNestedScrollingEnabled(true);
+        scrollView.addView(content);
+        dialog.setContentView(scrollView);
+        styleSheet(dialog);
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface dismissed) {
+                showSessionsSheet();
+            }
+        });
+        dialog.show();
+        configureSessionsSheetBehavior(dialog);
+    }
+
+    /** Rebuilds the grant rows of the additional-directories sheet
+     *  (#26) from the working set: one row per grant with a Remove
+     *  affordance, or an empty-state line. Removal saves immediately
+     *  (and restores the row on error); the caller owns the working
+     *  list so add/remove compose without re-reading the service. */
+    private void rebuildAdditionalDirectoryRows(final LinearLayout container,
+                                                final List<String> grants,
+                                                final String sessionId) {
+        container.removeAllViews();
+        if (grants.isEmpty()) {
+            TextView none = makeText("No additional directories", 13f, mMuteColor);
+            none.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+            container.addView(none);
+            return;
+        }
+        for (final String dir : new ArrayList<>(grants)) {
+            LinearLayout grantRow = new LinearLayout(this);
+            grantRow.setOrientation(LinearLayout.HORIZONTAL);
+            grantRow.setGravity(Gravity.CENTER_VERTICAL);
+            grantRow.setMinimumHeight(dp(44));
+            LinearLayout.LayoutParams grantRowParams =
+                new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            grantRowParams.setMargins(0, 0, 0, dp(2));
+            grantRow.setLayoutParams(grantRowParams);
+            TextView pathView = makeText(dir, 13f, mInkColor);
+            pathView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            pathView.setMaxLines(1);
+            pathView.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            grantRow.addView(pathView);
+            TextView removeButton = makeText("Remove", 13f, mBadColor);
+            removeButton.setTypeface(MEDIUM);
+            removeButton.setGravity(Gravity.CENTER);
+            removeButton.setMinimumWidth(dp(56));
+            removeButton.setMinimumHeight(dp(44));
+            removeButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+            removeButton.setClickable(true);
+            removeButton.setFocusable(true);
+            removeButton.setContentDescription("Remove " + dir);
+            removeButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    grants.remove(dir);
+                    String error = saveAdditionalDirectories(sessionId, grants);
+                    if (error != null) {
+                        showToast(error);
+                        grants.add(0, dir);
+                    } else {
+                        showToast("Removed: " + dir);
+                    }
+                    rebuildAdditionalDirectoryRows(container, grants, sessionId);
+                }
+            });
+            grantRow.addView(removeButton);
+            container.addView(grantRow);
+        }
+    }
+
+    /** Persists + activates one session's grant set (#26); returns a
+     *  readable error or null. Activation itself is async agent-side;
+     *  a failure rolls the stored set back and reports via onStatus. */
+    private String saveAdditionalDirectories(String sessionId, List<String> grants) {
+        if (mService == null) return "backend unavailable";
+        return mService.samuraSetAdditionalDirectories(sessionId, grants);
+    }
+
     private void switchToSession(String sessionId) {
         // A deliberate switch supersedes any in-flight new-session
         // poll (e.g. one started by deleting the active session
@@ -5696,6 +6741,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         pushAgentUiSession();
         mReducer.setSessionId(sessionId);
         updateHeaderTitle();
+        // Re-seed this session's queued chip (#67): a follow-up
+        // queued before switching away is still waiting backend-side;
+        // its text is not readable back, so the chip shows generic
+        // until the backend transitions it.
+        if (mService != null && mService.samuraHasQueuedPrompt(sessionId)) {
+            mQueuedMessagePresent = true;
+            refreshQueuedChip();
+        }
         updateComposerState();
         updateStatusSubline();
         updateConfigChips();
@@ -5859,6 +6912,24 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // active id), and any failure queued before the transition
         // belonged to the abandoned pending switch cleared just below.
         mLastStatus = "";
+        // Transient retry/compaction status (#20) belongs to the old
+        // session: a switch/adoption never inherits it (a session that
+        // compacted in the background shows no stale status on return).
+        mSessionStatus = "";
+        // Pending composer attachments belong to the old session's
+        // composer (#22): clear them and delete their staged copies so
+        // a switch/new/delete never inherits staged files.
+        clearPendingAttachments();
+        // The queued follow-up chip is the old session's too (#67):
+        // the backend queue stays pinned to its own session (and
+        // re-seeds the chip on switch-back), but this driver never
+        // shows another session's queue. The message itself is not
+        // discarded by a switch — only Stop/remove/delete drop it.
+        mQueuedMessagePresent = false;
+        mQueueSendPending = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
         mPendingConfig = null;
         mActiveConfigOptions = null;
         mChipRefreshAttempts = 0;

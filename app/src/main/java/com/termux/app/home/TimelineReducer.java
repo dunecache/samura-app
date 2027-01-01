@@ -1,5 +1,8 @@
 package com.termux.app.home;
 
+import com.termux.app.backend.Attachment;
+import com.termux.app.backend.AttachmentKind;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -44,6 +47,41 @@ public final class TimelineReducer {
      *  text of the item currently streaming while a prompt is in flight. */
     public static final String STREAMING_CURSOR = " \u258d";
 
+    /** One entry of an {@code available_commands_update} (#29): a
+     *  slash command (built-in, user-defined, or a skill — the agent
+     *  sends them all in the one list) with its human description.
+     *  The optional input hint is schema-allowed but not emitted by
+     *  the pinned agent; parsed when present. */
+    public static final class CommandInfo {
+        public final String name;
+        public final String description;
+        public final String inputHint;
+
+        public CommandInfo(String name, String description, String inputHint) {
+            this.name = name == null ? "" : name;
+            this.description = description == null ? "" : description;
+            this.inputHint = inputHint == null ? "" : inputHint;
+        }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof CommandInfo)) return false;
+            CommandInfo other = (CommandInfo) o;
+            return name.equals(other.name)
+                    && description.equals(other.description)
+                    && inputHint.equals(other.inputHint);
+        }
+
+        @Override public int hashCode() {
+            return java.util.Objects.hash(name, description, inputHint);
+        }
+
+        @Override public String toString() {
+            return "CommandInfo{name=" + name + ",description=" + description
+                    + ",inputHint=" + inputHint + "}";
+        }
+    }
+
     /** One timeline row. Fields are mutated by the reducer as updates
      *  arrive; {@link #getItems()} returns a snapshot list of the live
      *  items (immutable-ish: treat the items themselves as read-only). */
@@ -67,6 +105,14 @@ public final class TimelineReducer {
          *  is unchanged; the collapsed summary only counts its lines.
          *  Empty when no written text was reported. */
         public String writeContent;
+        /** Diff sides for edit/write tools (#34): the first diff
+         *  content entry's oldText/newText, else rawInput
+         *  oldString/newString. Rendered as a coloured line diff in
+         *  the expanded card; empty when no diff was reported (the
+         *  card then renders body/detail exactly as before). */
+        public String diffOldText;
+        public String diffNewText;
+        public String diffPath;
         /** Live task-card latch (#35): set once {@link TaskCard#classify}
          *  matched this toolCallId (subagent invocation or flagged
          *  background shell) and never cleared, so later updates that
@@ -90,6 +136,11 @@ public final class TimelineReducer {
          *  after {@code body} in the expanded subagent card; never a
          *  parent transcript item. */
         public String childBody;
+        /** Staged attachments on a USER item (#22), display metadata
+         *  only: live echoes carry the staged copies (with path);
+         *  replayed items carry path-less display copies rebuilt from
+         *  {@code resource_link} blocks. Empty for every other kind. */
+        public List<Attachment> attachments = new ArrayList<>();
         /** Prompt provider error classification (#error-display):
          *  set only on {@code ERROR} items; null elsewhere. */
         public PromptError.Kind errorKind;
@@ -123,6 +174,9 @@ public final class TimelineReducer {
             this.toolKind = "";
             this.path = "";
             this.writeContent = "";
+            this.diffOldText = "";
+            this.diffNewText = "";
+            this.diffPath = "";
             this.taskDescription = "";
             this.childSessionId = "";
             this.childBody = "";
@@ -142,6 +196,12 @@ public final class TimelineReducer {
         public boolean hasDuration() {
             return startedMs > 0;
         }
+
+        /** True when a diff was captured for this item (#34). */
+        public boolean hasDiff() {
+            return !nullToEmpty(diffOldText).isEmpty()
+                    || !nullToEmpty(diffNewText).isEmpty();
+        }
     }
 
     private final List<Item> items = new ArrayList<>();
@@ -156,6 +216,9 @@ public final class TimelineReducer {
      *  completion message stream (best-effort; shape unproven). */
     private final Map<String, Item> subagentChunksByKey = new HashMap<>();
     private final List<String> availableCommands = new ArrayList<>();
+    /** Full command entries (#29) parallel to {@code availableCommands}:
+     *  names plus descriptions for the slash-row picker. */
+    private final List<CommandInfo> availableCommandInfos = new ArrayList<>();
     private long usageUsed;
     private long usageSize;
     private final Clock clock;
@@ -268,13 +331,25 @@ public final class TimelineReducer {
                 JSONArray arr = update.optJSONArray("availableCommands");
                 if (arr != null) {
                     List<String> names = new ArrayList<>();
+                    List<CommandInfo> infos = new ArrayList<>();
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject o = arr.optJSONObject(i);
                         String name = o != null ? o.optString("name", "") : arr.optString(i, "");
-                        if (!name.isEmpty()) names.add(name);
+                        if (name.isEmpty()) continue;
+                        names.add(name);
+                        String description = o != null
+                                ? o.optString("description", "") : "";
+                        String hint = "";
+                        if (o != null) {
+                            JSONObject input = o.optJSONObject("input");
+                            if (input != null) hint = input.optString("hint", "");
+                        }
+                        infos.add(new CommandInfo(name, description, hint));
                     }
                     availableCommands.clear();
                     availableCommands.addAll(names);
+                    availableCommandInfos.clear();
+                    availableCommandInfos.addAll(infos);
                 }
             }
             // Unknown kinds are ignored by design.
@@ -287,10 +362,24 @@ public final class TimelineReducer {
      *  {@code user_message_chunk} carrying the same text adopts this item
      *  (records its messageId) instead of duplicating it. */
     public synchronized void appendLocalUser(String text) {
+        appendLocalUser(text, null);
+    }
+
+    /**
+     * Attachment-aware local echo (#22): {@code text} may be empty for
+     * an attachment-only prompt. The echo carries display copies of the
+     * staged attachments so the bubble renders chips immediately;
+     * replay reconciliation keeps them (see {@link #handleUserChunk}).
+     */
+    public synchronized void appendLocalUser(String text,
+                                             List<Attachment> attachments) {
         if (text == null) return;
         finishStreamingChunks(null);
         Item item = new Item(Kind.USER, null);
         item.body = text;
+        if (attachments != null && !attachments.isEmpty()) {
+            item.attachments = new ArrayList<>(attachments);
+        }
         item.status = Status.NONE;
         item.localEcho = true;
         items.add(item);
@@ -321,6 +410,7 @@ public final class TimelineReducer {
         subagentByChildSession.clear();
         subagentChunksByKey.clear();
         availableCommands.clear();
+        availableCommandInfos.clear();
         usageUsed = 0;
         usageSize = 0;
         promptInFlight = false;
@@ -528,26 +618,44 @@ public final class TimelineReducer {
         return new ArrayList<>(availableCommands);
     }
 
+    /** Full command entries (name + description) from the latest
+     *  {@code available_commands_update}; empty before the first. */
+    public synchronized List<CommandInfo> getAvailableCommandInfos() {
+        return new ArrayList<>(availableCommandInfos);
+    }
+
     private void handleUserChunk(JSONObject update) {
         finishStreamingChunks(null);
         String messageId = update.optString("messageId", "");
         String text = chunkText(update);
+        // Replay link blocks (#22): display attachments for cards that
+        // have none yet. A live local echo already carries its staged
+        // set, which stays authoritative — replay links never duplicate
+        // chips onto it.
+        List<Attachment> linkAttachments = chunkAttachments(update);
         if (!messageId.isEmpty()) {
             String key = chunkKey(Kind.USER, messageId);
             Item known = chunksByKey.get(key);
             if (known != null) {
                 known.body = nullToEmpty(known.body) + text;
+                if (known.attachments.isEmpty()) {
+                    known.attachments.addAll(linkAttachments);
+                }
                 return;
             }
             Item local = findLocalEcho(text);
             if (local != null) {
                 local.id = messageId;
                 local.localEcho = false;
+                if (local.attachments.isEmpty()) {
+                    local.attachments.addAll(linkAttachments);
+                }
                 chunksByKey.put(key, local);
                 return;
             }
             Item item = new Item(Kind.USER, messageId);
             item.body = text;
+            item.attachments.addAll(linkAttachments);
             item.status = Status.NONE;
             activeList().add(item);
             chunksByKey.put(key, item);
@@ -557,12 +665,68 @@ public final class TimelineReducer {
         Item last = lastItem();
         if (last != null && last.kind == Kind.USER) {
             last.body = nullToEmpty(last.body) + text;
+            if (last.attachments.isEmpty()) {
+                last.attachments.addAll(linkAttachments);
+            }
         } else {
             Item item = new Item(Kind.USER, "");
             item.body = text;
+            item.attachments.addAll(linkAttachments);
             item.status = Status.NONE;
             activeList().add(item);
         }
+    }
+
+    /**
+     * Display attachments from a user chunk's link blocks (#22):
+     * {@code resource_link}/{@code resource} content (single block per
+     * the schema; an array form is tolerated) becomes path-less display
+     * copies — name/mime/size only, since replayed local copies may be
+     * gone. Text chunks yield an empty list.
+     */
+    private static List<Attachment> chunkAttachments(JSONObject update) {
+        List<Attachment> out = new ArrayList<>();
+        JSONArray arr = update.optJSONArray("content");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                addLinkAttachment(out, arr.optJSONObject(i));
+            }
+            return out;
+        }
+        addLinkAttachment(out, update.optJSONObject("content"));
+        return out;
+    }
+
+    private static void addLinkAttachment(List<Attachment> out,
+                                          JSONObject block) {
+        if (block == null) return;
+        String type = block.optString("type", "");
+        if (!"resource_link".equals(type) && !"resource".equals(type)) {
+            return;
+        }
+        String mimeType = block.optString("mimeType", "");
+        String name = block.optString("name", "");
+        if (name.isEmpty()) {
+            String uri = block.optString("uri", "");
+            int slash = uri.lastIndexOf('/');
+            name = slash >= 0 ? uri.substring(slash + 1) : uri;
+            int query = name.indexOf('?');
+            if (query >= 0) name = name.substring(0, query);
+        }
+        if (name.isEmpty()) name = "file";
+        out.add(new Attachment("", name, kindForMime(mimeType), mimeType,
+                block.optLong("size", 0), null));
+    }
+
+    private static AttachmentKind kindForMime(String mimeType) {
+        if (mimeType == null) return AttachmentKind.TEXT;
+        String mime = mimeType.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("application/pdf".equals(mime)) return AttachmentKind.PDF;
+        // SVG ships as image/svg+xml but is a text file (#22 spec).
+        if (mime.startsWith("image/") && !"image/svg+xml".equals(mime)) {
+            return AttachmentKind.IMAGE;
+        }
+        return AttachmentKind.TEXT;
     }
 
     private Item findOrCreateChunk(Kind kind, String messageId) {
@@ -683,7 +847,14 @@ public final class TimelineReducer {
         }
         String contentText = toolContentText(update);
         if (!contentText.isEmpty()) item.body = contentText;
-        String detail = buildDetail(update);
+        // Diff capture (#34) before detail: when a rendered diff
+        // replaces the raw old/new blobs, they are suppressed from the
+        // mono detail block below (the diff view shows them properly).
+        DiffCapture diff = toolDiff(update);
+        if (!diff.path.isEmpty()) item.diffPath = diff.path;
+        if (!diff.oldText.isEmpty()) item.diffOldText = diff.oldText;
+        if (!diff.newText.isEmpty()) item.diffNewText = diff.newText;
+        String detail = buildDetail(update, diff.present || item.hasDiff());
         if (update.optJSONObject("rawInput") != null && !detail.isEmpty()) {
             item.detail = detail;
         } else if ((item.detail == null || item.detail.isEmpty()) && !detail.isEmpty()) {
@@ -982,7 +1153,45 @@ public final class TimelineReducer {
         return sb.toString();
     }
 
-    private static String buildDetail(JSONObject update) {
+    /** Diff sides named by one update (#34): the first {@code diff}
+     *  content entry (or any entry carrying oldText/newText), else
+     *  rawInput {@code oldString}/{@code newString} (edit tools before
+     *  diff enrichment). Latest non-empty values win at the call site,
+     *  so a completion update can fill in what the start omitted. */
+    private static final class DiffCapture {
+        String path = "";
+        String oldText = "";
+        String newText = "";
+        boolean present;
+    }
+
+    private static DiffCapture toolDiff(JSONObject update) {
+        DiffCapture capture = new DiffCapture();
+        JSONArray content = update.optJSONArray("content");
+        if (content != null) {
+            for (int i = 0; i < content.length(); i++) {
+                JSONObject entry = content.optJSONObject(i);
+                if (entry == null) continue;
+                boolean isDiff = "diff".equals(entry.optString("type", ""))
+                        || entry.has("oldText") || entry.has("newText");
+                if (!isDiff) continue;
+                capture.present = true;
+                capture.path = entry.optString("path", "");
+                capture.oldText = entry.optString("oldText", "");
+                capture.newText = entry.optString("newText", "");
+                return capture;
+            }
+        }
+        JSONObject raw = update.optJSONObject("rawInput");
+        if (raw != null && (raw.has("oldString") || raw.has("newString"))) {
+            capture.present = true;
+            capture.oldText = raw.optString("oldString", "");
+            capture.newText = raw.optString("newString", "");
+        }
+        return capture;
+    }
+
+    private static String buildDetail(JSONObject update, boolean suppressDiffKeys) {
         Set<String> lines = new LinkedHashSet<>();
         JSONObject raw = update.optJSONObject("rawInput");
         if (raw != null) {
@@ -994,6 +1203,13 @@ public final class TimelineReducer {
             while (keys.hasNext()) {
                 String key = keys.next();
                 if ("command".equals(key) || "cwd".equals(key)) continue;
+                // #34: with a rendered diff taking their place, the raw
+                // old/new/write blobs stay out of the mono detail.
+                if (suppressDiffKeys && ("oldString".equals(key)
+                        || "newString".equals(key)
+                        || "content".equals(key))) {
+                    continue;
+                }
                 Object value = raw.opt(key);
                 if (value instanceof String || value instanceof Number
                         || value instanceof Boolean) {

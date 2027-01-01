@@ -28,13 +28,30 @@ public final class AgentSessionInfo {
     public final String cwd;
     public final String title;
     public final String updatedAt;
+    /**
+     * Agent-reported additional directory grants for the session (#26:
+     * {@code session/list} echoes the stored
+     * {@code additionalDirectories} when the session has any; absent
+     * means none). Immutable; empty when the agent reported none.
+     */
+    public final java.util.List<String> additionalDirectories;
 
     public AgentSessionInfo(String sessionId, String cwd, String title,
                             String updatedAt) {
+        this(sessionId, cwd, title, updatedAt, null);
+    }
+
+    public AgentSessionInfo(String sessionId, String cwd, String title,
+                            String updatedAt,
+                            java.util.List<String> additionalDirectories) {
         this.sessionId = sessionId == null ? "" : sessionId;
         this.cwd = cwd == null ? "" : cwd;
         this.title = title;
         this.updatedAt = updatedAt == null ? "" : updatedAt;
+        this.additionalDirectories = additionalDirectories == null
+                ? java.util.Collections.<String>emptyList()
+                : java.util.Collections.unmodifiableList(
+                        new ArrayList<>(additionalDirectories));
     }
 
     /** Parses {@code result.sessions}; null/missing/malformed -> empty. */
@@ -57,7 +74,8 @@ public final class AgentSessionInfo {
                     id,
                     stringField(entry, "cwd", ""),
                     stringField(entry, "title", null),
-                    stringField(entry, "updatedAt", "")));
+                    stringField(entry, "updatedAt", ""),
+                    stringList(entry.optJSONArray("additionalDirectories"))));
         }
         return out;
     }
@@ -67,6 +85,18 @@ public final class AgentSessionInfo {
     public static String parseNextCursor(JSONObject result) {
         String cursor = stringField(result, "nextCursor", null);
         return cursor == null || cursor.isEmpty() ? null : cursor;
+    }
+
+    /** String array entries; null/missing/malformed -> empty, empty
+     *  strings dropped, never throws. */
+    private static java.util.List<String> stringList(JSONArray array) {
+        java.util.List<String> out = new ArrayList<>();
+        if (array == null) return out;
+        for (int i = 0; i < array.length(); i++) {
+            String value = array.optString(i, "");
+            if (value != null && !value.isEmpty()) out.add(value);
+        }
+        return out;
     }
 
     /**
@@ -89,15 +119,18 @@ public final class AgentSessionInfo {
         AgentSessionInfo other = (AgentSessionInfo) o;
         return sessionId.equals(other.sessionId) && cwd.equals(other.cwd)
                 && Objects.equals(title, other.title)
-                && updatedAt.equals(other.updatedAt);
+                && updatedAt.equals(other.updatedAt)
+                && additionalDirectories.equals(other.additionalDirectories);
     }
 
     @Override public int hashCode() {
-        return Objects.hash(sessionId, cwd, title, updatedAt);
+        return Objects.hash(sessionId, cwd, title, updatedAt,
+                additionalDirectories);
     }
 
     @Override public String toString() {
         return "AgentSessionInfo{sessionId=" + sessionId + ",cwd=" + cwd
-                + ",title=" + title + ",updatedAt=" + updatedAt + "}";
+                + ",title=" + title + ",updatedAt=" + updatedAt
+                + ",additionalDirectories=" + additionalDirectories + "}";
     }
 }

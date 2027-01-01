@@ -61,13 +61,17 @@ public final class SamuraBackend {
 
     /**
      * Bounded delays for the post-prompt title refresh (#24): titles
-     * only ever arrive via {@code session/list}, and the agent
-     * generates the semantic title asynchronously after a prompt
-     * completes — observed taking seconds, not milliseconds. Two
-     * attempts per prompt (a fast one for quick generation, a slower
-     * one for laggy generation) bound the extra list traffic to a
-     * fixed small set no matter how many prompts complete. Tests
-     * override {@link #titleRefreshDelaysMs} with short delays.
+     * arrive via {@code session/list} — {@code session_info_update}
+     * title notices are applied live when an agent sends them (#19),
+     * but the pinned agent reports titles only here, so these polls
+     * remain the backstop. The agent generates the semantic title
+     * asynchronously after a prompt completes — observed taking
+     * seconds, not milliseconds. Two attempts per prompt (a fast one
+     * for quick generation, a slower one for laggy generation) bound
+     * the extra list traffic to a fixed small set no matter how many
+     * prompts complete, and every attempt stops once a semantic title
+     * is known (by notice or by poll). Tests override
+     * {@link #titleRefreshDelaysMs} with short delays.
      */
     static final long[] DEFAULT_TITLE_REFRESH_DELAYS_MS = {2000L, 10000L};
 
@@ -157,14 +161,30 @@ public final class SamuraBackend {
     private static final class QueuedPrompt {
         final AcpHandle handle;
         final String text;
+        /** Staged attachments riding this prompt (#22); empty for text-only. */
+        final List<Attachment> attachments;
 
-        QueuedPrompt(AcpHandle handle, String text) {
+        QueuedPrompt(AcpHandle handle, String text,
+                     List<Attachment> attachments) {
             this.handle = handle;
             this.text = text;
+            this.attachments = attachments == null
+                    ? Collections.<Attachment>emptyList()
+                    : new ArrayList<>(attachments);
         }
     }
 
     private final Map<String, QueuedPrompt> queuedPromptBySession = new HashMap<>();
+    /**
+     * Transient per-session status text from agent notices (#20: a
+     * scheduled retry, a running/failed compaction), keyed by session;
+     * guarded by {@code lock}. Entries live only while the condition
+     * holds: the agent's own clear marker, prompt finish/cancel, and
+     * delete/close all remove them, so a status can never stick or leak
+     * across sessions. Drivers see changes through
+     * {@link BackendListener#onSessionStatus}.
+     */
+    private final Map<String, String> transientStatusBySession = new HashMap<>();
 
     /** How {@link #sendPromptOrSteer} disposed of a message (#54). */
     public enum PromptDispatch {
@@ -321,6 +341,7 @@ public final class SamuraBackend {
             running = false;
             promptHandleBySession.clear();
             queuedPromptBySession.clear();
+            transientStatusBySession.clear();
             if (titleRefreshScheduler != null) {
                 titleRefreshScheduler.shutdownNow();
                 titleRefreshScheduler = null;
@@ -615,6 +636,83 @@ public final class SamuraBackend {
         }
     }
 
+    /** Additional directory grants stored for a session (#26); empty
+     *  when the session is unknown or has none. */
+    public List<String> getAdditionalDirectories(String sessionId) {
+        if (sessionId == null || registry == null) {
+            return java.util.Collections.emptyList();
+        }
+        synchronized (lock) {
+            return registry.getAdditionalDirectories(sessionId);
+        }
+    }
+
+    /**
+     * Replaces a session's additional directory grants (#26) and applies
+     * them agent-side. Validation mirrors the agent's rules plus local
+     * existence checks ({@link AdditionalDirectories}) and rejects the
+     * whole set readably when any entry is invalid — grants are never
+     * partially widened. On success the normalized set is persisted per
+     * session and, when a handle is live, activated immediately via
+     * {@code session/resume} (which re-activates roots without replaying
+     * history; its config result is deliberately not stored, so chips
+     * and the active session never move). With no live handle the grants
+     * persist and ride the next load/resume. Returns {@code null} on
+     * success or a readable error.
+     */
+    public String setAdditionalDirectories(final String sessionId,
+                                           List<String> requested) {
+        if (sessionId == null || sessionId.isEmpty() || registry == null) {
+            return "Unknown session";
+        }
+        final String sid = sessionId;
+        final AcpHandle h = handle;
+        final String cwd;
+        final List<String> previous;
+        synchronized (lock) {
+            SessionRegistry.SessionInfo info = registry.get(sid);
+            if (info == null) return "Unknown session: " + sid;
+            cwd = info.cwd != null && !info.cwd.isEmpty()
+                    ? info.cwd : homeDir.getPath();
+            previous = registry.getAdditionalDirectories(sid);
+        }
+        AdditionalDirectories.Result result =
+                AdditionalDirectories.validate(requested, cwd);
+        if (!result.isOk()) return result.error;
+        final List<String> grants = result.directories;
+        synchronized (lock) {
+            if (registry.get(sid) == null) return "Unknown session: " + sid;
+            registry.setAdditionalDirectories(sid, grants);
+            registry.save();
+        }
+        if (h == null || !h.isAlive()) return null;
+        h.client().resumeSession(sid, cwd, null, grants,
+                new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject r) {
+                        // Activation only: resume's configOptions are
+                        // unchanged by a root change and must not fire
+                        // onConfigChanged (no chip/active movement).
+                    }
+                }, new Consumer<JSONObject>() {
+                    @Override public void accept(JSONObject error) {
+                        String message = error == null ? "unknown error"
+                                : error.optString("message", error.toString());
+                        boolean restored = false;
+                        synchronized (lock) {
+                            if (handle == h && registry.get(sid) != null) {
+                                registry.setAdditionalDirectories(sid, previous);
+                                registry.save();
+                                restored = true;
+                            }
+                        }
+                        listener.onStatus("additional directories failed ["
+                                + sid + "]: " + message
+                                + (restored ? " (previous grants restored)" : ""));
+                    }
+                });
+        return null;
+    }
+
     /**
      * Asks the agent to switch one config option (model/effort/mode) for a
      * session. Only an agent-confirmed success (a refreshed configOptions
@@ -712,6 +810,205 @@ public final class SamuraBackend {
         return stored;
     }
 
+    /**
+     * Wraps the driver listener so {@code session/update} notices the
+     * backend itself acts on (titles #19, retry/compaction status #20,
+     * external config changes #21 — see {@link SessionNotice}) are applied
+     * to backend-owned state (registry, config store, transient status)
+     * before the raw params are forwarded. Every other callback delegates
+     * unchanged. The wrapped listener is what the ACP client sees, for
+     * both the production and fake factories.
+     */
+    private BackendListener interceptingListener(final BackendListener downstream) {
+        final BackendListener target = downstream == null ? NOOP_LISTENER : downstream;
+        return new BackendListener() {
+            @Override public void onStatus(String status) {
+                target.onStatus(status);
+            }
+
+            @Override public void onUpdate(JSONObject params) {
+                handleSessionNotice(params);
+                target.onUpdate(params);
+            }
+
+            @Override public void onPermissionRequest(String requestId, String sessionId,
+                                                        JSONArray options, JSONObject raw) {
+                target.onPermissionRequest(requestId, sessionId, options, raw);
+            }
+
+            @Override public void onElicitationRequest(String requestId, String sessionId,
+                                                         JSONObject schema, JSONObject raw) {
+                target.onElicitationRequest(requestId, sessionId, schema, raw);
+            }
+
+            @Override public void onPromptFinished(String sessionId,
+                                                   String stopReasonOrError) {
+                target.onPromptFinished(sessionId, stopReasonOrError);
+            }
+
+            @Override public void onPromptFinished(String sessionId,
+                                                   String stopReasonOrError,
+                                                   PromptOutcome outcome) {
+                target.onPromptFinished(sessionId, stopReasonOrError, outcome);
+            }
+
+            @Override public void onBackendHandleLost() {
+                target.onBackendHandleLost();
+            }
+
+            @Override public void onConfigChanged(String sessionId,
+                                                  List<ConfigOptionInfo> options) {
+                target.onConfigChanged(sessionId, options);
+            }
+
+            @Override public void onConfigFailed(String sessionId, String configId,
+                                                 String message) {
+                target.onConfigFailed(sessionId, configId, message);
+            }
+
+            @Override public void onSessionStatus(String sessionId, String status) {
+                target.onSessionStatus(sessionId, status);
+            }
+
+            @Override public void onAgentSessionsRefreshed(
+                    List<AgentSessionInfo> sessions) {
+                target.onAgentSessionsRefreshed(sessions);
+            }
+        };
+    }
+
+    /**
+     * Applies one {@code session/update} notice to backend-owned state
+     * (#19/#20/#21). Runs on the transport reader thread: never throws.
+     * Title notices update the registry (and the cached snapshot) so the
+     * header/sheet follow live; the bounded {@code session/list} title
+     * polls remain as the backstop for agents that only report titles
+     * there (the pinned 2.3.2 agent does), and stop firing once a
+     * semantic title is known. Config notices replace the stored
+     * confirmed options and re-fire {@code onConfigChanged} exactly like
+     * a Samura-initiated confirmation — drivers keep their own
+     * pending-switch latch rules on top. Retry/compaction markers move
+     * the per-session transient status.
+     */
+    private void handleSessionNotice(JSONObject params) {
+        try {
+            SessionNotice notice = SessionNotice.parse(params);
+            String sid = notice.sessionId;
+            if (sid == null || sid.isEmpty()) return;
+            if (notice.title != null) {
+                applyNoticeTitle(sid, notice.title);
+            }
+            if (notice.configOptions != null && !notice.configOptions.isEmpty()) {
+                List<ConfigOptionInfo> stored;
+                synchronized (lock) {
+                    stored = storeConfigOptionsLocked(sid, notice.configOptions);
+                }
+                if (stored != null) listener.onConfigChanged(sid, stored);
+            }
+            if (notice.retryState == SessionNotice.RetryState.SET) {
+                setTransientStatus(sid, notice.retryStatusText());
+            } else if (notice.retryState == SessionNotice.RetryState.CLEARED) {
+                setTransientStatus(sid, null);
+            }
+            if (notice.compactionState == SessionNotice.CompactionState.SET) {
+                setTransientStatus(sid, notice.compactionStatusText());
+            } else if (notice.compactionState
+                    == SessionNotice.CompactionState.CLEARED) {
+                setTransientStatus(sid, null);
+            }
+        } catch (Exception ignored) {
+            // Notices run on the transport reader thread: a malformed
+            // update must never kill the connection.
+        }
+    }
+
+    /**
+     * Applies a noticed title (#19): placeholders never overwrite a real
+     * title, a later real title replaces an earlier placeholder (and a
+     * newer placeholder refreshes an older one), and an unchanged title
+     * is a no-op. The registry is the driver's title source, so it is
+     * updated (and persisted) first; the cached snapshot entry follows,
+     * and a refresh notification re-reads both in the UI. Unknown
+     * sessions join the registry (agent-only sessions do the same on
+     * list merge).
+     */
+    private void applyNoticeTitle(String sid, String title) {
+        List<AgentSessionInfo> snapshotToFire = null;
+        synchronized (lock) {
+            if (registry == null) return;
+            SessionRegistry.SessionInfo info = registry.get(sid);
+            String current = info == null ? null : info.title;
+            if (title.equals(current)) return;
+            if (isPlaceholderTitle(title) && current != null
+                    && !current.isEmpty() && !isPlaceholderTitle(current)) {
+                return;
+            }
+            registry.upsert(sid, null, title);
+            registry.save();
+            List<AgentSessionInfo> updated = new ArrayList<>(agentSessions);
+            boolean found = false;
+            for (int i = 0; i < updated.size(); i++) {
+                AgentSessionInfo entry = updated.get(i);
+                if (sid.equals(entry.sessionId)) {
+                    updated.set(i, new AgentSessionInfo(entry.sessionId,
+                            entry.cwd, title, entry.updatedAt,
+                            entry.additionalDirectories));
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                // The session is not in the cached snapshot yet (its
+                // first session/list is still in flight): append the
+                // noticed entry so the fired refresh carries the title
+                // instead of silently dropping the update.
+                SessionRegistry.SessionInfo stored = registry.get(sid);
+                updated.add(new AgentSessionInfo(sid,
+                        stored == null || stored.cwd == null ? "" : stored.cwd,
+                        title, "", stored == null ? null
+                                : stored.additionalDirectories));
+            }
+            agentSessions = Collections.unmodifiableList(updated);
+            snapshotToFire = new ArrayList<>(agentSessions);
+        }
+        if (snapshotToFire != null) {
+            listener.onAgentSessionsRefreshed(snapshotToFire);
+        }
+    }
+
+    /**
+     * Sets (or, with {@code null}, clears) one session's transient status
+     * (#20), firing {@code onSessionStatus} only when the text actually
+     * changed.
+     */
+    private void setTransientStatus(String sessionId, String text) {
+        boolean changed;
+        synchronized (lock) {
+            String previous = transientStatusBySession.get(sessionId);
+            if (text == null) {
+                changed = transientStatusBySession.remove(sessionId) != null;
+            } else {
+                changed = !text.equals(previous);
+                if (changed) transientStatusBySession.put(sessionId, text);
+            }
+        }
+        if (changed) listener.onSessionStatus(sessionId, text);
+    }
+
+    /** Clears a session's transient status if present (#20). */
+    private void clearTransientStatus(String sessionId) {
+        if (sessionId != null) setTransientStatus(sessionId, null);
+    }
+
+    /** Current transient status text for a session ("" when none). */
+    public String getSessionStatus(String sessionId) {
+        if (sessionId == null) return "";
+        synchronized (lock) {
+            String text = transientStatusBySession.get(sessionId);
+            return text == null ? "" : text;
+        }
+    }
+
     public void loadSession(final String sessionId) {
         final AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
@@ -720,7 +1017,11 @@ public final class SamuraBackend {
         }
         SessionRegistry.SessionInfo info = registry.get(sessionId);
         String cwd = info != null && info.cwd != null ? info.cwd : homeDir.getPath();
-        h.client().loadSession(sessionId, cwd, new Consumer<JSONObject>() {
+        // Stored grants ride every load (#26): the agent replaces the
+        // session's root set with this request's, so omitting them
+        // would silently drop previously granted directories.
+        h.client().loadSession(sessionId, cwd, null,
+                getAdditionalDirectories(sessionId), new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 List<ConfigOptionInfo> stored;
                 synchronized (lock) {
@@ -865,6 +1166,19 @@ public final class SamuraBackend {
             if (registry != null) {
                 for (AgentSessionInfo info : snapshot) {
                     registry.upsert(info.sessionId, info.cwd, info.title);
+                    // #26: session/list echoes the agent-stored grants.
+                    // Adopt a reported set, but never clear local grants
+                    // from an absent field: a just-made local grant whose
+                    // resume-activation is still in flight would race a
+                    // refresh landing first, and every local change is
+                    // activated via load/resume anyway, which rewrites
+                    // the agent-side metadata either way.
+                    if (!info.additionalDirectories.isEmpty()
+                            || registry.getAdditionalDirectories(
+                                    info.sessionId).isEmpty()) {
+                        registry.setAdditionalDirectories(info.sessionId,
+                                info.additionalDirectories);
+                    }
                 }
                 if (complete) {
                     String activeId = registry.getActiveId();
@@ -873,6 +1187,7 @@ public final class SamuraBackend {
                                 && !info.sessionId.equals(activeId)) {
                             registry.remove(info.sessionId);
                             configOptionsBySession.remove(info.sessionId);
+                            transientStatusBySession.remove(info.sessionId);
                         }
                     }
                 }
@@ -911,6 +1226,7 @@ public final class SamuraBackend {
                 boolean wasActive;
                 List<AgentSessionInfo> snapshot;
                 boolean stale;
+                boolean queuedDiscardedOnDelete = false;
                 synchronized (lock) {
                     stale = handle != h;
                     wasActive = false;
@@ -926,7 +1242,9 @@ public final class SamuraBackend {
                         configOptionsBySession.remove(sid);
                         // A queued follow-up (#54) must never deliver
                         // into a deleted session.
-                        queuedPromptBySession.remove(sid);
+                        queuedDiscardedOnDelete =
+                                queuedPromptBySession.remove(sid) != null;
+                        transientStatusBySession.remove(sid);
                         List<AgentSessionInfo> remaining = new ArrayList<>();
                         for (AgentSessionInfo info : agentSessions) {
                             if (!sid.equals(info.sessionId)) remaining.add(info);
@@ -944,6 +1262,9 @@ public final class SamuraBackend {
                     listener.onStatus("session/delete failed [" + sid
                             + "]: connection changed before agent confirmed");
                     return;
+                }
+                if (queuedDiscardedOnDelete) {
+                    fireQueuedChanged(sid, false);
                 }
                 if (wasActive) {
                     // No replacement: suppression (set + persisted
@@ -999,7 +1320,11 @@ public final class SamuraBackend {
         final String cwd = info != null && info.cwd != null && !info.cwd.isEmpty()
                 ? info.cwd : homeDir.getPath();
         final String sourceTitle = info == null ? null : info.title;
-        h.client().forkSession(sid, cwd, new Consumer<AcpClient.NewSessionResult>() {
+        // Forks inherit the source's grants (#26): pass them explicitly,
+        // or the agent's replace-with-request activation drops them.
+        final List<String> sourceDirs = getAdditionalDirectories(sid);
+        h.client().forkSession(sid, cwd, null, sourceDirs,
+                new Consumer<AcpClient.NewSessionResult>() {
             @Override public void accept(AcpClient.NewSessionResult result) {
                 List<ConfigOptionInfo> stored;
                 boolean stale;
@@ -1008,7 +1333,7 @@ public final class SamuraBackend {
                     stored = null;
                     if (!stale) {
                         registry.put(new SessionRegistry.SessionInfo(
-                                result.sessionId, cwd, sourceTitle));
+                                result.sessionId, cwd, sourceTitle, sourceDirs));
                         registry.save();
                         // Supersede refreshes started before this fork
                         // (their snapshots predate it), mirroring
@@ -1060,7 +1385,10 @@ public final class SamuraBackend {
         }
         SessionRegistry.SessionInfo info = registry.get(sessionId);
         String cwd = info != null && info.cwd != null ? info.cwd : homeDir.getPath();
-        h.client().resumeSession(sessionId, cwd, new Consumer<JSONObject>() {
+        // Stored grants ride resume too (#26), same replace semantics
+        // as load.
+        h.client().resumeSession(sessionId, cwd, null,
+                getAdditionalDirectories(sessionId), new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 List<ConfigOptionInfo> stored;
                 synchronized (lock) {
@@ -1105,11 +1433,14 @@ public final class SamuraBackend {
             @Override public void accept(JSONObject r) {
                 boolean wasActive;
                 boolean stale;
+                boolean queuedDiscardedOnClose = false;
                 synchronized (lock) {
                     stale = handle != h;
                     wasActive = false;
                     if (!stale) {
-                        queuedPromptBySession.remove(sid);
+                        queuedDiscardedOnClose =
+                                queuedPromptBySession.remove(sid) != null;
+                        transientStatusBySession.remove(sid);
                         wasActive = registry != null
                                 && sid.equals(registry.getActiveId());
                         if (wasActive && registry != null) {
@@ -1127,6 +1458,9 @@ public final class SamuraBackend {
                     listener.onStatus("session/close failed [" + sid
                             + "]: connection changed before agent confirmed");
                     return;
+                }
+                if (queuedDiscardedOnClose) {
+                    fireQueuedChanged(sid, false);
                 }
                 if (wasActive) {
                     listener.onStatus("No session");
@@ -1148,6 +1482,17 @@ public final class SamuraBackend {
     }
 
     public void sendPrompt(final String sessionId, String text) {
+        sendPrompt(sessionId, text, Collections.<Attachment>emptyList());
+    }
+
+    /**
+     * Attachment-aware prompt (#22): {@code text} may be empty when
+     * attachments are present (attachment-only prompt); the client
+     * omits the empty text block and sends one {@code resource_link}
+     * per staged file. Text-only callers keep the legacy wire shape.
+     */
+    public void sendPrompt(final String sessionId, String text,
+                           List<Attachment> attachments) {
         AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
             listener.onStatus("acp not running");
@@ -1155,7 +1500,7 @@ public final class SamuraBackend {
                     BackendListener.PromptOutcome.FAILED);
             return;
         }
-        startPrompt(h, sessionId, text);
+        startPrompt(h, sessionId, text, attachments);
     }
 
     /**
@@ -1184,6 +1529,20 @@ public final class SamuraBackend {
      */
     public void sendPromptOrSteer(final String sessionId, final String text,
                                   final Consumer<PromptDispatch> onDispatch) {
+        sendPromptOrSteer(sessionId, text,
+                Collections.<Attachment>emptyList(), onDispatch);
+    }
+
+    /**
+     * Attachment-aware steering (#22): identical dispatch rules, except
+     * a message carrying attachments is never offered to the steering
+     * extension (its prompt is text blocks; files must ride a real
+     * prompt) — while a turn is in flight it queues directly and is
+     * delivered as the next prompt with its links intact.
+     */
+    public void sendPromptOrSteer(final String sessionId, final String text,
+                                  final List<Attachment> attachments,
+                                  final Consumer<PromptDispatch> onDispatch) {
         final AcpHandle h = handle;
         if (h == null || !h.isAlive()) {
             listener.onStatus("acp not running");
@@ -1207,8 +1566,15 @@ public final class SamuraBackend {
             inFlight = inFlightHandle != null;
         }
         if (!inFlight) {
-            startPrompt(h, sessionId, text);
+            startPrompt(h, sessionId, text, attachments);
             if (onDispatch != null) onDispatch.accept(PromptDispatch.SENT);
+            return;
+        }
+        if (attachments != null && !attachments.isEmpty()) {
+            // Files can't ride the steering extension's text prompt;
+            // queue the whole message for the next real prompt (#22).
+            queuePrompt(h, sessionId, text, attachments);
+            if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
             return;
         }
         h.client().steer(sessionId, text, new Consumer<AcpClient.SteerResult>() {
@@ -1216,7 +1582,7 @@ public final class SamuraBackend {
                 if (result != null && result.isInjected()) {
                     if (onDispatch != null) onDispatch.accept(PromptDispatch.STEERED);
                 } else {
-                    queuePrompt(h, sessionId, text);
+                    queuePrompt(h, sessionId, text, attachments);
                     if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
                 }
             }
@@ -1225,7 +1591,7 @@ public final class SamuraBackend {
                 // Unknown steer state (timeout/transport): queueing
                 // guarantees exactly-once delivery as the next prompt
                 // instead of dropping the message on an ambiguous error.
-                queuePrompt(h, sessionId, text);
+                queuePrompt(h, sessionId, text, attachments);
                 if (onDispatch != null) onDispatch.accept(PromptDispatch.QUEUED);
             }
         });
@@ -1239,19 +1605,56 @@ public final class SamuraBackend {
         }
     }
 
-    private void queuePrompt(AcpHandle h, String sessionId, String text) {
+    /**
+     * Discards the queued follow-up for {@code sessionId} without
+     * touching the in-flight prompt (#67 chip remove): the running
+     * turn continues, the queued message is simply never delivered.
+     * Returns true when a queued message was actually discarded.
+     */
+    public boolean discardQueuedPrompt(String sessionId) {
+        boolean removed;
+        synchronized (lock) {
+            removed = queuedPromptBySession.remove(sessionId) != null;
+        }
+        if (removed) {
+            fireQueuedChanged(sessionId, false);
+        }
+        return removed;
+    }
+
+    /** Queued-state transition notice (#67); fired outside {@code lock}
+     *  so drivers may re-enter the backend from the callback. */
+    private void fireQueuedChanged(String sessionId, boolean queued) {
+        listener.onQueuedPromptChanged(sessionId, queued);
+    }
+
+    private void queuePrompt(AcpHandle h, String sessionId, String text,
+                             List<Attachment> attachments) {
+        boolean queued = false;
         synchronized (lock) {
             // Pin to the handle the in-flight prompt is registered on;
             // a steer that raced a respawn queues nothing deliverable.
             if (promptHandleBySession.get(sessionId) == h) {
-                queuedPromptBySession.put(sessionId, new QueuedPrompt(h, text));
+                queuedPromptBySession.put(sessionId,
+                        new QueuedPrompt(h, text, attachments));
+                queued = true;
             }
+        }
+        if (queued) {
+            fireQueuedChanged(sessionId, true);
         }
     }
 
-    /** Registers and sends one prompt on {@code promptHandle}. */
+    /** Registers and sends one text-only prompt on {@code promptHandle}. */
     private void startPrompt(final AcpHandle promptHandle, final String sessionId,
                              String text) {
+        startPrompt(promptHandle, sessionId, text,
+                Collections.<Attachment>emptyList());
+    }
+
+    /** Registers and sends one prompt (with attachments, #22). */
+    private void startPrompt(final AcpHandle promptHandle, final String sessionId,
+                             String text, final List<Attachment> attachments) {
         synchronized (lock) {
             promptHandleBySession.put(sessionId, promptHandle);
         }
@@ -1261,7 +1664,8 @@ public final class SamuraBackend {
         // while this prompt is still in flight. One scheduling per
         // prompt call -- never per streamed chunk.
         scheduleTitleRefreshDuringPrompt(promptHandle, sessionId);
-        promptHandle.client().prompt(sessionId, text, new Consumer<JSONObject>() {
+        promptHandle.client().prompt(sessionId, text, attachments,
+                new Consumer<JSONObject>() {
             @Override public void accept(JSONObject r) {
                 String stopReason = r == null ? "end_turn"
                         : r.optString("stopReason", "end_turn");
@@ -1314,6 +1718,11 @@ public final class SamuraBackend {
             h.client().discardPendingPermissions(sessionId);
             h.client().discardPendingElicitations(sessionId);
         }
+        // Transient retry/compaction status never outlives its prompt
+        // (#20): a retry pending at finish and a failed compaction from
+        // this turn both clear here (the agent's own clear markers cover
+        // the retry-fires case mid-turn).
+        clearTransientStatus(sessionId);
         // Queued follow-up delivery (#54): a message queued behind
         // this prompt (see sendPromptOrSteer) is consumed exactly
         // once here. Delivery requires the same live handle the queue
@@ -1326,7 +1735,8 @@ public final class SamuraBackend {
         // status/wakelock bookkeeping in the service layer likewise
         // stays in-flight), and the queued prompt's own finish fires
         // the single completion callback.
-        String queuedText = null;
+        QueuedPrompt queuedToDeliver = null;
+        boolean hadQueued = false;
         synchronized (lock) {
             if (promptHandleBySession.get(sessionId) == h) {
                 promptHandleBySession.remove(sessionId);
@@ -1334,15 +1744,26 @@ public final class SamuraBackend {
             QueuedPrompt queued = queuedPromptBySession.get(sessionId);
             if (queued != null) {
                 queuedPromptBySession.remove(sessionId);
+                hadQueued = true;
                 if (outcome != BackendListener.PromptOutcome.CANCELLED
                         && queued.handle == h && h != null
                         && handle == h && h.isAlive()) {
-                    queuedText = queued.text;
+                    queuedToDeliver = queued;
                 }
             }
         }
-        if (queuedText != null) {
-            startPrompt(h, sessionId, queuedText);
+        if (hadQueued) {
+            // The queue emptied here either way (#67): delivered as
+            // the next prompt below, or discarded (cancelled finish
+            // or a stale-generation entry that never delivers).
+            fireQueuedChanged(sessionId, false);
+        }
+        if (queuedToDeliver != null) {
+            // Delivery keys on the queued message object, not its text:
+            // an attachment-only queued prompt legitimately has "" text
+            // (#22) and must still deliver with its links.
+            startPrompt(h, sessionId, queuedToDeliver.text,
+                    queuedToDeliver.attachments);
             return;
         }
         listener.onPromptFinished(sessionId, reason, outcome);
@@ -1473,9 +1894,16 @@ public final class SamuraBackend {
     public void cancelPrompt(String sessionId) {
         // Stop discards the queued follow-up (#54/#67): a cancelled
         // turn must never deliver the message queued behind it.
+        boolean hadQueued;
         synchronized (lock) {
-            queuedPromptBySession.remove(sessionId);
+            hadQueued = queuedPromptBySession.remove(sessionId) != null;
         }
+        if (hadQueued) {
+            fireQueuedChanged(sessionId, false);
+        }
+        // Stop also clears transient retry/compaction status (#20) no
+        // matter how the cancel settles agent-side.
+        clearTransientStatus(sessionId);
         AcpHandle h = handle;
         if (h != null && h.client() != null) {
             h.client().discardPendingPermissions(sessionId);
@@ -1537,7 +1965,8 @@ public final class SamuraBackend {
         provisioningState.preparing("Preparing OpenCode…");
         final AcpHandle h;
         try {
-            h = acpFactory.spawn(listener, provisioned.binary);
+            h = acpFactory.spawn(interceptingListener(listener),
+                    provisioned.binary);
         } catch (Exception e) {
             listener.onStatus("acp spawn failed: " + e.getMessage());
             handleInitFailure();
@@ -1561,6 +1990,9 @@ public final class SamuraBackend {
                         consecutiveChecksumFailures = 0;
                         consecutiveProvisionRuntimeFailures = 0;
                         consecutiveInitFailures = 0;
+                        // A fresh connection generation carries no
+                        // transient status from the dead one (#20).
+                        transientStatusBySession.clear();
                     }
                 }
                 if (stale) {
@@ -1749,7 +2181,10 @@ public final class SamuraBackend {
         SessionRegistry.SessionInfo info = active == null ? null : registry.get(active);
         if (info != null) {
             final String activeId = active;
-            h.client().loadSession(active, info.cwd, new Consumer<JSONObject>() {
+            // Grants ride the respawn load too (#26), or the agent's
+            // replace-with-request activation would drop them.
+            h.client().loadSession(active, info.cwd, null,
+                    getAdditionalDirectories(active), new Consumer<JSONObject>() {
                 @Override public void accept(JSONObject r) {
                     List<ConfigOptionInfo> stored;
                     synchronized (lock) {

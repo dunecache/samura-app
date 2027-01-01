@@ -13,6 +13,8 @@ import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -513,6 +515,144 @@ public class AcpClientTest {
             assertEquals("/work/proj", params.getString("cwd"));
             assertEquals(0, params.getJSONArray("mcpServers").length());
             pipes.reply(req, "{\"configOptions\":[]}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void loadSessionWithDirectoriesSendsThem() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.loadSession("ses_src", "/work/proj", null,
+                    Arrays.asList("/data/one", "/data/two"),
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("session/load", req.getString("method"));
+            JSONObject params = req.getJSONObject("params");
+            assertEquals("/data/one",
+                    params.getJSONArray("additionalDirectories").getString(0));
+            assertEquals("/data/two",
+                    params.getJSONArray("additionalDirectories").getString(1));
+            pipes.reply(req, "{}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void explicitEmptyDirectoriesSentButNullOmitted() throws Exception {
+        // #26: a present-but-empty list is how full removal clears the
+        // agent-side roots; the no-grants overloads keep the exact
+        // pre-#26 wire shape (key absent).
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.resumeSession("ses_src", "/work/proj", null,
+                    Collections.<String>emptyList(),
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            JSONObject params = req.getJSONObject("params");
+            assertEquals(0,
+                    params.getJSONArray("additionalDirectories").length());
+            pipes.reply(req, "{}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+
+            CountDownLatch latch2 = new CountDownLatch(1);
+            pipes.client.resumeSession("ses_src", "/work/proj",
+                    r -> latch2.countDown(), e -> fail(e.toString()));
+            JSONObject req2 = pipes.readRequest();
+            assertFalse(req2.getJSONObject("params")
+                    .has("additionalDirectories"));
+            pipes.reply(req2, "{}");
+            assertTrue(latch2.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void promptWithAttachmentsBuildsOrderedBlocks() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            java.util.List<Attachment> attachments = Arrays.asList(
+                    new Attachment("tok1", "notes.md", AttachmentKind.TEXT,
+                            "text/markdown", 42,
+                            "/files/opencode/attachments/tok1/notes.md"),
+                    // Replay display copy (no local path): never sent.
+                    new Attachment("", "ghost.txt", AttachmentKind.TEXT,
+                            "text/plain", 7, null),
+                    new Attachment("tok2", "data.json", AttachmentKind.TEXT,
+                            "application/json", 100,
+                            "/files/opencode/attachments/tok2/data.json"));
+            pipes.client.prompt("ses_src", "see attached", attachments,
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            assertEquals("session/prompt", req.getString("method"));
+            JSONArray prompt = req.getJSONObject("params")
+                    .getJSONArray("prompt");
+            assertEquals(3, prompt.length());
+            assertEquals("text", prompt.getJSONObject(0).getString("type"));
+            assertEquals("see attached",
+                    prompt.getJSONObject(0).getString("text"));
+            JSONObject link1 = prompt.getJSONObject(1);
+            assertEquals("resource_link", link1.getString("type"));
+            assertEquals("file:///files/opencode/attachments/tok1/notes.md",
+                    link1.getString("uri"));
+            assertEquals("notes.md", link1.getString("name"));
+            assertEquals("text/markdown", link1.getString("mimeType"));
+            assertEquals(42, link1.getLong("size"));
+            assertEquals("data.json",
+                    prompt.getJSONObject(2).getString("name"));
+            pipes.reply(req, "{\"stopReason\":\"end_turn\"}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void attachmentOnlyPromptOmitsTextBlock() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.prompt("ses_src", "",
+                    Collections.singletonList(new Attachment("tok9", "a.txt",
+                            AttachmentKind.TEXT, "text/plain", 3,
+                            "/files/opencode/attachments/tok9/a.txt")),
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            JSONArray prompt = req.getJSONObject("params")
+                    .getJSONArray("prompt");
+            assertEquals(1, prompt.length());
+            assertEquals("resource_link",
+                    prompt.getJSONObject(0).getString("type"));
+            pipes.reply(req, "{}");
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } finally {
+            pipes.close();
+        }
+    }
+
+    @Test
+    public void textOnlyPromptShapeUnchanged() throws Exception {
+        Pipes pipes = new Pipes();
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            pipes.client.prompt("ses_src", "hello",
+                    r -> latch.countDown(), e -> fail(e.toString()));
+            JSONObject req = pipes.readRequest();
+            JSONArray prompt = req.getJSONObject("params")
+                    .getJSONArray("prompt");
+            assertEquals(1, prompt.length());
+            assertEquals("text", prompt.getJSONObject(0).getString("type"));
+            assertEquals("hello", prompt.getJSONObject(0).getString("text"));
+            assertFalse(prompt.getJSONObject(0).has("uri"));
+            pipes.reply(req, "{}");
             assertTrue(latch.await(10, TimeUnit.SECONDS));
         } finally {
             pipes.close();

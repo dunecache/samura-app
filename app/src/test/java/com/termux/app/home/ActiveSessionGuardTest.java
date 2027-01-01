@@ -2,6 +2,7 @@ package com.termux.app.home;
 
 import com.termux.app.backend.AgentSessionInfo;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -103,6 +104,26 @@ public class ActiveSessionGuardTest {
                 false, false, false, "", false, true));
         assertEquals("Idle", ActiveSessionGuard.statusText(
                 false, false, false, null, false, true));
+    }
+
+    @Test
+    public void sessionStatusOutranksWorkingButNotStopped() {
+        // #20: a scheduled retry / running compaction explains the stall,
+        // so it replaces "Working" while in flight...
+        assertEquals("Retrying (attempt 2)", ActiveSessionGuard.statusText(
+                false, true, false, "", "Retrying (attempt 2)", false, true));
+        assertEquals("Compacting context\u2026", ActiveSessionGuard.statusText(
+                false, true, false, "acp ready", "Compacting context\u2026",
+                false, true));
+        // ...but Stop still wins instantly, and a failed compaction stays
+        // visible after the prompt (until finish/cancel/switch clears it).
+        assertEquals("Stopped", ActiveSessionGuard.statusText(
+                true, true, false, "", "Retrying (attempt 2)", false, true));
+        assertEquals("Compaction failed: boom", ActiveSessionGuard.statusText(
+                false, false, false, "", "Compaction failed: boom", false, true));
+        // Empty/null transient status falls through to the old precedence.
+        assertEquals("Working", ActiveSessionGuard.statusText(
+                false, true, false, "", null, false, true));
     }
 
     @Test

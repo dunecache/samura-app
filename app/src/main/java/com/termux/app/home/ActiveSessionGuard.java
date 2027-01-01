@@ -87,9 +87,30 @@ public final class ActiveSessionGuard {
                                     boolean intentionallyNoSession,
                                     String lastStatus, boolean polling,
                                     boolean hasActiveSession) {
+        return statusText(stopped, inFlight, intentionallyNoSession,
+                lastStatus, "", polling, hasActiveSession);
+    }
+
+    /**
+     * Status subline text including the transient per-session status
+     * (#20: scheduled retry / running or failed compaction). Precedence:
+     * stopped &gt; transient session status &gt; working &gt; intentionally
+     * session-less &gt; last backend status &gt; starting &gt; idle. The
+     * transient text outranks "Working" (it explains why the turn looks
+     * stalled) but never "Stopped"; callers clear it on prompt finish,
+     * cancel, and session switch, so it cannot stick.
+     */
+    public static String statusText(boolean stopped, boolean inFlight,
+                                    boolean intentionallyNoSession,
+                                    String lastStatus, String sessionStatus,
+                                    boolean polling,
+                                    boolean hasActiveSession) {
         // Mockup parity: Stop flips the status subline to "Stopped"
         // immediately, even while the cancel is still winding down.
         if (stopped) return "Stopped";
+        if (sessionStatus != null && !sessionStatus.isEmpty()) {
+            return sessionStatus;
+        }
         if (inFlight) return "Working";
         if (intentionallyNoSession && !hasActiveSession) return "No session";
         if (lastStatus != null && !lastStatus.isEmpty()) return lastStatus;
