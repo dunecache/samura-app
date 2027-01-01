@@ -109,7 +109,7 @@ public class ModelCatalogTest {
     public void modelIdWithSlashesSplitsOnFirstSlashOnly() throws Exception {
         String json = "{\"gmicloud\": {\"models\": {"
                 + "\"MiniMaxAI/MiniMax-M2.7\": {\"modalities\": "
-                + "{\"input\": [\"text\", \"image\"]}}}}";
+                + "{\"input\": [\"text\", \"image\"]}}}}}";
         ModelCatalog catalog = new ModelCatalog(catalogFile(json));
         ModelCatalog.Capabilities caps =
                 catalog.capabilitiesFor("gmicloud/MiniMaxAI/MiniMax-M2.7");
