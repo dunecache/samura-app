@@ -7,6 +7,8 @@ import android.content.ComponentName;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -62,9 +64,11 @@ import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.termux.R;
 import com.termux.app.backend.AgentSessionInfo;
 import com.termux.app.backend.Attachment;
+import com.termux.app.backend.AttachmentKind;
 import com.termux.app.backend.AttachmentStore;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
+import com.termux.app.backend.ModelCatalog;
 import com.termux.app.backend.Projects;
 import com.termux.app.backend.ProvisioningState;
 import com.termux.app.backend.SamuraBackend;
@@ -198,9 +202,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     // in DiffLines.
     private static final int DIFF_MAX_RENDERED_LINES = 120;
 
-    // Composer attachment picker (#22): request code + the text MIME
-    // types offered in slice 1 (capability stub is text-only until the
-    // model catalog lands; byte classification remains the authority).
+    // Composer attachment picker (#22): request code + the MIME types
+    // offered per model capability (text always; image/PDF only when
+    // the resolved model advertises them). Byte classification at
+    // staging remains the authority when providers ignore the filter.
     private static final int REQ_ATTACH_FILES = 4101;
     private static final String[] ATTACH_TEXT_MIME_TYPES = {
             "text/plain", "text/markdown", "text/x-markdown",
@@ -210,6 +215,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             "text/x-yaml", "application/json", "application/xml",
             "text/xml", "text/csv", "text/html", "text/css",
             "image/svg+xml"
+    };
+    private static final String[] ATTACH_IMAGE_MIME_TYPES = {
+            "image/png", "image/jpeg", "image/gif", "image/webp"
     };
 
     private static final int MD_TEXT = 0;
@@ -496,6 +504,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private boolean mQueueSendPending;
     private String mQueuedMessageText;
     private final List<Attachment> mQueuedMessageAttachments = new ArrayList<>();
+    // Model capabilities (#22): resolved for the confirmed model value
+    // of the active session. Null = unresolved (attach disabled rather
+    // than guessing); the pending value guards superseded lookups.
+    private ModelCatalog.Capabilities mModelCapabilities;
+    private String mCapabilitiesModelValue;
+    private String mCapabilitiesPendingModelValue;
     private TextView mModeChip;
     private TextView mModelChip;
     private TextView mEffortChip;
@@ -1462,7 +1476,18 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
-        intent.putExtra(Intent.EXTRA_MIME_TYPES, ATTACH_TEXT_MIME_TYPES);
+        // Capability-narrowed picker (#22): text types always, image
+        // and PDF types only when the resolved model advertises them.
+        List<String> mimeTypes = new ArrayList<>();
+        Collections.addAll(mimeTypes, ATTACH_TEXT_MIME_TYPES);
+        if (mModelCapabilities != null && mModelCapabilities.image) {
+            Collections.addAll(mimeTypes, ATTACH_IMAGE_MIME_TYPES);
+        }
+        if (mModelCapabilities != null && mModelCapabilities.pdf) {
+            mimeTypes.add("application/pdf");
+        }
+        intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                mimeTypes.toArray(new String[0]));
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         try {
             startActivityForResult(intent, REQ_ATTACH_FILES);
@@ -1512,7 +1537,7 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         updateComposerState();
         long remaining = AttachmentStore.MAX_TOTAL_BYTES
                 - pendingAttachmentBytes();
-        mService.samuraStageAttachment(uri, remaining,
+        mService.samuraStageAttachment(uri, remaining, mModelCapabilities,
             new java.util.function.Consumer<Attachment>() {
                 @Override public void accept(final Attachment staged) {
                     mMainHandler.post(new Runnable() {
@@ -1591,6 +1616,19 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             chipParams.setMarginEnd(dp(14));
             chip.setLayoutParams(chipParams);
+            // Image chips carry a downsampled thumbnail beside the
+            // name (#22); replay copies have no local path and stay
+            // text-only.
+            if (attachment.kind == AttachmentKind.IMAGE) {
+                ImageView thumbnail = makeAttachmentThumbnail(attachment, dp(120));
+                if (thumbnail != null) {
+                    LinearLayout.LayoutParams thumbParams =
+                        new LinearLayout.LayoutParams(dp(36), dp(36));
+                    thumbParams.setMarginEnd(dp(8));
+                    thumbnail.setLayoutParams(thumbParams);
+                    chip.addView(thumbnail);
+                }
+            }
             TextView label = makeText(attachment.displayName + " \u00b7 "
                     + formatAttachmentSize(attachment.sizeBytes),
                     12.5f, mInkColor);
@@ -1628,6 +1666,45 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
     }
 
+    /**
+     * Downsampled thumbnail of a staged image (#22), or null when the
+     * file is missing/undecodable (callers fall back to a text chip).
+     * Bounds-first sampled decode keeps the bitmap near the requested
+     * pixel bound without an image library.
+     */
+    private static Bitmap decodeThumbnail(String path, int maxPx) {
+        if (path == null || path.isEmpty() || maxPx <= 0) return null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            int longest = Math.max(bounds.outWidth, bounds.outHeight);
+            while (longest / (sample * 2) >= maxPx) {
+                sample *= 2;
+            }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = sample;
+            return BitmapFactory.decodeFile(path, options);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Thumbnail view for a staged image attachment (#22), or null when
+     *  no decodable local copy exists. Caller sets layout params (and
+     *  scale type when the default center-crop does not fit). */
+    private ImageView makeAttachmentThumbnail(Attachment attachment, int maxPx) {
+        Bitmap bitmap = decodeThumbnail(attachment.path, maxPx);
+        if (bitmap == null) return null;
+        ImageView view = new ImageView(this);
+        view.setImageBitmap(bitmap);
+        view.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        view.setContentDescription(attachment.displayName);
+        return view;
+    }
+
     /** Short human size for attachment chips ("42 B", "1.5 KB", "3.0 MB"). */
     private static String formatAttachmentSize(long bytes) {
         if (bytes < 1024) return bytes + " B";
@@ -1650,6 +1727,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             return;
         }
         if (mActiveSessionId == null) return;
+        // Send-time capability gate (#22): non-text pending files must
+        // fit the resolved model before anything leaves the composer.
+        if (!gatePendingAttachments()) return;
         String text = mInput.getText().toString().trim();
         // Attachment-only sends are allowed (#22): text may be empty
         // when staged files are pending. Neither is never sent.
@@ -1765,6 +1845,8 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             showToast("A message is already queued — remove it to queue another");
             return;
         }
+        // Send-time capability gate (#22), same as the idle send.
+        if (!gatePendingAttachments()) return;
         String text = mInput.getText().toString().trim();
         if (text.isEmpty() && mPendingAttachments.isEmpty()) return;
         final List<Attachment> attachments = new ArrayList<>(mPendingAttachments);
@@ -1876,12 +1958,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (mStopButton != null) {
             mStopButton.setVisibility(mInFlight ? View.VISIBLE : View.GONE);
         }
-        // Attach (#22) is offered with a live session and no staging
-        // in flight (slice 1's capability stub is always resolved:
-        // text-only); staged files ride the queued follow-up while a
-        // prompt runs (#67).
+        // Attach (#22) is offered with a live session, no staging in
+        // flight, and the current model's capabilities resolved
+        // (disabled rather than guessing until the lookup lands);
+        // staged files ride the queued follow-up while a prompt
+        // runs (#67).
         if (mAttachButton != null) {
-            boolean canAttach = hasSession && !mStagingInFlight;
+            boolean canAttach = hasSession && !mStagingInFlight
+                    && mModelCapabilities != null;
             mAttachButton.setEnabled(canAttach);
             mAttachButton.setAlpha(canAttach ? 1f : 0.4f);
         }
@@ -1929,6 +2013,125 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             mMainHandler.removeCallbacks(mChipRefreshRunnable);
             mChipRefreshPending = false;
         }
+        // Capability resolution follows the confirmed model value
+        // (#22): fired from here so every confirmed change (session
+        // switch, model switch, external config update) re-resolves;
+        // the equality guards make per-keystroke calls no-ops.
+        resolveModelCapabilitiesIfNeeded();
+    }
+
+    /** Confirmed model value for the active session, or null while the
+     *  options have not landed yet. */
+    private String currentModelValue() {
+        ConfigOptionInfo model = ConfigChips.findById(mActiveConfigOptions,
+                ConfigChips.ID_MODEL);
+        if (model == null || model.currentValue == null
+                || model.currentValue.isEmpty()) {
+            return null;
+        }
+        return model.currentValue;
+    }
+
+    /**
+     * Resolves input capabilities for the confirmed model value (#22)
+     * off the main thread via the service. Attach stays disabled
+     * until the lookup lands; a superseded lookup (model moved on or
+     * the session changed under it) applies nothing. On resolve,
+     * pending attachments the new model cannot read are dropped with
+     * a toast naming them; text chips survive.
+     */
+    private void resolveModelCapabilitiesIfNeeded() {
+        String modelValue = currentModelValue();
+        if (modelValue == null || mService == null) return;
+        if (modelValue.equals(mCapabilitiesModelValue)
+                && mModelCapabilities != null) return;
+        if (modelValue.equals(mCapabilitiesPendingModelValue)) return;
+        mCapabilitiesPendingModelValue = modelValue;
+        mModelCapabilities = null;
+        updateComposerState();
+        final String requested = modelValue;
+        mService.samuraLookupModelCapabilities(requested,
+                new Consumer<ModelCatalog.Capabilities>() {
+                    @Override public void accept(
+                            final ModelCatalog.Capabilities capabilities) {
+                        mMainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                if (!requested.equals(
+                                        mCapabilitiesPendingModelValue)) {
+                                    return; // superseded or reset
+                                }
+                                mCapabilitiesPendingModelValue = null;
+                                if (!requested.equals(currentModelValue())) {
+                                    // The confirmed model moved on while
+                                    // resolving: re-resolve for it.
+                                    resolveModelCapabilitiesIfNeeded();
+                                    return;
+                                }
+                                mCapabilitiesModelValue = requested;
+                                mModelCapabilities = capabilities == null
+                                        ? ModelCatalog.Capabilities.TEXT_ONLY
+                                        : capabilities;
+                                pruneAttachmentsUnsupportedByCaps();
+                                updateComposerState();
+                            }
+                        });
+                    }
+                });
+    }
+
+    /** Drops pending attachments the resolved model cannot read
+     *  (#22), discarding their staged copies and naming them in a
+     *  toast. No-op until capabilities resolve. */
+    private void pruneAttachmentsUnsupportedByCaps() {
+        if (mModelCapabilities == null || mPendingAttachments.isEmpty()) return;
+        List<Attachment> dropped = new ArrayList<>();
+        Iterator<Attachment> it = mPendingAttachments.iterator();
+        while (it.hasNext()) {
+            Attachment attachment = it.next();
+            if (!mModelCapabilities.supports(attachment.kind)) {
+                it.remove();
+                dropped.add(attachment);
+                if (mService != null) {
+                    mService.samuraDiscardAttachment(attachment.token);
+                }
+            }
+        }
+        if (dropped.isEmpty()) return;
+        StringBuilder names = new StringBuilder();
+        for (Attachment attachment : dropped) {
+            if (names.length() > 0) names.append(", ");
+            names.append(attachment.displayName);
+        }
+        showToast("Removed " + names
+                + " — this model can't read them");
+        rebuildAttachTray();
+    }
+
+    /**
+     * Send-time capability gate (#22): a send carrying non-text files
+     * proceeds only once the model's capabilities have resolved and
+     * every pending file fits them. Unresolved lookups and pruned
+     * files block this attempt with a readable toast (the composer
+     * state is untouched, so the user can retry); text-only sends
+     * never wait on the catalog.
+     */
+    private boolean gatePendingAttachments() {
+        boolean hasNonText = false;
+        for (Attachment attachment : mPendingAttachments) {
+            if (attachment.kind != AttachmentKind.TEXT) {
+                hasNonText = true;
+                break;
+            }
+        }
+        if (!hasNonText) return true;
+        if (mModelCapabilities == null) {
+            showToast("Checking what this model can read…");
+            return false;
+        }
+        int before = mPendingAttachments.size();
+        pruneAttachmentsUnsupportedByCaps();
+        if (mPendingAttachments.size() != before) return false;
+        return true;
     }
 
     /** Posts the next bounded chip-refresh run if not already pending
@@ -3238,6 +3441,25 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         }
         holder.userAttachmentsView.setVisibility(View.VISIBLE);
         for (Attachment attachment : attachments) {
+            // Staged images render as thumbnails above the text (#22);
+            // documents and path-less replay chips stay text chips.
+            if (attachment.kind == AttachmentKind.IMAGE) {
+                ImageView thumbnail = makeAttachmentThumbnail(attachment, dp(400));
+                if (thumbnail != null) {
+                    thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    thumbnail.setAdjustViewBounds(true);
+                    thumbnail.setMaxWidth(dp(200));
+                    thumbnail.setMaxHeight(dp(200));
+                    LinearLayout.LayoutParams thumbParams =
+                        new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    thumbParams.setMargins(0, 0, 0, dp(4));
+                    thumbnail.setLayoutParams(thumbParams);
+                    holder.userAttachmentsView.addView(thumbnail);
+                    continue;
+                }
+            }
             TextView chip = makeText(attachment.displayName + " \u00b7 "
                     + formatAttachmentSize(attachment.sizeBytes),
                     12.5f, mInkColor);
@@ -6920,6 +7142,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // composer (#22): clear them and delete their staged copies so
         // a switch/new/delete never inherits staged files.
         clearPendingAttachments();
+        // Model capabilities are per-session confirmed state (#22):
+        // forget the old session's resolution (and any lookup still
+        // in flight for it — its callback then applies nothing) until
+        // the new session's confirmed model resolves.
+        mModelCapabilities = null;
+        mCapabilitiesModelValue = null;
+        mCapabilitiesPendingModelValue = null;
         // The queued follow-up chip is the old session's too (#67):
         // the backend queue stays pinned to its own session (and
         // re-seeds the chip on switch-back), but this driver never

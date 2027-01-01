@@ -72,6 +72,22 @@ public final class AttachmentStore {
      */
     public Attachment stage(InputStream in, String displayName,
                             long remainingBudgetBytes) throws Failure {
+        // Legacy slice-1 gate: text only (callers that know the model's
+        // capabilities use the overload below).
+        return stage(in, displayName, remainingBudgetBytes,
+                ModelCatalog.Capabilities.TEXT_ONLY);
+    }
+
+    /**
+     * Capability-aware staging (#22): the classified kind must be
+     * readable by the target model ({@code capabilities == null} reads
+     * as text-only). Byte classification remains the authority — an
+     * image named {@code .txt} still needs an image-capable model.
+     */
+    public Attachment stage(InputStream in, String displayName,
+                            long remainingBudgetBytes,
+                            ModelCatalog.Capabilities capabilities)
+            throws Failure {
         String name = sanitizeDisplayName(displayName);
         String token = UUID.randomUUID().toString();
         File dir = new File(root, token);
@@ -100,11 +116,13 @@ public final class AttachmentStore {
             deleteTree(dir);
             throw new Failure("Unsupported file type: " + name);
         }
-        if (detected.kind != AttachmentKind.TEXT) {
+        ModelCatalog.Capabilities caps = capabilities == null
+                ? ModelCatalog.Capabilities.TEXT_ONLY : capabilities;
+        if (!caps.supports(detected.kind)) {
             deleteTree(dir);
             throw new Failure("This model can't read "
                     + detected.kind.name().toLowerCase(java.util.Locale.ROOT)
-                    + " files yet: " + name);
+                    + " files: " + name);
         }
         File target = new File(dir, name);
         if (!temp.renameTo(target)) {

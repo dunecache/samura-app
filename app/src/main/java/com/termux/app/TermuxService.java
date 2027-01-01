@@ -59,6 +59,7 @@ import com.termux.app.backend.AgentStatus;
 import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.BinaryProvisioner;
 import com.termux.app.backend.ConfigOptionInfo;
+import com.termux.app.backend.ModelCatalog;
 import com.termux.app.backend.EnvBuilder;
 import com.termux.app.backend.Projects;
 import com.termux.app.backend.ProvisioningState;
@@ -596,6 +597,37 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         return store;
     }
 
+    private ModelCatalog mModelCatalog;
+
+    /** The models.dev cache the ACP child reads (same HOME tree). */
+    private ModelCatalog modelCatalog() {
+        ModelCatalog catalog = mModelCatalog;
+        if (catalog == null) {
+            catalog = new ModelCatalog(new File(
+                    TermuxConstants.TERMUX_HOME_DIR_PATH,
+                    ".cache/opencode/models.json"));
+            mModelCatalog = catalog;
+        }
+        return catalog;
+    }
+
+    /**
+     * Async capability lookup keyed by model value (#22): parses (or
+     * serves from cache) off the main thread on the staging executor
+     * and reports on that thread — callers post to their handler.
+     * Every miss resolves text-only inside {@link ModelCatalog}.
+     */
+    public void samuraLookupModelCapabilities(final String modelValue,
+            final Consumer<ModelCatalog.Capabilities> onResolved) {
+        mAttachmentExecutor.execute(new Runnable() {
+            @Override public void run() {
+                ModelCatalog.Capabilities caps =
+                        modelCatalog().capabilitiesFor(modelValue);
+                if (onResolved != null) onResolved.accept(caps);
+            }
+        });
+    }
+
     /**
      * Stages one picked file (#22): resolves its display name, streams
      * it into app-private staging under the per-file and remaining-total
@@ -605,6 +637,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
      */
     public void samuraStageAttachment(final Uri uri,
                                       final long remainingBudgetBytes,
+                                      final ModelCatalog.Capabilities capabilities,
                                       final Consumer<Attachment> onStaged,
                                       final Consumer<String> onError) {
         mAttachmentExecutor.execute(new Runnable() {
@@ -616,7 +649,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
                                 "Could not open " + displayName);
                     }
                     Attachment staged = attachmentStore().stage(
-                            in, displayName, remainingBudgetBytes);
+                            in, displayName, remainingBudgetBytes, capabilities);
                     if (onStaged != null) onStaged.accept(staged);
                 } catch (AttachmentStore.Failure f) {
                     if (onError != null) onError.accept(f.getMessage());
