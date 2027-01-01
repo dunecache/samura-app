@@ -4,7 +4,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -50,7 +49,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void multimodalModelResolvesImageAndPdf() throws Exception {
         ModelCatalog catalog = new ModelCatalog(catalogFile(catalog(
                 model("gpt-x", "\"text\", \"image\", \"pdf\""))));
@@ -63,7 +61,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void imageOnlyAndPdfOnlyResolveIndependently() throws Exception {
         ModelCatalog catalog = new ModelCatalog(catalogFile(catalog(
                 model("vision", "\"text\", \"image\"") + ","
@@ -77,7 +74,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void textOnlyModalitiesResolveTextOnly() throws Exception {
         ModelCatalog catalog = new ModelCatalog(catalogFile(catalog(
                 model("plain", "\"text\", \"audio\""))));
@@ -86,7 +82,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void missingModalitiesResolvesTextOnly() throws Exception {
         ModelCatalog catalog = new ModelCatalog(catalogFile(catalog(
                 "\"bare\": {\"id\": \"bare\"},"
@@ -101,7 +96,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void unknownProviderOrModelResolvesTextOnly() throws Exception {
         ModelCatalog catalog = new ModelCatalog(catalogFile(catalog(
                 model("known", "\"text\", \"image\""))));
@@ -112,7 +106,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void modelIdWithSlashesSplitsOnFirstSlashOnly() throws Exception {
         String json = "{\"gmicloud\": {\"models\": {"
                 + "\"MiniMaxAI/MiniMax-M2.7\": {\"modalities\": "
@@ -125,7 +118,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void missingOrMalformedCatalogResolvesTextOnly() throws Exception {
         File missing = File.createTempFile("samura-catalog-absent", ".json");
         assertTrue(missing.delete());
@@ -142,7 +134,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void degenerateModelValuesResolveTextOnly() throws Exception {
         ModelCatalog catalog = new ModelCatalog(catalogFile(catalog(
                 model("gpt-x", "\"text\", \"image\", \"pdf\""))));
@@ -159,7 +150,6 @@ public class ModelCatalogTest {
     }
 
     @Test
-    @Ignore("probe")
     public void cacheReloadsWhenFileChanges() throws Exception {
         // v1 advertises image; v2 is the same byte length but text-only,
         // so resolution differs only if the cache actually reloads.
@@ -183,26 +173,5 @@ public class ModelCatalogTest {
         assertTrue(file.setLastModified(stamp + 60_000));
         assertEquals(ModelCatalog.Capabilities.TEXT_ONLY,
                 catalog.capabilitiesFor("opencode/gpt-x"));
-    }
-
-    @Test
-    public void probeTrivialNoIo() {
-        assertEquals(ModelCatalog.Capabilities.TEXT_ONLY,
-                new ModelCatalog(null).capabilitiesFor("opencode/x"));
-    }
-
-    @Test
-    public void probeTempFileIoOnly() throws Exception {
-        File file = catalogFile("{\"a\":1}");
-        assertTrue(file.isFile());
-        assertTrue(file.setLastModified(1700000000000L));
-        byte[] buf = new byte[64];
-        java.io.FileInputStream in = new java.io.FileInputStream(file);
-        try {
-            int n = in.read(buf);
-            assertEquals(7, n);
-        } finally {
-            in.close();
-        }
     }
 }
