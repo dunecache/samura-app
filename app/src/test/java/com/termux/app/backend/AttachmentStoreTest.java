@@ -77,6 +77,82 @@ public class AttachmentStoreTest {
         assertEquals(0, childCount(root));
     }
 
+    private static byte[] pngBytes() {
+        return new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1};
+    }
+
+    private static byte[] pdfBytes() {
+        return "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    public void imageAcceptedWhenModelSupportsImage() throws Exception {
+        File root = tempRoot();
+        AttachmentStore store = new AttachmentStore(root);
+        Attachment staged = store.stage(new ByteArrayInputStream(pngBytes()),
+                "pic.png", AttachmentStore.MAX_TOTAL_BYTES,
+                new ModelCatalog.Capabilities(true, false));
+        assertEquals(AttachmentKind.IMAGE, staged.kind);
+        assertEquals("image/png", staged.mimeType);
+        assertTrue(new File(staged.path).isFile());
+        assertEquals(1, childCount(root));
+    }
+
+    @Test
+    public void pdfAcceptedWhenModelSupportsPdf() throws Exception {
+        File root = tempRoot();
+        AttachmentStore store = new AttachmentStore(root);
+        Attachment staged = store.stage(new ByteArrayInputStream(pdfBytes()),
+                "doc.pdf", AttachmentStore.MAX_TOTAL_BYTES,
+                new ModelCatalog.Capabilities(false, true));
+        assertEquals(AttachmentKind.PDF, staged.kind);
+        assertEquals("application/pdf", staged.mimeType);
+        assertTrue(new File(staged.path).isFile());
+    }
+
+    @Test
+    public void imageRefusedWhenModelIsTextOnly() throws Exception {
+        File root = tempRoot();
+        AttachmentStore store = new AttachmentStore(root);
+        try {
+            store.stage(new ByteArrayInputStream(pngBytes()), "pic.png",
+                    AttachmentStore.MAX_TOTAL_BYTES,
+                    ModelCatalog.Capabilities.TEXT_ONLY);
+            fail("image should be refused for a text-only model");
+        } catch (AttachmentStore.Failure f) {
+            assertTrue(f.getMessage().contains("can't read image files"));
+            assertTrue(f.getMessage().contains("pic.png"));
+        }
+        assertEquals("no partial staging left behind", 0, childCount(root));
+    }
+
+    @Test
+    public void pdfRefusedWhenModelIsImageOnly() throws Exception {
+        File root = tempRoot();
+        AttachmentStore store = new AttachmentStore(root);
+        try {
+            store.stage(new ByteArrayInputStream(pdfBytes()), "doc.pdf",
+                    AttachmentStore.MAX_TOTAL_BYTES,
+                    new ModelCatalog.Capabilities(true, false));
+            fail("PDF should be refused for an image-only model");
+        } catch (AttachmentStore.Failure f) {
+            assertTrue(f.getMessage().contains("can't read pdf files"));
+            assertTrue(f.getMessage().contains("doc.pdf"));
+        }
+        assertEquals(0, childCount(root));
+    }
+
+    @Test
+    public void textAcceptedRegardlessOfCapabilities() throws Exception {
+        File root = tempRoot();
+        AttachmentStore store = new AttachmentStore(root);
+        Attachment staged = store.stage(bytes("# notes\nhello\n"), "notes.md",
+                AttachmentStore.MAX_TOTAL_BYTES,
+                new ModelCatalog.Capabilities(true, true));
+        assertEquals(AttachmentKind.TEXT, staged.kind);
+        assertTrue(new File(staged.path).isFile());
+    }
+
     @Test
     public void emptyFileRefused() throws Exception {
         File root = tempRoot();
