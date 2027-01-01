@@ -561,7 +561,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("probe-#22")
     public void localEchoCarriesAttachmentsAndAdoptionKeepsThem()
             throws Exception {
         TimelineReducer reducer = new TimelineReducer();
@@ -584,7 +583,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Ignore("probe-#22")
     public void attachmentOnlyEchoAdoptedByEmptyTextChunk() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.appendLocalUser("",
@@ -599,46 +597,68 @@ public class TimelineReducerTest {
     }
 
     @Test
+    @Test
     public void replayResourceLinkBecomesDisplayChips() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.setLoadMode(true);
-        reducer.apply(params(
-            "{\\\"sessionUpdate\\\":\\\"user_message_chunk\\\",\\\"messageId\\\":\\\"msg_3\\\""
-                + ",\\\"content\\\":{\\\"type\\\":\\\"resource_link\\\""
-                + ",\\\"uri\\\":\\\"file:///data/notes.md\\\",\\\"name\\\":\\\"notes.md\\\""
-                + ",\\\"mimeType\\\":\\\"text/markdown\\\",\\\"size\\\":42}}"));
-        assertEquals(1, reducer.getEarlierItems().size());
+        reducer.apply(linkParams("msg_3", "file:///data/notes.md",
+                "notes.md", "text/markdown", 42));
+        TimelineReducer.Item item = reducer.getEarlierItems().get(0);
+        assertEquals("", item.body);
+        assertEquals(1, item.attachments.size());
+        Attachment display = item.attachments.get(0);
+        assertEquals("notes.md", display.displayName);
+        assertEquals(AttachmentKind.TEXT, display.kind);
+        assertEquals("text/markdown", display.mimeType);
+        assertEquals(42, display.sizeBytes);
+        assertEquals("display copies carry no local path",
+                null, display.path);
+        assertEquals("", display.token);
+    }
+
+    /** Builds a user_message_chunk params carrying one resource_link. */
+    private static JSONObject linkParams(String messageId, String uri,
+                                         String name, String mimeType,
+                                         long size) throws Exception {
+        JSONObject content = new JSONObject();
+        content.put("type", "resource_link");
+        content.put("uri", uri);
+        content.put("name", name);
+        content.put("mimeType", mimeType);
+        content.put("size", size);
+        JSONObject update = new JSONObject();
+        update.put("sessionUpdate", "user_message_chunk");
+        update.put("messageId", messageId);
+        update.put("content", content);
+        JSONObject params = new JSONObject();
+        params.put("sessionId", "ses_1");
+        params.put("update", update);
+        return params;
     }
 
     @Test
-    @Ignore("probe-#22")
+    @Test
     public void replayLinksDoNotDuplicateOntoLiveEcho() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.appendLocalUser("", java.util.Collections.singletonList(
                 stagedAttachment("tok4", "live.txt")));
-        reducer.apply(params(
-            "{\\\"sessionUpdate\\\":\\\"user_message_chunk\\\",\\\"messageId\\\":\\\"msg_4\\\""
-                + ",\\\"content\\\":{\\\"type\\\":\\\"resource_link\\\""
-                + ",\\\"uri\\\":\\\"file:///files/opencode/attachments/tok4/live.txt\\\""
-                + ",\\\"name\\\":\\\"live.txt\\\",\\\"mimeType\\\":\\\"text/plain\\\""
-                + ",\\\"size\\\":42}}"));
+        reducer.apply(linkParams("msg_4",
+                "file:///files/opencode/attachments/tok4/live.txt",
+                "live.txt", "text/plain", 42));
         TimelineReducer.Item item = reducer.getItems().get(0);
         assertEquals("msg_4", item.id);
-        assertEquals("echo's staged set stays authoritative",
+        assertEquals("echo staged set stays authoritative",
                 1, item.attachments.size());
         assertTrue(item.attachments.get(0).hasLocalPath());
     }
 
     @Test
-    @Ignore("probe-#22")
+    @Test
     public void textAndLinkChunksShareOneReplayItem() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.apply(chunk("user_message_chunk", "msg_5", "see attached"));
-        reducer.apply(params(
-            "{\\\"sessionUpdate\\\":\\\"user_message_chunk\\\",\\\"messageId\\\":\\\"msg_5\\\""
-                + ",\\\"content\\\":{\\\"type\\\":\\\"resource_link\\\""
-                + ",\\\"uri\\\":\\\"file:///data/a.txt\\\",\\\"name\\\":\\\"a.txt\\\""
-                + ",\\\"mimeType\\\":\\\"text/plain\\\",\\\"size\\\":3}}"));
+        reducer.apply(linkParams("msg_5", "file:///data/a.txt", "a.txt",
+                "text/plain", 3));
         assertEquals(1, reducer.getItems().size());
         TimelineReducer.Item item = reducer.getItems().get(0);
         assertEquals("see attached", item.body);
