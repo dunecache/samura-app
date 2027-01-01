@@ -67,6 +67,7 @@ import com.termux.app.backend.BackendListener;
 import com.termux.app.backend.ConfigOptionInfo;
 import com.termux.app.backend.Projects;
 import com.termux.app.backend.ProvisioningState;
+import com.termux.app.backend.SamuraBackend;
 import com.termux.app.backend.SessionRegistry;
 import com.termux.app.home.ActiveSessionGuard;
 import com.termux.app.home.BodyTap;
@@ -104,6 +105,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.function.Consumer;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -483,6 +485,17 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     /** Picker URIs waiting for sequential staging (budget-exact). */
     private final List<Uri> mStagingQueue = new ArrayList<>();
     private boolean mStagingInFlight;
+    // Queued follow-up (#67): dedicated Stop button plus the chip
+    // naming the message waiting behind the in-flight prompt. The
+    // backend owns delivery; the driver mirrors its transitions via
+    // onQueuedPromptChanged (plus the dispatch outcome for the text).
+    private ImageView mStopButton;
+    private View mQueuedRow;
+    private TextView mQueuedText;
+    private boolean mQueuedMessagePresent;
+    private boolean mQueueSendPending;
+    private String mQueuedMessageText;
+    private final List<Attachment> mQueuedMessageAttachments = new ArrayList<>();
     private TextView mModeChip;
     private TextView mModelChip;
     private TextView mEffortChip;
@@ -499,6 +512,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private BottomSheetDialog mSessionsDialog;
     private LinearLayout mSessionsRows;
     private LinearLayout mProjectRows;
+    // Session the user tapped Fork on (#62), recorded at tap time so a
+    // fork failure status can re-enable the row (the refreshed rows
+    // rebuild on success instead). Cleared on failure and on refresh.
+    private String mPendingForkSessionId;
     // Project row with a swipe-revealed action layer open (#34); only
     // one at a time, cleared with the sheet.
     private View mOpenProjectSwipe;
@@ -728,6 +745,22 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                             rebuildSessionsRows();
                         }
                     }
+                    // A failed fork (#62) leaves no row behind: rebuild
+                    // the open sheet so the tapped Fork button is
+                    // re-enabled for a retry; the readable
+                    // "session/fork failed [id]: ..." status above is
+                    // the feedback. Success arrives via
+                    // onAgentSessionsRefreshed instead.
+                    if (status != null && status.startsWith("session/fork failed")) {
+                        if (mPendingForkSessionId != null && status.startsWith(
+                                "session/fork failed ["
+                                        + mPendingForkSessionId + "]")) {
+                            mPendingForkSessionId = null;
+                        }
+                        if (mSessionsDialog != null && mSessionsDialog.isShowing()) {
+                            rebuildSessionsRows();
+                        }
+                    }
                 }
             });
         }
@@ -847,6 +880,10 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                     // backend merged them into the registry already,
                     // so the header re-reads the merged title.
                     updateHeaderTitle();
+                    // A completed refresh settles any tapped fork
+                    // (#62): success landed its row via the rebuild
+                    // below; failure already cleared this in onStatus.
+                    mPendingForkSessionId = null;
                     if (mSessionsDialog != null && mSessionsDialog.isShowing()) {
                         rebuildSessionsRows();
                     }
@@ -904,6 +941,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                 @Override public void run() {
                     if (mActiveSessionId == null || mActiveSessionId.equals(sessionId)) {
                         mInFlight = false;
+                        // A finished prompt never leaves a queued chip
+                        // behind (#67): delivery already cleared it via
+                        // onQueuedPromptChanged; this covers the paths
+                        // where the finish raced ahead of that notice.
+                        mQueuedMessagePresent = false;
+                        mQueuedMessageText = null;
+                        mQueuedMessageAttachments.clear();
+                        refreshQueuedChip();
                         // Transient retry/compaction status (#20) never
                         // outlives its prompt (the backend clears its
                         // per-session map at the same point).
@@ -926,6 +971,26 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
                         updateStatusSubline();
                         renderTimeline();
                     }
+                }
+            });
+        }
+
+        @Override public void onQueuedPromptChanged(final String sessionId,
+                                                    final boolean queued) {
+            mMainHandler.post(new Runnable() {
+                @Override public void run() {
+                    // Session isolation (#67): only the active
+                    // session's chip mirrors backend queue state;
+                    // switching to a session re-seeds from the service.
+                    if (sessionId == null || !sessionId.equals(mActiveSessionId)) return;
+                    if (queued) {
+                        mQueuedMessagePresent = true;
+                    } else {
+                        mQueuedMessagePresent = false;
+                        mQueuedMessageText = null;
+                        mQueuedMessageAttachments.clear();
+                    }
+                    refreshQueuedChip();
                 }
             });
         }
@@ -966,6 +1031,15 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mAttachButton = findViewById(R.id.home_attach_button);
         mAttachTray = findViewById(R.id.home_attach_tray);
         mAttachRow = findViewById(R.id.home_attach_row);
+        mStopButton = findViewById(R.id.home_stop_button);
+        mQueuedRow = findViewById(R.id.home_queued_row);
+        mQueuedText = findViewById(R.id.home_queued_text);
+        View queuedRemove = findViewById(R.id.home_queued_remove);
+        if (queuedRemove != null) {
+            queuedRemove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { discardQueuedMessage(); }
+            });
+        }
         if (mAttachButton != null) {
             mAttachButton.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -1040,6 +1114,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mSendButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSendClicked(); }
         });
+        if (mStopButton != null) {
+            mStopButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { requestStop(); }
+            });
+        }
         // Config chips (#19): mode toggles Build/Plan, model/effort open
         // picker sheets. All three are enabled only with a live session,
         // a captured option for that chip, and no set already in flight
@@ -1062,7 +1141,13 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         mInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
-            @Override public void afterTextChanged(Editable s) { updateSlashRow(); }
+            @Override public void afterTextChanged(Editable s) {
+                updateSlashRow();
+                // Typing also re-derives composer affordances (#67):
+                // the input stays usable while a prompt is in flight,
+                // and Send enablement follows having a live session.
+                updateComposerState();
+            }
         });
         mInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent event) {
@@ -1371,7 +1456,9 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      * classified authoritatively before anything is kept.
      */
     private void launchAttachPicker() {
-        if (mService == null || mActiveSessionId == null || mInFlight) return;
+        // Attach is also offered while a prompt runs (#67): the staged
+        // files ride the queued follow-up when the user sends.
+        if (mService == null || mActiveSessionId == null) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -1555,7 +1642,11 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
     private void onSendClicked() {
         if (mService == null) return;
         if (mInFlight) {
-            requestStop();
+            // #67: the composer stays usable while a prompt runs.
+            // Send queues the follow-up behind the running turn (the
+            // queued chip shows it; Stop — its own button — discards
+            // it). An empty composer queues nothing.
+            queueSendPromptText();
             return;
         }
         if (mActiveSessionId == null) return;
@@ -1577,6 +1668,12 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         if (mService != null && mActiveSessionId != null) {
             mService.samuraCancelPrompt(mActiveSessionId);
         }
+        // Stop discards the queued follow-up (#67): hide the chip now;
+        // the backend's discard notice confirms it asynchronously.
+        mQueuedMessagePresent = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
         mStopped = true;
         mSessionStatus = "";
         mReducer.markCancelled();
@@ -1606,6 +1703,37 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
      */
     private void sendPromptText(String text, List<Attachment> attachments,
                                 boolean clearInput) {
+        final String sessionId = mActiveSessionId;
+        beginLocalPrompt(text, attachments);
+        if (clearInput) mInput.setText("");
+        // Steering-aware send (#67): from idle this is an ordinary
+        // prompt; if the backend still has a turn running (driver
+        // state lagged a finish), the message steers or queues there
+        // instead of erroring, and the delivery echo adopts the local
+        // one below. FAILED only means no backend: roll the in-flight
+        // flag back so the user can retry (the echo stays as the
+        // record of the attempt).
+        mService.samuraSendPromptOrSteer(sessionId, text, attachments,
+                new Consumer<SamuraBackend.PromptDispatch>() {
+                    @Override public void accept(SamuraBackend.PromptDispatch dispatch) {
+                        if (dispatch != SamuraBackend.PromptDispatch.FAILED) return;
+                        mMainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                if (sessionId == null
+                                        || !sessionId.equals(mActiveSessionId)) return;
+                                mInFlight = false;
+                                updateComposerState();
+                                showToast("Couldn't send — agent not running");
+                            }
+                        });
+                    }
+                });
+    }
+
+    /** Local echo + in-flight lifecycle for a prompt going out as the
+     *  session's running turn (ordinary send, and the queue-race
+     *  adoption below, share it). */
+    private void beginLocalPrompt(String text, List<Attachment> attachments) {
         mLastSentText = text;
         mMainHandler.removeCallbacks(mEndLoadRunnable);
         if (mReducer.isLoadMode()) mReducer.setLoadMode(false);
@@ -1619,23 +1747,141 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         renderTimeline();
         updateComposerState();
         updateStatusSubline();
-        if (clearInput) mInput.setText("");
-        mService.samuraSendPrompt(mActiveSessionId, text, attachments);
+    }
+
+    /** Queue a follow-up behind the in-flight prompt (#67): the
+     *  composer clears immediately and the backend steers or queues
+     *  depth-1. No local echo yet — when the backend delivers the
+     *  message as the next prompt, the agent's own user chunk renders
+     *  the bubble like any remote echo. The chip names the waiting
+     *  message until delivery, discard, or a session change. */
+    private void queueSendPromptText() {
+        if (mStopped) {
+            showToast("Prompt is stopping");
+            return;
+        }
+        if (mQueueSendPending) return;
+        if (mQueuedMessagePresent) {
+            showToast("A message is already queued — remove it to queue another");
+            return;
+        }
+        String text = mInput.getText().toString().trim();
+        if (text.isEmpty() && mPendingAttachments.isEmpty()) return;
+        final List<Attachment> attachments = new ArrayList<>(mPendingAttachments);
+        mPendingAttachments.clear();
+        rebuildAttachTray();
+        mInput.setText("");
+        final String sessionId = mActiveSessionId;
+        mQueueSendPending = true;
+        mService.samuraSendPromptOrSteer(sessionId, text, attachments,
+                new Consumer<SamuraBackend.PromptDispatch>() {
+                    @Override public void accept(final SamuraBackend.PromptDispatch dispatch) {
+                        mMainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                mQueueSendPending = false;
+                                // Switched away meanwhile: the backend
+                                // queue is session-scoped and the chip
+                                // re-seeds on return; never restore the
+                                // old session's draft into this one.
+                                if (sessionId == null
+                                        || !sessionId.equals(mActiveSessionId)) return;
+                                switch (dispatch) {
+                                    case QUEUED:
+                                        mQueuedMessagePresent = true;
+                                        mQueuedMessageText = text;
+                                        mQueuedMessageAttachments.clear();
+                                        mQueuedMessageAttachments.addAll(attachments);
+                                        refreshQueuedChip();
+                                        break;
+                                    case STEERED:
+                                        showToast("Message sent");
+                                        break;
+                                    case SENT:
+                                        adoptSentFollowUp(text, attachments);
+                                        break;
+                                    case FAILED:
+                                        mInput.setText(text);
+                                        if (!attachments.isEmpty()) {
+                                            mPendingAttachments.addAll(attachments);
+                                            rebuildAttachTray();
+                                        }
+                                        showToast("Couldn't queue message");
+                                        break;
+                                }
+                            }
+                        });
+                    }
+                });
+    }
+
+    /** A follow-up queued while the driver believed a prompt was in
+     *  flight dispatched as an ordinary prompt instead (the turn had
+     *  already finished backend-side): adopt it as a normal send so
+     *  its echo and lifecycle land exactly once. The backend already
+     *  sent it — nothing is re-sent here. */
+    private void adoptSentFollowUp(String text, List<Attachment> attachments) {
+        mQueuedMessagePresent = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
+        beginLocalPrompt(text, attachments);
+    }
+
+    /** Chip Remove (#67): discard the queued follow-up without
+     *  stopping the running turn. */
+    private void discardQueuedMessage() {
+        if (mService == null || mActiveSessionId == null) return;
+        boolean removed = mService.samuraDiscardQueuedPrompt(mActiveSessionId);
+        mQueuedMessagePresent = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
+        if (removed) showToast("Queued message discarded");
+    }
+
+    /** Queued chip (#67) visibility/label for the active session. The
+     *  text is known only once the dispatch outcome names the message
+     *  queued; before that (the backend transition raced ahead, or
+     *  the chip re-seeded on switch-back) the label stays certain but
+     *  generic. */
+    private void refreshQueuedChip() {
+        if (mQueuedRow == null || mQueuedText == null) return;
+        boolean show = mQueuedMessagePresent && mActiveSessionId != null;
+        mQueuedRow.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        String label;
+        if (mQueuedMessageText != null && !mQueuedMessageText.isEmpty()) {
+            label = "Queued: " + mQueuedMessageText;
+        } else if (!mQueuedMessageAttachments.isEmpty()) {
+            int n = mQueuedMessageAttachments.size();
+            label = "Queued: " + n + (n == 1 ? " attachment" : " attachments");
+        } else {
+            label = "Queued";
+        }
+        mQueuedText.setText(label);
     }
 
     private void updateComposerState() {
         boolean hasSession = mActiveSessionId != null && mService != null;
-        mInput.setEnabled(hasSession && !mInFlight);
+        // The input stays usable while a prompt is in flight (#67):
+        // typing and sending then queue a follow-up behind the
+        // running turn instead of locking the composer. Send keeps
+        // its send icon; Stop is its own button, visible only while
+        // in flight (one tap, discards any queued follow-up).
+        mInput.setEnabled(hasSession);
         mSendButton.setEnabled(hasSession);
         mSendButton.setAlpha(hasSession ? 1f : 0.4f);
-        mSendButton.setImageResource(
-                mInFlight ? R.drawable.ic_stop : R.drawable.ic_send);
-        mSendButton.setContentDescription(mInFlight ? "Stop" : "Send");
-        // Attach (#22) is offered only with a live, idle session and no
-        // staging in flight (slice 1's capability stub is always
-        // resolved: text-only).
+        mSendButton.setImageResource(R.drawable.ic_send);
+        mSendButton.setContentDescription("Send");
+        if (mStopButton != null) {
+            mStopButton.setVisibility(mInFlight ? View.VISIBLE : View.GONE);
+        }
+        // Attach (#22) is offered with a live session and no staging
+        // in flight (slice 1's capability stub is always resolved:
+        // text-only); staged files ride the queued follow-up while a
+        // prompt runs (#67).
         if (mAttachButton != null) {
-            boolean canAttach = hasSession && !mInFlight && !mStagingInFlight;
+            boolean canAttach = hasSession && !mStagingInFlight;
             mAttachButton.setEnabled(canAttach);
             mAttachButton.setAlpha(canAttach ? 1f : 0.4f);
         }
@@ -6158,6 +6404,42 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
             // session the screen goes session-less — no replacement
             // is created, see onAgentSessionsRefreshed); failure
             // rebuilds them re-enabled via the onStatus hook.
+            // Fork (#62): trailing "Fork" button; consumes its own
+            // taps so the row's switch listener never fires. The
+            // backend copies the session at its current point under
+            // the same project; the refreshed rows (below) show the
+            // fork as its own openable session while this sheet
+            // stays open. Failure surfaces as a readable status and
+            // rebuilds the rows re-enabled (onStatus hook below).
+            TextView forkButton = makeText("Fork", 13f, mLeafColor);
+            forkButton.setTypeface(MEDIUM);
+            forkButton.setGravity(Gravity.CENTER);
+            forkButton.setMinimumWidth(dp(44));
+            forkButton.setMinimumHeight(dp(44));
+            forkButton.setPadding(dp(12), dp(10), dp(12), dp(10));
+            forkButton.setClickable(true);
+            forkButton.setFocusable(true);
+            forkButton.setContentDescription("Fork session " + name);
+            LinearLayout.LayoutParams forkParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            forkParams.setMargins(dp(8), 0, 0, 0);
+            forkButton.setLayoutParams(forkParams);
+            forkButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    v.setEnabled(false);
+                    v.setAlpha(0.4f);
+                    if (mService != null && info.sessionId != null
+                            && !info.sessionId.isEmpty()) {
+                        // Recorded before the binder call so the
+                        // failure hook can tell this tap's status
+                        // apart from another session's.
+                        mPendingForkSessionId = info.sessionId;
+                        mService.samuraForkSession(info.sessionId);
+                    }
+                }
+            });
+            row.addView(forkButton);
+
             // Directory grants (#26): trailing "Dirs" button beside
             // Delete; consumes its own taps so the row's switch
             // listener never fires, and opens the manager sheet for
@@ -6459,6 +6741,14 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         pushAgentUiSession();
         mReducer.setSessionId(sessionId);
         updateHeaderTitle();
+        // Re-seed this session's queued chip (#67): a follow-up
+        // queued before switching away is still waiting backend-side;
+        // its text is not readable back, so the chip shows generic
+        // until the backend transitions it.
+        if (mService != null && mService.samuraHasQueuedPrompt(sessionId)) {
+            mQueuedMessagePresent = true;
+            refreshQueuedChip();
+        }
         updateComposerState();
         updateStatusSubline();
         updateConfigChips();
@@ -6630,6 +6920,16 @@ public final class HomeActivity extends AppCompatActivity implements ServiceConn
         // composer (#22): clear them and delete their staged copies so
         // a switch/new/delete never inherits staged files.
         clearPendingAttachments();
+        // The queued follow-up chip is the old session's too (#67):
+        // the backend queue stays pinned to its own session (and
+        // re-seeds the chip on switch-back), but this driver never
+        // shows another session's queue. The message itself is not
+        // discarded by a switch — only Stop/remove/delete drop it.
+        mQueuedMessagePresent = false;
+        mQueueSendPending = false;
+        mQueuedMessageText = null;
+        mQueuedMessageAttachments.clear();
+        refreshQueuedChip();
         mPendingConfig = null;
         mActiveConfigOptions = null;
         mChipRefreshAttempts = 0;

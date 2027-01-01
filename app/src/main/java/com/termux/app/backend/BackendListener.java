@@ -84,6 +84,19 @@ public interface BackendListener {
     }
 
     /**
+     * The depth-1 queued follow-up for {@code sessionId} (see the
+     * backend's steering dispatch, #54/#67) transitioned: a message
+     * was queued behind the in-flight prompt ({@code queued=true}),
+     * or the queue emptied ({@code queued=false}) because the message
+     * was delivered as the next prompt, discarded via Stop, or the
+     * session was deleted/closed. Fired only on transitions, never
+     * for a queue-state no-op. Drivers show their queued chip from
+     * this signal for the active session.
+     */
+    default void onQueuedPromptChanged(String sessionId, boolean queued) {
+    }
+
+    /**
      * A {@code session/list} refresh completed (including the merge
      * after a successful {@code session/delete}): {@code sessions} is a
      * snapshot copy of the agent-reported entries in agent order

@@ -165,6 +165,11 @@ public class SamuraBackendTest {
             sessionStatusEvents.add(sessionId + "|"
                     + (status == null ? "" : status));
         }
+        // #67 queued-follow-up transitions as "sessionId|true|false".
+        final List<String> queuedChangedEvents = new CopyOnWriteArrayList<>();
+        @Override public void onQueuedPromptChanged(String sessionId, boolean queued) {
+            queuedChangedEvents.add(sessionId + "|" + queued);
+        }
     }
 
     static final class FakeServer implements Runnable {
@@ -2981,6 +2986,166 @@ public class SamuraBackendTest {
             Thread.sleep(300);
             assertEquals("cancelled queue must never deliver",
                     1, factory.server(0).promptParams.size());
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void queuedChangedFiresOnQueueAndDeliver() throws Exception {
+        // #67: the driver-facing queue signal fires true when the
+        // follow-up queues and false exactly when it is delivered as
+        // the next prompt — never twice for one transition.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            await("queued=true transition", () -> listener.queuedChangedEvents
+                    .contains(sessionId + "|true"));
+
+            factory.promptGate.countDown();
+            await("queued prompt delivered", () ->
+                    factory.server(0).promptParams.size() == 2);
+            await("queued=false transition on delivery", () ->
+                    listener.queuedChangedEvents.contains(sessionId + "|false"));
+            await("final prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("one true and one false, in order",
+                    Arrays.asList(sessionId + "|true", sessionId + "|false"),
+                    new ArrayList<>(listener.queuedChangedEvents));
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void discardQueuedPromptFiresFalseAndNeverDelivers() throws Exception {
+        // #67 chip Remove: discarding the queued follow-up fires
+        // false, leaves the running turn untouched, and the message
+        // never delivers; a second discard is a no-op (false, no event).
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            await("queued=true transition", () -> listener.queuedChangedEvents
+                    .contains(sessionId + "|true"));
+
+            assertTrue("discard reports the removed queue",
+                    backend.discardQueuedPrompt(sessionId));
+            await("queued=false transition on discard", () ->
+                    listener.queuedChangedEvents.contains(sessionId + "|false"));
+            assertFalse(backend.hasQueuedPrompt(sessionId));
+            assertFalse("second discard is a no-op",
+                    backend.discardQueuedPrompt(sessionId));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("discarded queue must never deliver",
+                    1, factory.server(0).promptParams.size());
+            assertEquals("no extra transition from the second discard",
+                    Arrays.asList(sessionId + "|true", sessionId + "|false"),
+                    new ArrayList<>(listener.queuedChangedEvents));
+        } finally {
+            factory.promptGate.countDown();
+            backend.stop();
+        }
+    }
+
+    @Test
+    public void queuedChangedFiresFalseWhenStopDiscards() throws Exception {
+        // #67: Stop (cancelPrompt) discards the queue and fires the
+        // false transition so the chip hides without waiting for the
+        // cancelled finish.
+        List<String> events = new CopyOnWriteArrayList<>();
+        FakeFactory factory = new FakeFactory(events);
+        factory.promptGate = new CountDownLatch(1);
+        factory.promptEntered = new CountDownLatch(1);
+        RecordingListener listener = new RecordingListener();
+        SamuraBackend backend = backend(events, factory,
+                new SessionRegistry(new MemStore()), listener);
+        try {
+            backend.start();
+            await("active session", () -> backend.getActiveSessionId() != null);
+            final String sessionId = backend.getActiveSessionId();
+            factory.server(0).steerOutcome = "promptRequired";
+
+            backend.sendPrompt(sessionId, "first");
+            assertTrue("first prompt held in flight",
+                    factory.promptEntered.await(30, TimeUnit.SECONDS));
+
+            final SamuraBackend.PromptDispatch[] dispatched =
+                    new SamuraBackend.PromptDispatch[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            backend.sendPromptOrSteer(sessionId, "follow up", d -> {
+                dispatched[0] = d;
+                latch.countDown();
+            });
+            assertTrue(latch.await(30, TimeUnit.SECONDS));
+            assertEquals(SamuraBackend.PromptDispatch.QUEUED, dispatched[0]);
+            await("queued=true transition", () -> listener.queuedChangedEvents
+                    .contains(sessionId + "|true"));
+
+            backend.cancelPrompt(sessionId);
+            await("queued=false transition on stop discard", () ->
+                    listener.queuedChangedEvents.contains(sessionId + "|false"));
+
+            factory.promptGate.countDown();
+            await("prompt finished", () -> listener.promptFinishedSessions
+                    .contains(sessionId));
+            Thread.sleep(300);
+            assertEquals("stopped queue must never deliver",
+                    1, factory.server(0).promptParams.size());
+            assertEquals(Arrays.asList(sessionId + "|true", sessionId + "|false"),
+                    new ArrayList<>(listener.queuedChangedEvents));
         } finally {
             factory.promptGate.countDown();
             backend.stop();

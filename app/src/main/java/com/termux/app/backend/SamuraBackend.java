@@ -1226,6 +1226,7 @@ public final class SamuraBackend {
                 boolean wasActive;
                 List<AgentSessionInfo> snapshot;
                 boolean stale;
+                boolean queuedDiscardedOnDelete = false;
                 synchronized (lock) {
                     stale = handle != h;
                     wasActive = false;
@@ -1241,7 +1242,8 @@ public final class SamuraBackend {
                         configOptionsBySession.remove(sid);
                         // A queued follow-up (#54) must never deliver
                         // into a deleted session.
-                        queuedPromptBySession.remove(sid);
+                        queuedDiscardedOnDelete =
+                                queuedPromptBySession.remove(sid) != null;
                         transientStatusBySession.remove(sid);
                         List<AgentSessionInfo> remaining = new ArrayList<>();
                         for (AgentSessionInfo info : agentSessions) {
@@ -1260,6 +1262,9 @@ public final class SamuraBackend {
                     listener.onStatus("session/delete failed [" + sid
                             + "]: connection changed before agent confirmed");
                     return;
+                }
+                if (queuedDiscardedOnDelete) {
+                    fireQueuedChanged(sid, false);
                 }
                 if (wasActive) {
                     // No replacement: suppression (set + persisted
@@ -1428,11 +1433,13 @@ public final class SamuraBackend {
             @Override public void accept(JSONObject r) {
                 boolean wasActive;
                 boolean stale;
+                boolean queuedDiscardedOnClose = false;
                 synchronized (lock) {
                     stale = handle != h;
                     wasActive = false;
                     if (!stale) {
-                        queuedPromptBySession.remove(sid);
+                        queuedDiscardedOnClose =
+                                queuedPromptBySession.remove(sid) != null;
                         transientStatusBySession.remove(sid);
                         wasActive = registry != null
                                 && sid.equals(registry.getActiveId());
@@ -1451,6 +1458,9 @@ public final class SamuraBackend {
                     listener.onStatus("session/close failed [" + sid
                             + "]: connection changed before agent confirmed");
                     return;
+                }
+                if (queuedDiscardedOnClose) {
+                    fireQueuedChanged(sid, false);
                 }
                 if (wasActive) {
                     listener.onStatus("No session");
@@ -1595,15 +1605,43 @@ public final class SamuraBackend {
         }
     }
 
+    /**
+     * Discards the queued follow-up for {@code sessionId} without
+     * touching the in-flight prompt (#67 chip remove): the running
+     * turn continues, the queued message is simply never delivered.
+     * Returns true when a queued message was actually discarded.
+     */
+    public boolean discardQueuedPrompt(String sessionId) {
+        boolean removed;
+        synchronized (lock) {
+            removed = queuedPromptBySession.remove(sessionId) != null;
+        }
+        if (removed) {
+            fireQueuedChanged(sessionId, false);
+        }
+        return removed;
+    }
+
+    /** Queued-state transition notice (#67); fired outside {@code lock}
+     *  so drivers may re-enter the backend from the callback. */
+    private void fireQueuedChanged(String sessionId, boolean queued) {
+        listener.onQueuedPromptChanged(sessionId, queued);
+    }
+
     private void queuePrompt(AcpHandle h, String sessionId, String text,
                              List<Attachment> attachments) {
+        boolean queued = false;
         synchronized (lock) {
             // Pin to the handle the in-flight prompt is registered on;
             // a steer that raced a respawn queues nothing deliverable.
             if (promptHandleBySession.get(sessionId) == h) {
                 queuedPromptBySession.put(sessionId,
                         new QueuedPrompt(h, text, attachments));
+                queued = true;
             }
+        }
+        if (queued) {
+            fireQueuedChanged(sessionId, true);
         }
     }
 
@@ -1698,6 +1736,7 @@ public final class SamuraBackend {
         // stays in-flight), and the queued prompt's own finish fires
         // the single completion callback.
         QueuedPrompt queuedToDeliver = null;
+        boolean hadQueued = false;
         synchronized (lock) {
             if (promptHandleBySession.get(sessionId) == h) {
                 promptHandleBySession.remove(sessionId);
@@ -1705,12 +1744,19 @@ public final class SamuraBackend {
             QueuedPrompt queued = queuedPromptBySession.get(sessionId);
             if (queued != null) {
                 queuedPromptBySession.remove(sessionId);
+                hadQueued = true;
                 if (outcome != BackendListener.PromptOutcome.CANCELLED
                         && queued.handle == h && h != null
                         && handle == h && h.isAlive()) {
                     queuedToDeliver = queued;
                 }
             }
+        }
+        if (hadQueued) {
+            // The queue emptied here either way (#67): delivered as
+            // the next prompt below, or discarded (cancelled finish
+            // or a stale-generation entry that never delivers).
+            fireQueuedChanged(sessionId, false);
         }
         if (queuedToDeliver != null) {
             // Delivery keys on the queued message object, not its text:
@@ -1848,8 +1894,12 @@ public final class SamuraBackend {
     public void cancelPrompt(String sessionId) {
         // Stop discards the queued follow-up (#54/#67): a cancelled
         // turn must never deliver the message queued behind it.
+        boolean hadQueued;
         synchronized (lock) {
-            queuedPromptBySession.remove(sessionId);
+            hadQueued = queuedPromptBySession.remove(sessionId) != null;
+        }
+        if (hadQueued) {
+            fireQueuedChanged(sessionId, false);
         }
         // Stop also clears transient retry/compaction status (#20) no
         // matter how the cancel settles agent-side.

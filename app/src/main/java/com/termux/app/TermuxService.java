@@ -276,6 +276,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             if (driver != null) driver.onSessionStatus(sessionId, status);
         }
 
+        @Override public void onQueuedPromptChanged(String sessionId, boolean queued) {
+            BackendListener driver = mBackendDriverListener;
+            if (driver != null) driver.onQueuedPromptChanged(sessionId, queued);
+        }
+
         @Override public void onAgentSessionsRefreshed(List<AgentSessionInfo> sessions) {
             BackendListener driver = mBackendDriverListener;
             if (driver != null) driver.onAgentSessionsRefreshed(sessions);
@@ -516,6 +521,28 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         }
         markSamuraPromptStarted(sessionId);
         backend.sendPromptOrSteer(sessionId, text, attachments, onDispatch);
+    }
+
+    /**
+     * True when a follow-up for {@code sessionId} is queued behind its
+     * in-flight prompt (#67 chip state at bind time; the live updates
+     * arrive via {@code onQueuedPromptChanged}).
+     */
+    public boolean samuraHasQueuedPrompt(String sessionId) {
+        final SamuraBackend backend = mSamuraBackend;
+        return backend != null && sessionId != null
+                && backend.hasQueuedPrompt(sessionId);
+    }
+
+    /**
+     * Discards the queued follow-up for {@code sessionId} without
+     * touching the in-flight prompt (#67 chip remove). Returns true
+     * when a queued message was actually discarded.
+     */
+    public boolean samuraDiscardQueuedPrompt(String sessionId) {
+        final SamuraBackend backend = mSamuraBackend;
+        return backend != null && sessionId != null
+                && backend.discardQueuedPrompt(sessionId);
     }
 
     public void samuraSendPrompt(String sessionId, String text) {
