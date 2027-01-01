@@ -4,14 +4,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 
 /**
  * {@link ModelCatalog} capability resolution (#22): {@code modalities.input}
@@ -19,13 +18,25 @@ import java.nio.file.Files;
  * text-only safe fallback for every miss and an mtime+length cache.
  */
 @RunWith(RobolectricTestRunner.class)
-@Ignore("probe: isolate ModelCatalogTest from CI failure")
 public class ModelCatalogTest {
 
+    // Classic java.io on purpose: the Robolectric sandbox does not
+    // reliably support java.nio temp-file creation, while File IO is
+    // shadowed faithfully.
     private static File catalogFile(String json) throws Exception {
-        File file = Files.createTempDirectory("samura-catalog").resolve("models.json").toFile();
-        Files.write(file.toPath(), json.getBytes(StandardCharsets.UTF_8));
+        File file = File.createTempFile("samura-catalog", ".json");
+        file.deleteOnExit();
+        write(file, json);
         return file;
+    }
+
+    private static void write(File file, String json) throws Exception {
+        FileOutputStream out = new FileOutputStream(file);
+        try {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+        } finally {
+            out.close();
+        }
     }
 
     private static String catalog(String providerModels) {
@@ -108,8 +119,8 @@ public class ModelCatalogTest {
 
     @Test
     public void missingOrMalformedCatalogResolvesTextOnly() throws Exception {
-        File missing = Files.createTempDirectory("samura-catalog")
-                .resolve("absent.json").toFile();
+        File missing = File.createTempFile("samura-catalog-absent", ".json");
+        assertTrue(missing.delete());
         assertEquals(ModelCatalog.Capabilities.TEXT_ONLY,
                 new ModelCatalog(missing).capabilitiesFor("opencode/gpt-x"));
 
@@ -153,7 +164,7 @@ public class ModelCatalogTest {
         assertTrue(catalog.capabilitiesFor("opencode/gpt-x").image);
 
         // Same length, same mtime: still the cached document.
-        Files.write(file.toPath(), v2.getBytes(StandardCharsets.UTF_8));
+        write(file, v2);
         assertTrue(file.setLastModified(stamp));
         assertTrue("cache keyed by mtime+length serves the first parse",
                 catalog.capabilitiesFor("opencode/gpt-x").image);
