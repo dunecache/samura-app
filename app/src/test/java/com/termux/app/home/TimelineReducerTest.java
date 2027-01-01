@@ -597,7 +597,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Test
     public void replayResourceLinkBecomesDisplayChips() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.setLoadMode(true);
@@ -637,7 +636,6 @@ public class TimelineReducerTest {
     }
 
     @Test
-    @Test
     public void replayLinksDoNotDuplicateOntoLiveEcho() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
         reducer.appendLocalUser("", java.util.Collections.singletonList(
@@ -652,7 +650,6 @@ public class TimelineReducerTest {
         assertTrue(item.attachments.get(0).hasLocalPath());
     }
 
-    @Test
     @Test
     public void textAndLinkChunksShareOneReplayItem() throws Exception {
         TimelineReducer reducer = new TimelineReducer();
